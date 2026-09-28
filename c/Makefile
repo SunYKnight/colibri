@@ -671,9 +671,17 @@ VK_SPV     =
 GLSLC     ?= glslc
 ifeq ($(VK),1)
 CFLAGS   += -DCOLI_VULKAN
-LDFLAGS  += -lvulkan
+# Some distros ship libvulkan.so.1 (runtime) without the libvulkan.so dev
+# symlink; link the soname directly when -lvulkan will not resolve.
+VK_LIB   := $(shell printf 'int main(void){return 0;}' > .vktest.c; \
+              $(CC) .vktest.c -lvulkan -o .vktest >/dev/null 2>&1 \
+              && echo -lvulkan || echo -l:libvulkan.so.1; rm -f .vktest .vktest.c)
+LDFLAGS  += $(VK_LIB)
 VK_OBJ    = backend_vulkan.o
-VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/attention_absorb.spv shaders/rmsnorm.spv
+VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/attention_absorb.spv shaders/rmsnorm.spv \
+            shaders/qmatmul_gemm.spv shaders/qmatmul_gemm_gu.spv shaders/sparse_attn.spv \
+            shaders/qmatmul_gemm_s.spv shaders/rope_rows.spv shaders/index_score.spv \
+            shaders/gather_rows.spv shaders/swiglu.spv shaders/gate_rows.spv
 endif
 
 all: colibri$(EXE)
@@ -791,9 +799,15 @@ colibri$(EXE): colibri.c sse41_kernels.h exact_dot.h oracle.h pin_pool.h cli_arg
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c backend_vulkan.h .build-config
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
+# glslc_shim is a ~60-line stand-in over libshaderc, for distros that ship the
+# library without the binary or its headers (openSUSE, among others).
+glslc_shim$(EXE): tools/glslc_shim.c
+	$(CC) $(CFLAGS) tools/glslc_shim.c -o $@ -ldl
+
 shaders/%.spv: shaders/%.comp
-	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
-	$(GLSLC) --target-env=vulkan1.2 $< -o $@
+	@command -v $(GLSLC) >/dev/null 2>&1 \
+		&& $(GLSLC) --target-env=vulkan1.2 $< -o $@ \
+		|| { $(MAKE) --no-print-directory glslc_shim$(EXE) && ./glslc_shim$(EXE) $< -o $@; }
 
 # Windows runtime loader object: resolves coli_cuda_* from coli_cuda.dll.
 backend_loader.o: backend_loader.c backend_cuda.h compat.h .build-config
@@ -1152,8 +1166,8 @@ qwen36$(EXE): qwen36.c sse41_kernels.h decode_batch.h serve_poll.h cli_args.h qw
 # stream from the official checkpoint and quant.h's mxfp4 kernel reads them as they
 # are, so there is no conversion target here to go with it.
 deepseek_v41$(EXE): deepseek_v41.c sse41_kernels.h cli_args.h st.h json.h tok.h tok_unicode.h compat.h omp_tune.h kv_prefix.h pin_pool.h quant.h fp8_format.h idot.h \
-	sparse_attn.h hyper_connections.h serve_codec.h serve_poll.h .build-config
-	$(CC) $(CFLAGS) deepseek_v41.c -o deepseek_v41$(EXE) $(LDFLAGS)
+	sparse_attn.h hyper_connections.h serve_codec.h serve_poll.h $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) deepseek_v41.c $(VK_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
 
 # Qwen3.8-Flash-Next text-only sibling. qwen38.c owns the direct checkpoint
 # loader and SERVE=1 protocol. With CUDA=1 it links the same expert tier as

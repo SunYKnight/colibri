@@ -52,3 +52,13 @@ qwen36
 shaders/attention_absorb.spv
 shaders/qmatmul_gate_up.spv
 shaders/rmsnorm.spv
+shaders/qmatmul_gemm.spv
+shaders/qmatmul_gemm_gu.spv
+shaders/sparse_attn.spv
+glslc_shim
+shaders/gate_rows.spv
+shaders/gather_rows.spv
+shaders/index_score.spv
+shaders/qmatmul_gemm_s.spv
+shaders/rope_rows.spv
+shaders/swiglu.spv
