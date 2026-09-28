@@ -24,6 +24,7 @@ struct ColiVkTensor {
     size_t wbytes;
     int fmt, I, O, rowWords, gs;
     int dev;               /* 0 = primary device, 1 = the COLI_VK_DEV2 expert-tier device */
+    void *wmap, *smap;     /* device-0 mappings, kept so coli_vk_tensor_rewrite can refill them */
 };
 
 typedef struct {
@@ -35,6 +36,8 @@ typedef struct {
  * kernel reads them in place. Allocated once at max_t rows, like the CUDA
  * kv_dev shadow. */
 #define VK_KV_LAYERS 160
+#define VK_BATCH_MAX 16
+#define VK_GEMM_ROWS 16   /* expert rows from which the group takes the tiled GEMM */
 typedef struct {
     VkBuffer bl, br; VkDeviceMemory ml, mr; void *pl, *pr;
     int rows, K, R;
@@ -61,6 +64,40 @@ static struct {
     /* MLA absorb attention core (7 bindings): q, W, scales, Lcache, Rcache, scores, ctx */
     VkShaderModule shader_att; VkDescriptorSetLayout dsl_att; VkPipelineLayout plyt_att;
     VkPipeline pipe_att; VkDescriptorPool dpool_att; VkDescriptorSet dset_att;
+    /* tiled fp8 GEMM for prefill blocks (4 bindings, same push constants as qmatmul) */
+    VkShaderModule shader_gemm; VkDescriptorSetLayout dsl_gemm; VkPipelineLayout plyt_gemm;
+    VkPipeline pipe_gemm; VkDescriptorPool dpool_gemm; VkDescriptorSet dset_gemm;
+    /* tiled fused gate+up for experts over many positions (6 bindings, gate_up push constants) */
+    VkShaderModule shader_gemm_gu; VkDescriptorSetLayout dsl_gemm_gu; VkPipelineLayout plyt_gemm_gu;
+    VkPipeline pipe_gemm_gu; VkDescriptorPool dpool_gemm_gu; VkDescriptorSet dset_gemm_gu;
+    /* V4.1 sparse attention for prefill blocks (5 bindings) and its scratches */
+    VkShaderModule shader_sa; VkDescriptorSetLayout dsl_sa; VkPipelineLayout plyt_sa;
+    VkPipeline pipe_sa; VkDescriptorPool dpool_sa; VkDescriptorSet dset_sa;
+    Scratch sa_q, sa_kv, sa_idx, sa_sink, sa_out;
+    int sa_kv_rows;   /* rows the last upload put in sa_kv */
+    /* fresh-prefill attention chain: strided fp8 GEMM (12 sets) and RoPE (2 sets) with its VRAM intermediates */
+    VkShaderModule shader_gs; VkDescriptorSetLayout dsl_gs; VkPipelineLayout plyt_gs;
+    VkPipeline pipe_gs; VkDescriptorPool dpool_gs; VkDescriptorSet dset_gs, ap_gs[12];
+    VkShaderModule shader_rope; VkDescriptorSetLayout dsl_rope; VkPipelineLayout plyt_rope;
+    VkPipeline pipe_rope; VkDescriptorPool dpool_rope; VkDescriptorSet dset_rope, ap_rope[2];
+    VkDescriptorPool ap_pool;
+    /* prefill indexer scores (index_score.spv) */
+    VkShaderModule shader_is; VkDescriptorSetLayout dsl_is; VkPipelineLayout plyt_is;
+    VkPipeline pipe_is; VkDescriptorPool dpool_is; VkDescriptorSet dset_is;
+    Scratch is_q, is_k, is_w, is_out;
+    /* streamed expert inputs: the chunk's rows once (sx), gathered per group on the GPU (gather_rows.spv) */
+    VkShaderModule shader_gr; VkDescriptorSetLayout dsl_gr; VkPipelineLayout plyt_gr;
+    VkPipeline pipe_gr; VkDescriptorPool dpool_gr; VkDescriptorSet dset_gr;
+    Scratch sx, sidx; int sx_rows;
+    /* the router's gate over the rows in sx (gate_rows.spv), bit-identical to the CPU's mvb_rows */
+    VkShaderModule shader_gt; VkDescriptorSetLayout dsl_gt; VkPipelineLayout plyt_gt;
+    VkPipeline pipe_gt; VkDescriptorPool dpool_gt; VkDescriptorSet dset_gt;
+    Scratch gt_out;
+    /* shared expert for prefill blocks: gate, up, SwiGLU (swiglu.spv), down in one submit */
+    VkShaderModule shader_sw; VkDescriptorSetLayout dsl_sw; VkPipelineLayout plyt_sw;
+    VkPipeline pipe_sw; VkDescriptorPool dpool_sw; VkDescriptorSet dset_sw;
+    Scratch sh_x, sh_g, sh_u, sh_y, sh_out;
+    Scratch ap_qr, ap_tab, ap_q, ap_heads, ap_grp, ap_y, ap_out;
     VkCommandPool cpool;
     VkCommandBuffer cmd;
     VkFence fence;
@@ -86,6 +123,7 @@ static struct {
     Scratch att_ctx;             /* fused absorb+o: ctx stays on device (GPU-only) */
     Scratch y2;                  /* second output of the fused matmul pair (readback) */
     VkDescriptorPool pair_pool; VkDescriptorSet dset_pair;   /* 4-binding set for the pair's 2nd matmul */
+    VkDescriptorPool mb_pool; VkDescriptorSet mb_set[VK_BATCH_MAX];   /* one set per batched matmul */
     VkKvLayer kv[VK_KV_LAYERS];  /* per-layer resident KV latent/rope cache */
     /* resubmit cache: skip vkUpdateDescriptorSets + command re-record when the bound
      * tensor / shape / scratch buffers are unchanged from the previous call (the hot-
@@ -105,6 +143,7 @@ static struct {
 } G;
 
 struct PC { int fmt, S, I, O, rowWords, gs; };
+struct PCSA { int S, H, hd, count; float scale; };
 /* gate_up shader only: extra SwiGLU clamp. limit<=0 keeps the unclamped path
  * (GLM-5.2 / colibri.c). Must ride per dispatch: the same pipeline serves
  * callers whose correct value is "no clamp". */
@@ -117,6 +156,13 @@ static struct PCGU pcgu(int fmt, int S, int I, int O, int rowWords, int gs) {
 struct PCN { int S, D; float eps; };
 /* Push constants of the absorb attention kernel (must match attention_absorb.comp). */
 struct PCAttn { int fmt, S, H, Q, R, V, K, st0, T, rowWords, cap; float scale; int gs; };
+/* Push constants of qmatmul_gemm_s.comp and rope_rows.comp (must match). */
+struct PCS { int fmt, S, I, O, rowWords, gs, xstride, xoff, ystride, yoff; };
+struct PCR { int S, H, hd, rd, inverse; };
+struct PCIS { int S, L, H, D; };
+struct PCGR { int rows, D4; };
+struct PCGT { int S, I, O, rowWords; };
+struct PCSW { int n; float limit; };
 
 static int pick_memtype(VkPhysicalDevice phys) {
     VkPhysicalDeviceMemoryProperties m;
@@ -149,7 +195,8 @@ static int pick_memtype_cached(VkPhysicalDevice phys) {
 
 static int alloc_hostvis_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void **ptr, uint32_t memtype) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VKCHECK(vkCreateBuffer(G.dev, &bi, NULL, buf), "vkCreateBuffer");
     VkMemoryRequirements req;
@@ -211,17 +258,20 @@ static int scratch_reserve_mt(Scratch *s, size_t bytes, uint32_t memtype) {
 static int scratch_reserve(Scratch *s, size_t bytes) { return scratch_reserve_mt(s, bytes, G.memtype); }
 
 static int rowwords(int fmt, int I) {
-    size_t rb = fmt == 1 ? (size_t)I                         // bytes/row on CPU side
+    size_t rb = (fmt == 1 || fmt == 8) ? (size_t)I           // bytes/row on CPU side
+              : fmt == 9 ? (size_t)I * 2                     // bf16
               : fmt == 5 ? ((size_t)I + 63) / 64 * 24        // int3-g64: 24B per 64-group
               : (size_t)(I + 1) / 2;
     return (int)((rb + 3) / 4);                              // padded to uint32 (24|4: exact)
 }
-/* Scale floats per tensor: per-row formats carry O, int3-g64 carries O*ceil(I/64)
- * (one f32 per 64-input group). upload_tensor and tensor_free must agree on this. */
+/* Scale words (4 bytes) per tensor: per-row formats carry O, int3-g64 carries O*ceil(I/64), fmt 10 packs
+ * its ue8m0 group bytes four to a word. upload_tensor and tensor_free must agree on this. */
 static size_t scale_floats(int fmt, int I, int O, int gs) {
     if (fmt == 5) return (size_t)O * (((size_t)I + 63) / 64);
-    if (fmt == 4 || fmt == 7)
+    if (fmt == 4 || fmt == 7 || fmt == 8)
         return (size_t)O * (((size_t)I + gs - 1) / gs);   // per-group [O,ng]
+    if (fmt == 10) return ((size_t)O * (((size_t)I + gs - 1) / gs) + 3) / 4;
+    if (fmt == 9) return 1;                                // bf16 is unscaled; one dummy float
     return (size_t)O;
 }
 
@@ -435,6 +485,65 @@ int coli_vk_init(const char *spv_path) {
     G.shader_att = load_spv(G.dev, att_path);
     if (G.shader_att && !build_pipeline(G.dev, 7, sizeof(struct PCAttn), G.shader_att, &G.dsl_att, &G.plyt_att, &G.pipe_att, &G.dpool_att, &G.dset_att))
         return 0;
+    char gemm_path[512]; derive_dir_file(spv_path, "qmatmul_gemm.spv", gemm_path, sizeof(gemm_path));
+    G.shader_gemm = load_spv(G.dev, gemm_path);
+    if (G.shader_gemm && !build_pipeline(G.dev, 4, sizeof(struct PC), G.shader_gemm, &G.dsl_gemm, &G.plyt_gemm,
+                                         &G.pipe_gemm, &G.dpool_gemm, &G.dset_gemm))
+        return 0;
+    char ggu_path[512]; derive_dir_file(spv_path, "qmatmul_gemm_gu.spv", ggu_path, sizeof(ggu_path));
+    G.shader_gemm_gu = load_spv(G.dev, ggu_path);
+    if (G.shader_gemm_gu && !build_pipeline(G.dev, 6, sizeof(struct PCGU), G.shader_gemm_gu, &G.dsl_gemm_gu,
+                                            &G.plyt_gemm_gu, &G.pipe_gemm_gu, &G.dpool_gemm_gu, &G.dset_gemm_gu))
+        return 0;
+    char sa_path[512]; derive_dir_file(spv_path, "sparse_attn.spv", sa_path, sizeof(sa_path));
+    G.shader_sa = load_spv(G.dev, sa_path);
+    if (G.shader_sa && !build_pipeline(G.dev, 5, sizeof(struct PCSA), G.shader_sa, &G.dsl_sa, &G.plyt_sa,
+                                       &G.pipe_sa, &G.dpool_sa, &G.dset_sa))
+        return 0;
+    char sw_path[512]; derive_dir_file(spv_path, "swiglu.spv", sw_path, sizeof(sw_path));
+    G.shader_sw = load_spv(G.dev, sw_path);
+    if (G.shader_sw && !build_pipeline(G.dev, 2, sizeof(struct PCSW), G.shader_sw, &G.dsl_sw, &G.plyt_sw,
+                                       &G.pipe_sw, &G.dpool_sw, &G.dset_sw))
+        return 0;
+    char gt_path[512]; derive_dir_file(spv_path, "gate_rows.spv", gt_path, sizeof(gt_path));
+    G.shader_gt = load_spv(G.dev, gt_path);
+    if (G.shader_gt && !build_pipeline(G.dev, 3, sizeof(struct PCGT), G.shader_gt, &G.dsl_gt, &G.plyt_gt,
+                                       &G.pipe_gt, &G.dpool_gt, &G.dset_gt))
+        return 0;
+    char gr_path[512]; derive_dir_file(spv_path, "gather_rows.spv", gr_path, sizeof(gr_path));
+    G.shader_gr = load_spv(G.dev, gr_path);
+    if (G.shader_gr && !build_pipeline(G.dev, 3, sizeof(struct PCGR), G.shader_gr, &G.dsl_gr, &G.plyt_gr,
+                                       &G.pipe_gr, &G.dpool_gr, &G.dset_gr))
+        return 0;
+    char is_path[512]; derive_dir_file(spv_path, "index_score.spv", is_path, sizeof(is_path));
+    G.shader_is = load_spv(G.dev, is_path);
+    if (G.shader_is && !build_pipeline(G.dev, 4, sizeof(struct PCIS), G.shader_is, &G.dsl_is, &G.plyt_is,
+                                       &G.pipe_is, &G.dpool_is, &G.dset_is))
+        return 0;
+    char gs_path[512]; derive_dir_file(spv_path, "qmatmul_gemm_s.spv", gs_path, sizeof(gs_path));
+    G.shader_gs = load_spv(G.dev, gs_path);
+    char rope_path[512]; derive_dir_file(spv_path, "rope_rows.spv", rope_path, sizeof(rope_path));
+    G.shader_rope = G.shader_gs ? load_spv(G.dev, rope_path) : VK_NULL_HANDLE;
+    if (G.shader_rope) {
+        if (!build_pipeline(G.dev, 4, sizeof(struct PCS), G.shader_gs, &G.dsl_gs, &G.plyt_gs, &G.pipe_gs,
+                            &G.dpool_gs, &G.dset_gs) ||
+            !build_pipeline(G.dev, 2, sizeof(struct PCR), G.shader_rope, &G.dsl_rope, &G.plyt_rope, &G.pipe_rope,
+                            &G.dpool_rope, &G.dset_rope))
+            return 0;
+        VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 12 * 4 + 2 * 2};
+        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 14,
+                                          .poolSizeCount = 1, .pPoolSizes = &ps};
+        VKCHECK(vkCreateDescriptorPool(G.dev, &dpi, NULL, &G.ap_pool), "ap descPool");
+        VkDescriptorSetLayout lg[12], lr[2];
+        for (int i = 0; i < 12; i++) lg[i] = G.dsl_gs;
+        for (int i = 0; i < 2; i++) lr[i] = G.dsl_rope;
+        VkDescriptorSetAllocateInfo ag = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = G.ap_pool, .descriptorSetCount = 12, .pSetLayouts = lg};
+        VkDescriptorSetAllocateInfo ar = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = G.ap_pool, .descriptorSetCount = 2, .pSetLayouts = lr};
+        VKCHECK(vkAllocateDescriptorSets(G.dev, &ag, G.ap_gs), "ap gemm sets");
+        VKCHECK(vkAllocateDescriptorSets(G.dev, &ar, G.ap_rope), "ap rope sets");
+    }
 
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = G.qfam};
@@ -451,6 +560,7 @@ int coli_vk_init(const char *spv_path) {
     VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(G.phys, &p);
     fprintf(stderr, "[VK] ready: %s, compute qfam %u, memtype %u%s%s\n", p.deviceName, G.qfam, G.memtype,
             G.shader_gu ? ", fused gate+up" : "", G.shader_att ? ", absorb attention" : "");
+    if (G.pipe_gemm) fprintf(stderr, "[VK] tiled fp8 GEMM for prefill blocks\n");
     return 1;
 }
 
@@ -516,13 +626,19 @@ static int arena_suballoc(size_t bytes, VkBuffer *buf, void **ptr) {
 static int upload_tensor(ColiVkTensor **out, const void *weights, const float *scales,
                          int fmt, int I, int O, int gs) {
     if (*out) return (*out)->fmt == fmt && (*out)->I == I && (*out)->O == O;
-    if (fmt != 1 && fmt != 2 && fmt != 5 &&              /* fmt=4/7: word-aligned groups only */
-        !((fmt == 4 || fmt == 7) && gs >= 8 && gs % 8 == 0)) return 0;
+    /* fmt=4/7 need word-aligned nibble groups; fmt=8 (fp8-e4m3) is a byte
+     * format, so any group that is a multiple of 4 keeps a uint32 word inside
+     * one group and its per-group scale stays exact. */
+    if (fmt != 1 && fmt != 2 && fmt != 5 && fmt != 9 &&
+        !((fmt == 4 || fmt == 7 || fmt == 10) && gs >= 8 && gs % 8 == 0) &&
+        !(fmt == 8 && gs >= 4 && gs % 4 == 0)) return 0;
     ColiVkTensor *t = calloc(1, sizeof(*t));
     if (!t) return 0;
-    t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I); t->gs = (fmt == 4 || fmt == 7) ? gs : 0;
+    t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I);
+    t->gs = (fmt == 4 || fmt == 7 || fmt == 8 || fmt == 10) ? gs : 0;
     size_t stride = (size_t)t->rowWords * 4;         // padded row bytes
-    size_t cpu_rb = fmt == 1 ? (size_t)I
+    size_t cpu_rb = (fmt == 1 || fmt == 8) ? (size_t)I
+                  : fmt == 9 ? (size_t)I * 2
                   : fmt == 5 ? ((size_t)I + 63) / 64 * 24 : (size_t)(I + 1) / 2;
     size_t sfl = scale_floats(fmt, I, O, gs);            // fmt=5: O*ceil(I/64) group scales
     t->wbytes = stride * (size_t)O;
@@ -536,12 +652,33 @@ static int upload_tensor(ColiVkTensor **out, const void *weights, const float *s
     if (!arena_suballoc(sfl * sizeof(float), &t->sbuf, &sptr)) {
         vkDestroyBuffer(G.dev, t->wbuf, NULL); free(t); return 0;
     }
-    memcpy(sptr, scales, sfl * sizeof(float));
+    /* fmt 10's source is O*ng bytes, which need not fill the last word */
+    size_t src = fmt == 10 ? (size_t)O * (((size_t)I + gs - 1) / gs) : sfl * sizeof(float);
+    if (sfl) ((uint32_t *)sptr)[sfl - 1] = 0;
+    memcpy(sptr, scales, src);
+    t->wmap = wptr; t->smap = sptr;
     // Counters are touched concurrently: frees run from expert_load under
     // `#pragma omp parallel`, so RMW them atomically (torn counts otherwise).
     __atomic_add_fetch(&G.used_bytes, t->wbytes + sfl * sizeof(float), __ATOMIC_RELAXED);
     __atomic_add_fetch(&G.tensor_count, 1, __ATOMIC_RELAXED);
     *out = t;
+    return 1;
+}
+
+/* Refill a resident device-0 tensor with new weights of its own shape, for a staging slot that
+ * streams different experts through the same VRAM. No GPU work may be reading it. */
+int coli_vk_tensor_rewrite(ColiVkTensor *t, const void *weights, const float *scales) {
+    if (!t || t->dev != 0 || !t->wmap || !t->smap) return 0;
+    size_t stride = (size_t)t->rowWords * 4;
+    size_t cpu_rb = (t->fmt == 1 || t->fmt == 8) ? (size_t)t->I
+                  : t->fmt == 9 ? (size_t)t->I * 2
+                  : t->fmt == 5 ? ((size_t)t->I + 63) / 64 * 24 : (size_t)(t->I + 1) / 2;
+    if (stride == cpu_rb) memcpy(t->wmap, weights, stride * (size_t)t->O);
+    else for (int o = 0; o < t->O; o++)
+        memcpy((uint8_t *)t->wmap + (size_t)o * stride, (const uint8_t *)weights + (size_t)o * cpu_rb, cpu_rb);
+    size_t sfl = scale_floats(t->fmt, t->I, t->O, t->gs);
+    size_t src = t->fmt == 10 ? (size_t)t->O * (((size_t)t->I + t->gs - 1) / t->gs) : sfl * sizeof(float);
+    memcpy(t->smap, scales, src);
     return 1;
 }
 
@@ -587,12 +724,16 @@ static void vkprof_tick(void) {
 int coli_vk_matmul(ColiVkTensor **tensor, float *y, const float *x,
                    const void *weights, const float *scales,
                    int fmt, int S, int I, int O, int gs) {
-    if (!G.ready || S < 1 || !upload_tensor(tensor, weights, scales, fmt, I, O, gs)) return 0;
+    if (!G.ready || S < 1) return 0;
+    if (fmt == 8 && S > 8) return 0;        /* the shader accumulates at most 8 positions */
+    if (!upload_tensor(tensor, weights, scales, fmt, I, O, gs)) return 0;
     ColiVkTensor *t = *tensor;
     /* VK_PROF=1: phase split of the dense per-call cost, printed every 8192 calls —
      * separates our code (memcpy/desc/record) from the driver (submit) and the GPU
      * (fence wait) to localize the tier-size-linear tax. */
     static double p_x, p_desc, p_rec, p_sub, p_wait, p_y; static long p_n;
+    static int prof_env = -1;                /* read here: eg_prof is otherwise set only by the expert-group path */
+    if (prof_env < 0) { prof_env = getenv("VK_PROF") != NULL; if (prof_env) G.eg_prof = 1; }
     double t0 = G.eg_prof ? vk_now() : 0, tA;
     size_t xb = (size_t)S * I * sizeof(float), yb = (size_t)S * O * sizeof(float);
     VkBuffer old_x = G.x.buf, old_y = G.y.buf;
@@ -633,7 +774,9 @@ int coli_vk_matmul(ColiVkTensor **tensor, float *y, const float *x,
         vkCmdPushConstants(G.cmd, G.plyt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         /* Grid-stride shader: one subgroup per output row (~8 rows/workgroup at wave32).
          * Launch ~O/8 workgroups for occupancy; the shader loops to cover any O / wave width. */
-        vkCmdDispatch(G.cmd, (uint32_t)((O + 7) / 8), (uint32_t)S, 1);
+        /* fmt=8 sums the whole block inside the shader -- the weights are read
+         * once for every position -- so it wants ONE grid, not one per row. */
+        vkCmdDispatch(G.cmd, (uint32_t)((O + 7) / 8), fmt == 8 ? 1u : (uint32_t)S, 1);
         VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
         G.cmd_ready = 1; G.bound_S = S; G.bound_I = I; G.bound_O = O;
     }
@@ -730,7 +873,7 @@ static void wr_desc(VkDescriptorSet set, int n, const VkDescriptorBufferInfo *bi
  * main pipeline (dense matmuls, absorb attention). Returns 0 -> caller falls back. */
 static int eg_prepare_submit(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
                              ColiVkTensor *const *downs, const int *rows, int count,
-                             const float *x) {
+                             const float *x, const int *xrows) {
     if (!G.ready || !G.shader_gu || count < 1 || count > 64) return 0;
     ColiVkTensor *g0 = gates[0]; if (!g0) return 0;
     int D = g0->I, I = g0->O, fmt = g0->fmt, total = 0, off[64];
@@ -749,7 +892,16 @@ static int eg_prepare_submit(ColiVkTensor *const *gates, ColiVkTensor *const *up
         !scratch_reserve_mt(&G.eg_y, yb, G.memtype_cached)) return 0;   /* eg_y is read back -> cached */
     G.eg_prof = getenv("VK_PROF") != NULL;
     if (G.eg_prof) G.eg_t0 = vk_now();
-    memcpy(G.eg_x.ptr, x, xb);
+    int gather = xrows != NULL;
+    if (gather) {
+        if (!G.pipe_gr || !G.sx_rows || (D & 3) || !scratch_reserve(&G.sidx, (size_t)total * 4)) return 0;
+        memcpy(G.sidx.ptr, xrows, (size_t)total * 4);
+        VkDescriptorBufferInfo bi[3] = {{G.sx.buf, 0, VK_WHOLE_SIZE}, {G.sidx.buf, 0, VK_WHOLE_SIZE},
+                                        {G.eg_x.buf, 0, VK_WHOLE_SIZE}};
+        wr_desc(G.dset_gr, 3, bi);
+    } else {
+        memcpy(G.eg_x.ptr, x, xb);
+    }
     if (G.eg_prof) G.eg_t1 = vk_now();
 
     if (!G.eg_pool) {   /* one-time: 64 gate_up (6-binding) + 64 down (4-binding) sets */
@@ -782,22 +934,38 @@ static int eg_prepare_submit(ColiVkTensor *const *gates, ColiVkTensor *const *up
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VKCHECK(vkBeginCommandBuffer(G.eg_cmd, &begin), "eg beginCmd");
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
-    /* phase 1: fused gate+up+silu -> hidden (per expert, bound to its x/hidden slices) */
-    vkCmdBindPipeline(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_gu);
+    if (gather) {
+        vkCmdBindPipeline(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_gr);
+        vkCmdBindDescriptorSets(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_gr, 0, 1, &G.dset_gr, 0, NULL);
+        struct PCGR pg = {total, D / 4};
+        vkCmdPushConstants(G.eg_cmd, G.plyt_gr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pg), &pg);
+        vkCmdDispatch(G.eg_cmd, (uint32_t)(((size_t)total * (D / 4) + 255) / 256), 1, 1);
+        vkCmdPipelineBarrier(G.eg_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &mb, 0, NULL, 0, NULL);
+    }
+    /* phase 1: fused gate+up+silu -> hidden (per expert, bound to its x/hidden slices); an expert with many
+     * positions takes the tiled GEMM, which reads its weights once per 64 of them instead of once per position */
     for (int c = 0; c < count; c++) {
+        int tiled = rows[c] >= VK_GEMM_ROWS && fmt == 10 && G.pipe_gemm_gu && gates[c]->gs == 32;
+        VkPipelineLayout pl = tiled ? G.plyt_gemm_gu : G.plyt_gu;
         struct PCGU pc = pcgu(fmt, rows[c], D, I, gates[c]->rowWords, gates[c]->gs);
-        vkCmdBindDescriptorSets(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_gu, 0, 1, &G.eg_gu[c], 0, NULL);
-        vkCmdPushConstants(G.eg_cmd, G.plyt_gu, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(G.eg_cmd, (uint32_t)((I + 7) / 8), (uint32_t)rows[c], 1);
+        vkCmdBindPipeline(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tiled ? G.pipe_gemm_gu : G.pipe_gu);
+        vkCmdBindDescriptorSets(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &G.eg_gu[c], 0, NULL);
+        vkCmdPushConstants(G.eg_cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        if (tiled) vkCmdDispatch(G.eg_cmd, (uint32_t)((I + 63) / 64), (uint32_t)((rows[c] + 63) / 64), 1);
+        else vkCmdDispatch(G.eg_cmd, (uint32_t)((I + 7) / 8), (uint32_t)rows[c], 1);
     }
     vkCmdPipelineBarrier(G.eg_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     /* phase 2: down projection hidden -> y */
-    vkCmdBindPipeline(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe);
     for (int c = 0; c < count; c++) {
+        int tiled = rows[c] >= VK_GEMM_ROWS && dfmt == 10 && G.pipe_gemm && downs[c]->gs == 32;
+        VkPipelineLayout pl = tiled ? G.plyt_gemm : G.plyt;
         struct PC pc = {dfmt, rows[c], I, D, downs[c]->rowWords, downs[c]->gs};
-        vkCmdBindDescriptorSets(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt, 0, 1, &G.eg_dn[c], 0, NULL);
-        vkCmdPushConstants(G.eg_cmd, G.plyt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(G.eg_cmd, (uint32_t)((D + 7) / 8), (uint32_t)rows[c], 1);
+        vkCmdBindPipeline(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tiled ? G.pipe_gemm : G.pipe);
+        vkCmdBindDescriptorSets(G.eg_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &G.eg_dn[c], 0, NULL);
+        vkCmdPushConstants(G.eg_cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        if (tiled) vkCmdDispatch(G.eg_cmd, (uint32_t)((D + 63) / 64), (uint32_t)((rows[c] + 63) / 64), 1);
+        else vkCmdDispatch(G.eg_cmd, (uint32_t)((D + 7) / 8), (uint32_t)rows[c], 1);
     }
     VKCHECK(vkEndCommandBuffer(G.eg_cmd), "eg endCmd");
     if (G.eg_prof) G.eg_t3 = vk_now();
@@ -817,7 +985,62 @@ int coli_vk_expert_group_issue(ColiVkTensor *const *gates, ColiVkTensor *const *
                                ColiVkTensor *const *downs, const int *rows, int count,
                                const float *x) {
     if (G.eg_inflight) return 0;
-    return eg_prepare_submit(gates, ups, downs, rows, count, x);
+    return eg_prepare_submit(gates, ups, downs, rows, count, x, NULL);
+}
+
+/* Uploads a chunk's n input rows of D floats once, for coli_vk_expert_group_issue_rows. No group may be in flight. */
+int coli_vk_stream_rows(const float *x, int n, int D) {
+    int ok = G.ready && G.pipe_gr && !G.eg_inflight && n > 0 && scratch_reserve(&G.sx, (size_t)n * D * 4);
+    if (ok) memcpy(G.sx.ptr, x, (size_t)n * D * 4);
+    G.sx_rows = ok ? n : 0;
+    return ok;
+}
+
+/* coli_vk_expert_group_issue with inputs gathered on the GPU: packed row r is row xrows[r] of the last
+ * coli_vk_stream_rows. */
+int coli_vk_expert_group_issue_rows(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
+                                    ColiVkTensor *const *downs, const int *rows, int count, const int *xrows) {
+    if (G.eg_inflight) return 0;
+    return eg_prepare_submit(gates, ups, downs, rows, count, NULL, xrows);
+}
+
+/* The router gate (bf16 w, fmt 9) over the S rows the last coli_vk_stream_rows uploaded: y [S, w->O], with the
+ * values mvb_rows computes on the CPU. No expert group may be in flight (it shares the command buffer's queue
+ * order, not its buffers). Returns 0 -> the caller scores on the CPU. */
+int coli_vk_gate_rows(ColiVkTensor *w, int S, float *y) {
+    int ok = G.ready && G.pipe_gt && w && w->fmt == 9 && w->dev == 0 && S >= 1 && G.sx_rows == S &&
+             w->I % 64 == 0 && scratch_reserve_mt(&G.gt_out, (size_t)S * w->O * 4, G.memtype_cached);
+    if (!ok) return 0;
+    VkDescriptorBufferInfo bi[3] = {{G.sx.buf, 0, VK_WHOLE_SIZE}, {w->wbuf, 0, VK_WHOLE_SIZE},
+                                    {G.gt_out.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_gt, 3, bi);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_gt);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_gt, 0, 1, &G.dset_gt, 0, NULL);
+    struct PCGT pc = {S, w->I, w->O, w->rowWords};
+    vkCmdPushConstants(G.cmd, G.plyt_gt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)((w->O + 31) / 32), (uint32_t)((S + 31) / 32), 1);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(y, G.gt_out.ptr, (size_t)S * w->O * 4);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+/* Joins the in-flight group and lends its packed outputs in place, valid until the next group is issued. */
+const float *coli_vk_expert_group_take_ptr(void) {
+    if (!G.eg_inflight) return NULL;
+    G.eg_inflight = 0;
+    if (vk_fence_wait(G.dev, G.eg_fence) != VK_SUCCESS) {
+        fprintf(stderr, "[VK] expert-group fence wait failed — disabling GPU offload\n");
+        G.ready = 0; return NULL;
+    }
+    return (const float *)G.eg_y.ptr;
 }
 
 /* Join the in-flight group and read back the packed outputs. */
@@ -843,7 +1066,7 @@ int coli_vk_expert_group(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
                          ColiVkTensor *const *downs, const int *rows, int count,
                          float *y, const float *x) {
     if (G.eg_inflight) return 0;
-    if (!eg_prepare_submit(gates, ups, downs, rows, count, x)) return 0;
+    if (!eg_prepare_submit(gates, ups, downs, rows, count, x, NULL)) return 0;
     return coli_vk_expert_group_take(y);
 }
 
@@ -933,10 +1156,11 @@ static int upload_tensor_d2(ColiVkTensor **out, const void *weights, const float
         !(fmt == 4 && gs >= 8 && gs % 8 == 0)) return 0;
     ColiVkTensor *t = calloc(1, sizeof(*t));
     if (!t) return 0;
-    t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I); t->gs = (fmt == 4 || fmt == 7) ? gs : 0;
+    t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I);
+    t->gs = (fmt == 4 || fmt == 7 || fmt == 8) ? gs : 0;
     t->dev = 1;
     size_t stride = (size_t)t->rowWords * 4;
-    size_t cpu_rb = fmt == 1 ? (size_t)I
+    size_t cpu_rb = (fmt == 1 || fmt == 8) ? (size_t)I
                   : fmt == 5 ? ((size_t)I + 63) / 64 * 24 : (size_t)(I + 1) / 2;
     size_t sfl = scale_floats(fmt, I, O, gs);
     t->wbytes = stride * (size_t)O;
@@ -1339,6 +1563,330 @@ int coli_vk_matmul_pair(ColiVkTensor **t1p, float *y1, const void *w1, const flo
     return 1;
 }
 
+/* `count` independent resident matmuls of one fmt over S positions in ONE submit. x holds
+ * each input [S*I_c] back to back, y receives each output [S*O_c] the same way. */
+int coli_vk_matmul_batch(ColiVkTensor *const *ts, int count, float *y, const float *x, int S) {
+    if (!G.ready || S < 1 || count < 1 || count > VK_BATCH_MAX || !ts[0]) return 0;
+    int fmt = ts[0]->fmt;
+    if (fmt == 8 && S > 8) return 0;                /* the shader accumulates at most 8 positions */
+    size_t xo[VK_BATCH_MAX], yo[VK_BATCH_MAX], xb = 0, yb = 0;
+    for (int c = 0; c < count; c++) {
+        if (!ts[c] || ts[c]->fmt != fmt) return 0;
+        xo[c] = xb; yo[c] = yb;                    /* 256-byte segments satisfy any storage offset alignment */
+        xb += ((size_t)S * ts[c]->I * 4 + 255) & ~(size_t)255;
+        yb += ((size_t)S * ts[c]->O * 4 + 255) & ~(size_t)255;
+    }
+    if (!scratch_reserve(&G.x, xb) || !scratch_reserve_mt(&G.y, yb, G.memtype_cached)) return 0;
+    if (!G.mb_pool) {
+        VkDescriptorPoolSize ps = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4 * VK_BATCH_MAX};
+        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = VK_BATCH_MAX, .poolSizeCount = 1, .pPoolSizes = &ps};
+        VKCHECK(vkCreateDescriptorPool(G.dev, &dpi, NULL, &G.mb_pool), "batch descPool");
+        VkDescriptorSetLayout l[VK_BATCH_MAX];
+        for (int c = 0; c < VK_BATCH_MAX; c++) l[c] = G.dsl;
+        VkDescriptorSetAllocateInfo dsa = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = G.mb_pool, .descriptorSetCount = VK_BATCH_MAX, .pSetLayouts = l};
+        VKCHECK(vkAllocateDescriptorSets(G.dev, &dsa, G.mb_set), "batch descSets");
+    }
+    const float *xs = x;
+    for (int c = 0; c < count; c++) {
+        size_t in = (size_t)S * ts[c]->I, outn = (size_t)S * ts[c]->O;
+        memcpy((char *)G.x.ptr + xo[c], xs, in * 4);
+        xs += in;
+        VkDescriptorBufferInfo bi[4] = {
+            {G.x.buf, xo[c], in * 4}, {ts[c]->wbuf, 0, VK_WHOLE_SIZE},
+            {ts[c]->sbuf, 0, VK_WHOLE_SIZE}, {G.y.buf, yo[c], outn * 4}};
+        wr_desc(G.mb_set[c], 4, bi);
+    }
+
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe);
+    for (int c = 0; c < count; c++) {
+        ColiVkTensor *t = ts[c];
+        struct PC pc = {fmt, S, t->I, t->O, t->rowWords, t->gs};
+        vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt, 0, 1, &G.mb_set[c], 0, NULL);
+        vkCmdPushConstants(G.cmd, G.plyt, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(G.cmd, (uint32_t)((t->O + 7) / 8), fmt == 8 ? 1u : (uint32_t)S, 1);
+    }
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    double vp0 = G.eg_prof ? vk_now() : 0;
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (G.eg_prof) { double vp1 = vk_now(); g_vsub_ms += vp1 - vp0; vp0 = vp1; }
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    if (G.eg_prof) { g_vwait_ms += vk_now() - vp0; vkprof_tick(); }
+    float *ys = y;
+    for (int c = 0; c < count; c++) {
+        size_t outn = (size_t)S * ts[c]->O;
+        memcpy(ys, (char *)G.y.ptr + yo[c], outn * 4);
+        ys += outn;
+    }
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+/* Row-major block GEMM (fmt 8, gs 32): y[S,O] = x[S,I] W^T through qmatmul_gemm.spv's shared-memory tiles.
+ * The GEMV re-reads the weights per 8 positions; this reads them once per 64. Returns 0 -> caller falls back. */
+int coli_vk_gemm(ColiVkTensor **tensor, float *y, const float *x, const void *weights, const float *scales,
+                 int fmt, int S, int I, int O, int gs) {
+    if (!G.ready || !G.pipe_gemm || fmt != 8 || gs != 32 || S < 1) return 0;
+    if (!upload_tensor(tensor, weights, scales, fmt, I, O, gs)) return 0;
+    ColiVkTensor *t = *tensor;
+    size_t xb = (size_t)S * I * 4, yb = (size_t)S * O * 4;
+    if (!scratch_reserve(&G.x, xb) || !scratch_reserve_mt(&G.y, yb, G.memtype_cached)) return 0;
+    memcpy(G.x.ptr, x, xb);
+    VkDescriptorBufferInfo bi[4] = {
+        {G.x.buf, 0, VK_WHOLE_SIZE}, {t->wbuf, 0, VK_WHOLE_SIZE},
+        {t->sbuf, 0, VK_WHOLE_SIZE}, {G.y.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_gemm, 4, bi);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_gemm);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_gemm, 0, 1, &G.dset_gemm, 0, NULL);
+    struct PC pc = {fmt, S, I, O, t->rowWords, t->gs};
+    vkCmdPushConstants(G.cmd, G.plyt_gemm, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)((O + 63) / 64), (uint32_t)((S + 63) / 64), 1);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    double vp0 = G.eg_prof ? vk_now() : 0;
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (G.eg_prof) { double vp1 = vk_now(); g_vsub_ms += vp1 - vp0; vp0 = vp1; }
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    if (G.eg_prof) { g_vwait_ms += vk_now() - vp0; vkprof_tick(); }
+    memcpy(y, G.y.ptr, yb);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+
+/* V4.1 sparse attention over S positions in one submit: kv rows below rows0 come from kv0, the rest from kv1
+ * (the split layout of coli_sparse_attend_split); q and out are [S, H, hd]. Returns 0 -> caller runs the CPU. */
+int coli_vk_sparse_attention(float *out, const float *q, const float *kv0, int rows0, const float *kv1, int rows1,
+                             const int *idx, int S, int H, int hd, int count, const float *sinks, float scale) {
+    if (!G.ready || !G.pipe_sa || S < 1 || hd > 512 || count > 1024 || count < 1) return 0;
+    size_t qb = (size_t)S * H * hd * 4, kb = (size_t)(rows0 + rows1) * hd * 4, ib = (size_t)S * count * 4;
+    if (!scratch_reserve(&G.sa_q, qb) || !scratch_reserve(&G.sa_kv, kb ? kb : 4) || !scratch_reserve(&G.sa_idx, ib) ||
+        !scratch_reserve(&G.sa_sink, (size_t)H * 4) || !scratch_reserve_mt(&G.sa_out, qb, G.memtype_cached)) return 0;
+    memcpy(G.sa_q.ptr, q, qb);
+    memcpy(G.sa_kv.ptr, kv0, (size_t)rows0 * hd * 4);
+    if (rows1) memcpy((char *)G.sa_kv.ptr + (size_t)rows0 * hd * 4, kv1, (size_t)rows1 * hd * 4);
+    G.sa_kv_rows = rows0 + rows1;
+    memcpy(G.sa_idx.ptr, idx, ib);
+    memcpy(G.sa_sink.ptr, sinks, (size_t)H * 4);
+    VkDescriptorBufferInfo bi[5] = {
+        {G.sa_q.buf, 0, VK_WHOLE_SIZE}, {G.sa_kv.buf, 0, VK_WHOLE_SIZE}, {G.sa_idx.buf, 0, VK_WHOLE_SIZE},
+        {G.sa_sink.buf, 0, VK_WHOLE_SIZE}, {G.sa_out.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_sa, 5, bi);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_sa);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_sa, 0, 1, &G.dset_sa, 0, NULL);
+    struct PCSA pc = {S, H, hd, count, scale};
+    vkCmdPushConstants(G.cmd, G.plyt_sa, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)H, (uint32_t)S, 1);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(out, G.sa_out.ptr, qb);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+/* Uploads a layer's attention rows (kv0 then kv1, hd floats each) once, for coli_vk_attn_prefill calls that pass
+ * kv0 = NULL: every block of the layer reads the same rows. */
+int coli_vk_attn_kv(const float *kv0, int rows0, const float *kv1, int rows1, int hd) {
+    size_t kb = (size_t)(rows0 + rows1) * hd * 4;
+    int ok = G.ready && scratch_reserve(&G.sa_kv, kb ? kb : 4);
+    if (ok) {
+        memcpy(G.sa_kv.ptr, kv0, (size_t)rows0 * hd * 4);
+        if (rows1) memcpy((char *)G.sa_kv.ptr + (size_t)rows0 * hd * 4, kv1, (size_t)rows1 * hd * 4);
+    }
+    G.sa_kv_rows = ok ? rows0 + rows1 : -1;
+    return ok;
+}
+
+/* Indexer scores out[t, j] = sum_h relu(q[t,h] . k[j]) * w[t,h] for S queries against L keys (masks and top-k are
+ * the caller's). q [S, H, D], k [L, D], w [S, H], out [S, L]. Returns 0 -> caller scores on the CPU. */
+int coli_vk_index_scores(float *out, const float *q, int S, const float *k, int L, const float *w, int H, int D) {
+    if (!G.ready || !G.pipe_is || S < 1 || L < 1 || (size_t)S * L > ((size_t)1 << 31)) return 0;
+    size_t qb = (size_t)S * H * D * 4, kb = (size_t)L * D * 4, wb = (size_t)S * H * 4, ob = (size_t)S * L * 4;
+    if (!scratch_reserve(&G.is_q, qb) || !scratch_reserve(&G.is_k, kb) || !scratch_reserve(&G.is_w, wb) ||
+        !scratch_reserve_mt(&G.is_out, ob, G.memtype_cached)) return 0;
+    memcpy(G.is_q.ptr, q, qb);
+    memcpy(G.is_k.ptr, k, kb);
+    memcpy(G.is_w.ptr, w, wb);
+    VkDescriptorBufferInfo bi[4] = {{G.is_q.buf, 0, VK_WHOLE_SIZE}, {G.is_k.buf, 0, VK_WHOLE_SIZE},
+                                    {G.is_w.buf, 0, VK_WHOLE_SIZE}, {G.is_out.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_is, 4, bi);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_is);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_is, 0, 1, &G.dset_is, 0, NULL);
+    struct PCIS pc = {S, L, H, D};
+    vkCmdPushConstants(G.cmd, G.plyt_is, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)((L + 63) / 64), (uint32_t)((S + 63) / 64), 1);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(out, G.is_out.ptr, ob);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+/* Records one strided GEMM of the attention chain with descriptor set `set`. */
+static void ap_gemm(VkDescriptorSet set, const ColiVkTensor *t, VkBuffer x, int xstride, int xoff, VkBuffer y,
+                    int ystride, int yoff, int S) {
+    VkDescriptorBufferInfo bi[4] = {{x, 0, VK_WHOLE_SIZE}, {t->wbuf, 0, VK_WHOLE_SIZE},
+                                    {t->sbuf, 0, VK_WHOLE_SIZE}, {y, 0, VK_WHOLE_SIZE}};
+    wr_desc(set, 4, bi);
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_gs);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_gs, 0, 1, &set, 0, NULL);
+    struct PCS pc = {t->fmt, S, t->I, t->O, t->rowWords, t->gs, xstride, xoff, ystride, yoff};
+    vkCmdPushConstants(G.cmd, G.plyt_gs, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)((t->O + 63) / 64), (uint32_t)((S + 63) / 64), 1);
+}
+
+static void ap_rope_rows(VkDescriptorSet set, VkBuffer v, int S, int H, int hd, int rd, int inverse) {
+    VkDescriptorBufferInfo bi[2] = {{v, 0, VK_WHOLE_SIZE}, {G.ap_tab.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(set, 2, bi);
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_rope);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_rope, 0, 1, &set, 0, NULL);
+    struct PCR pc = {S, H, hd, rd, inverse};
+    vkCmdPushConstants(G.cmd, G.plyt_rope, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)(((size_t)S * H * (rd / 2) + 255) / 256), 1, 1);
+}
+
+static void ap_barrier(void) {
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                           VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(G.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL,
+                         0, NULL);
+}
+
+/* A fresh prefill block's attention from the q latent to the output projection in one submit: q = wq_b(qr), RoPE,
+ * sparse attention, inverse RoPE, the G grouped wo_a blocks, wo_b. q, the heads and the grouped latent stay in VRAM;
+ * only qr, the kv rows, the index lists and the output cross the bus. tab holds the S rows' cos/sin pairs
+ * ([S, rd/2, 2]). The GEMMs sum like qmatmul_gemm.comp; RoPE may differ from the CPU's in the low bits.
+ * Returns 0 -> the caller runs the separate steps. */
+int coli_vk_attn_prefill(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int groups, ColiVkTensor *wo_b,
+                         const float *qr, int S, const float *tab, int rd, const float *kv0, int rows0,
+                         const float *kv1, int rows1, const int *idx, int count, int H, int hd, const float *sinks,
+                         float scale, float *out) {
+    int ok = G.ready && G.pipe_gs && G.pipe_rope && G.pipe_sa && S >= 1 && groups >= 1 && groups <= 10 &&
+             hd <= 512 && count >= 1 && count <= 1024 && wq_b && wo_b && wq_b->fmt == 8 && wo_b->fmt == 8 &&
+             wq_b->O == H * hd && wo_b->I == groups * (wo_a[0] ? wo_a[0]->O : 0);
+    int per_group = H * hd / groups;
+    for (int g = 0; ok && g < groups; g++)
+        ok = wo_a[g] && wo_a[g]->fmt == 8 && wo_a[g]->I == per_group && wo_a[g]->O == wo_a[0]->O;
+    if (!ok) return 0;
+    int lora = wo_a[0]->O, width = groups * lora, dim = wo_b->O, ql = wq_b->I;
+    size_t qb = (size_t)S * H * hd * 4, kb = (size_t)(rows0 + rows1) * hd * 4, ib = (size_t)S * count * 4;
+    size_t tb = (size_t)S * rd * 4, ob = (size_t)S * dim * 4;
+    int held = !kv0 && G.sa_kv_rows == rows0 + rows1;   /* coli_vk_attn_kv uploaded this layer's rows */
+    if ((!kv0 && !held) || !scratch_reserve(&G.ap_qr, (size_t)S * ql * 4) || !scratch_reserve(&G.ap_tab, tb) ||
+        !scratch_reserve(&G.ap_q, qb) || !scratch_reserve(&G.ap_heads, qb) ||
+        !scratch_reserve(&G.ap_grp, (size_t)S * width * 4) || !scratch_reserve(&G.ap_y, ob) ||
+        (!held && !scratch_reserve(&G.sa_kv, kb ? kb : 4)) || !scratch_reserve(&G.sa_idx, ib) ||
+        !scratch_reserve(&G.sa_sink, (size_t)H * 4) || !scratch_reserve_mt(&G.ap_out, ob, G.memtype_cached))
+        return 0;
+    memcpy(G.ap_qr.ptr, qr, (size_t)S * ql * 4);
+    memcpy(G.ap_tab.ptr, tab, tb);
+    if (!held) {
+        memcpy(G.sa_kv.ptr, kv0, (size_t)rows0 * hd * 4);
+        if (rows1) memcpy((char *)G.sa_kv.ptr + (size_t)rows0 * hd * 4, kv1, (size_t)rows1 * hd * 4);
+        G.sa_kv_rows = rows0 + rows1;
+    }
+    memcpy(G.sa_idx.ptr, idx, ib);
+    memcpy(G.sa_sink.ptr, sinks, (size_t)H * 4);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    ap_gemm(G.ap_gs[0], wq_b, G.ap_qr.buf, ql, 0, G.ap_q.buf, H * hd, 0, S);
+    ap_barrier();
+    ap_rope_rows(G.ap_rope[0], G.ap_q.buf, S, H, hd, rd, 0);
+    ap_barrier();
+    VkDescriptorBufferInfo sb[5] = {
+        {G.ap_q.buf, 0, VK_WHOLE_SIZE}, {G.sa_kv.buf, 0, VK_WHOLE_SIZE}, {G.sa_idx.buf, 0, VK_WHOLE_SIZE},
+        {G.sa_sink.buf, 0, VK_WHOLE_SIZE}, {G.ap_heads.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_sa, 5, sb);
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_sa);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_sa, 0, 1, &G.dset_sa, 0, NULL);
+    struct PCSA pa = {S, H, hd, count, scale};
+    vkCmdPushConstants(G.cmd, G.plyt_sa, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pa), &pa);
+    vkCmdDispatch(G.cmd, (uint32_t)H, (uint32_t)S, 1);
+    ap_barrier();
+    ap_rope_rows(G.ap_rope[1], G.ap_heads.buf, S, H, hd, rd, 1);
+    ap_barrier();
+    for (int g = 0; g < groups; g++)
+        ap_gemm(G.ap_gs[1 + g], wo_a[g], G.ap_heads.buf, H * hd, g * per_group, G.ap_grp.buf, width, g * lora, S);
+    ap_barrier();
+    ap_gemm(G.ap_gs[1 + groups], wo_b, G.ap_grp.buf, width, 0, G.ap_y.buf, dim, 0, S);
+    ap_barrier();
+    VkBufferCopy rg = {0, 0, ob};
+    vkCmdCopyBuffer(G.cmd, G.ap_y.buf, G.ap_out.buf, 1, &rg);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(out, G.ap_out.ptr, ob);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
+
+/* The shared expert for S rows in one submit: gate = w1 x, up = w3 x, SwiGLU (clamped at the limit set by
+ * coli_vk_set_swiglu_limit), out = w2 (gate); only x and out cross the bus. Returns 0 -> the caller runs the steps. */
+int coli_vk_shared_prefill(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, int S, float *out) {
+    int ok = G.ready && G.pipe_gs && G.pipe_sw && G.ap_pool && S >= 1 && w1 && w3 && w2 && w1->fmt == 8 &&
+             w3->fmt == 8 && w2->fmt == 8 && w1->O == w3->O && w1->I == w3->I && w2->I == w1->O;
+    if (!ok) return 0;
+    int D = w1->I, I = w1->O, O = w2->O;
+    size_t xb = (size_t)S * D * 4, hb = (size_t)S * I * 4, ob = (size_t)S * O * 4;
+    if (!scratch_reserve(&G.sh_x, xb) || !scratch_reserve(&G.sh_g, hb) || !scratch_reserve(&G.sh_u, hb) ||
+        !scratch_reserve(&G.sh_y, ob) || !scratch_reserve_mt(&G.sh_out, ob, G.memtype_cached)) return 0;
+    memcpy(G.sh_x.ptr, x, xb);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    ap_gemm(G.ap_gs[0], w1, G.sh_x.buf, D, 0, G.sh_g.buf, I, 0, S);
+    ap_gemm(G.ap_gs[1], w3, G.sh_x.buf, D, 0, G.sh_u.buf, I, 0, S);
+    ap_barrier();
+    VkDescriptorBufferInfo bi[2] = {{G.sh_g.buf, 0, VK_WHOLE_SIZE}, {G.sh_u.buf, 0, VK_WHOLE_SIZE}};
+    wr_desc(G.dset_sw, 2, bi);
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_sw);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.plyt_sw, 0, 1, &G.dset_sw, 0, NULL);
+    struct PCSW pc = {S * I, g_swiglu_limit};
+    vkCmdPushConstants(G.cmd, G.plyt_sw, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd, (uint32_t)(((size_t)S * I + 255) / 256), 1, 1);
+    ap_barrier();
+    ap_gemm(G.ap_gs[2], w2, G.sh_g.buf, I, 0, G.sh_y.buf, O, 0, S);
+    ap_barrier();
+    VkBufferCopy rg = {0, 0, ob};
+    vkCmdCopyBuffer(G.cmd, G.sh_y.buf, G.sh_out.buf, 1, &rg);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(out, G.sh_out.ptr, ob);
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    return 1;
+}
 
 /* q-prep chain: [q_a + kv_a pair] -> rmsnorm(q_latent) -> [q_b], recorded in ONE
  * command buffer with compute barriers — one submit+fence where the engine paid
@@ -1595,6 +2143,27 @@ void coli_vk_shutdown(void) {
         vkDestroyPipelineLayout(G.dev, G.plyt_att, NULL);
         vkDestroyDescriptorSetLayout(G.dev, G.dsl_att, NULL);
         vkDestroyShaderModule(G.dev, G.shader_att, NULL);
+    }
+    if (G.shader_sa) {
+        vkDestroyDescriptorPool(G.dev, G.dpool_sa, NULL);
+        vkDestroyPipeline(G.dev, G.pipe_sa, NULL);
+        vkDestroyPipelineLayout(G.dev, G.plyt_sa, NULL);
+        vkDestroyDescriptorSetLayout(G.dev, G.dsl_sa, NULL);
+        vkDestroyShaderModule(G.dev, G.shader_sa, NULL);
+    }
+    if (G.shader_gemm_gu) {
+        vkDestroyDescriptorPool(G.dev, G.dpool_gemm_gu, NULL);
+        vkDestroyPipeline(G.dev, G.pipe_gemm_gu, NULL);
+        vkDestroyPipelineLayout(G.dev, G.plyt_gemm_gu, NULL);
+        vkDestroyDescriptorSetLayout(G.dev, G.dsl_gemm_gu, NULL);
+        vkDestroyShaderModule(G.dev, G.shader_gemm_gu, NULL);
+    }
+    if (G.shader_gemm) {
+        vkDestroyDescriptorPool(G.dev, G.dpool_gemm, NULL);
+        vkDestroyPipeline(G.dev, G.pipe_gemm, NULL);
+        vkDestroyPipelineLayout(G.dev, G.plyt_gemm, NULL);
+        vkDestroyDescriptorSetLayout(G.dev, G.dsl_gemm, NULL);
+        vkDestroyShaderModule(G.dev, G.shader_gemm, NULL);
     }
     for (VkWArena *a = g_warena; a;) {   /* weight arenas: unmapped/freed with the device */
         VkWArena *nx = a->next;

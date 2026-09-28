@@ -1,0 +1,88 @@
+#version 450
+// Tiled GEMM for prefill blocks: y[s,o] = sum_i x[s,i] * W[o,i] * scale[o, i/gs], W fp8 (fmt 8, f32 scales) or
+// MXFP4 (fmt 10, ue8m0 byte scales). A 64x64 (o, s) tile per workgroup, K steps of 32 inputs (one scale group,
+// gs == 32) staged in shared memory; each thread owns 4x4 outputs. x [S, I] and y [S, O] are row-major.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X  { float x[]; };
+layout(std430, binding = 1) readonly buffer W  { uint  w[]; };
+layout(std430, binding = 2) readonly buffer Sc { float scale[]; };
+layout(std430, binding = 2) readonly buffer ScU { uint scu[]; };   // same buffer: fmt 10's packed scale bytes
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+// Same buffer: y lands in host memory over PCIe, where one 16-byte store beats four scattered ones.
+layout(std430, binding = 3) writeonly buffer Y4 { vec4 y4[]; };
+
+layout(push_constant) uniform P { int fmt, S, I, O, rowWords, gs; } p;
+
+const int TO = 64, TS = 64, TK = 32;
+shared float ws[TK][TO + 1];
+shared float xs[TK][TS + 1];
+
+// Same decode as qmatmul.comp's e4m3: explicit subnormals (fp32 denormals flush on RADV), 0x7F/0xFF stay NaN.
+float e4m3(uint word, int lane) {
+    uint b = (word >> (uint(lane) * 8u)) & 0xffu;
+    if ((b & 0x7fu) == 0x7fu) return uintBitsToFloat(0x7fc00000u);
+    uint e = (b >> 3) & 0xfu, m = b & 0x7u;
+    float v = e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    return (b & 0x80u) != 0u ? -v : v;
+}
+
+float mx4(uint word, int lane) {
+    uint n = (word >> (uint(lane) * 4u)) & 0xfu;
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[n & 7u];
+    return (n & 8u) != 0u ? -v : v;
+}
+
+float e8b(uint idx) { return uintBitsToFloat(((scu[idx >> 2] >> ((idx & 3u) * 8u)) & 0xffu) << 23); }
+
+void main() {
+    int o0 = int(gl_WorkGroupID.x) * TO, s0 = int(gl_WorkGroupID.y) * TS;
+    int tid = int(gl_LocalInvocationID.x), tx = tid & 15, ty = tid >> 4;
+    int ng = (p.I + TK - 1) / TK;
+    float acc[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
+    for (int k0 = 0; k0 < p.I; k0 += TK) {
+        if (p.fmt == 10) {
+            for (int j = tid; j < TO * (TK / 8); j += 256) {   // 64 rows x 4 words of nibbles
+                int r = j >> 2, wq = j & 3, o = o0 + r, i = k0 + wq * 8;
+                uint pk = 0u;
+                float sc = 0.0;
+                if (o < p.O && i < p.I) { pk = w[uint(o) * uint(p.rowWords) + uint(i >> 3)]; sc = e8b(uint(o * ng + k0 / TK)); }
+                for (int b = 0; b < 8; b++) ws[wq * 8 + b][r] = (o < p.O && i + b < p.I) ? mx4(pk, b) * sc : 0.0;
+            }
+        } else {
+            for (int j = tid; j < TO * (TK / 4); j += 256) {   // 64 rows x 8 words of weights
+                int r = j >> 3, wq = j & 7, o = o0 + r, i = k0 + wq * 4;
+                uint pk = 0u;
+                float sc = 0.0;
+                if (o < p.O && i < p.I) { pk = w[uint(o) * uint(p.rowWords) + uint(i >> 2)]; sc = scale[o * ng + k0 / TK]; }
+                for (int b = 0; b < 4; b++) ws[wq * 4 + b][r] = (o < p.O && i + b < p.I) ? e4m3(pk, b) * sc : 0.0;
+            }
+        }
+        for (int j = tid; j < TS * TK; j += 256) {             // 64 positions x 32 inputs of x
+            int r = j >> 5, kk = j & 31, s = s0 + r;
+            xs[kk][r] = (s < p.S && k0 + kk < p.I) ? x[s * p.I + k0 + kk] : 0.0;
+        }
+        barrier();
+        for (int kk = 0; kk < TK; kk++) {
+            vec4 wa = vec4(ws[kk][tx * 4], ws[kk][tx * 4 + 1], ws[kk][tx * 4 + 2], ws[kk][tx * 4 + 3]);
+            vec4 xb = vec4(xs[kk][ty * 4], xs[kk][ty * 4 + 1], xs[kk][ty * 4 + 2], xs[kk][ty * 4 + 3]);
+            for (int b = 0; b < 4; b++) {
+                acc[0][b] += wa.x * xb[b]; acc[1][b] += wa.y * xb[b];
+                acc[2][b] += wa.z * xb[b]; acc[3][b] += wa.w * xb[b];
+            }
+        }
+        barrier();
+    }
+    int oq = o0 + tx * 4;
+    for (int b = 0; b < 4; b++) {
+        int s = s0 + ty * 4 + b;
+        if (s >= p.S) continue;
+        if ((p.O & 3) == 0 && oq + 3 < p.O) {
+            y4[(s * p.O + oq) >> 2] = vec4(acc[0][b], acc[1][b], acc[2][b], acc[3][b]);
+        } else {
+            for (int a = 0; a < 4; a++) if (oq + a < p.O) y[s * p.O + oq + a] = acc[a][b];
+        }
+    }
+}

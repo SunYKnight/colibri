@@ -1,0 +1,17 @@
+#version 450
+// dst row r = src row idx[r], D floats each (D % 4 == 0): an expert group's inputs gathered in VRAM from the chunk's
+// positions, which then cross the bus once instead of once per routed expert.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer S { vec4 src[]; };
+layout(std430, binding = 1) readonly buffer I { int idx[]; };
+layout(std430, binding = 2) writeonly buffer T { vec4 dst[]; };
+
+layout(push_constant) uniform P { int rows, D4; } p;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= uint(p.rows) * uint(p.D4)) return;
+    uint r = k / uint(p.D4), i = k % uint(p.D4);
+    dst[k] = src[uint(idx[r]) * uint(p.D4) + i];
+}

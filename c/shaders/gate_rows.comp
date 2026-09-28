@@ -1,0 +1,54 @@
+#version 450
+// The MoE router's gate for a block of rows: y[s,o] = sum_i x[s,i] * W[o,i], W bf16 (two per word, low half
+// first). Bit-identical to mvb_rows' AVX2 path: each output keeps 8 fused-multiply-add chains, chain l taking
+// i = l, l+8, l+16, ... in order from zero, and folds them as hsum256 does:
+// ((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7)). So routing matches the CPU exactly. A 32x32 (s, o) tile per
+// workgroup, K steps of 64 staged in shared memory; each thread owns 2 rows x 2 outputs.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };   // [S, I]
+layout(std430, binding = 1) readonly buffer W { uint  w[]; };   // [O, rowWords] bf16 pairs
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };  // [S, O]
+
+layout(push_constant) uniform P { int S, I, O, rowWords; } p;
+
+const int TS = 32, TO = 32, TK = 64;
+shared float xs[TS][TK + 1];
+shared float ws[TO][TK + 1];
+
+void main() {
+    int o0 = int(gl_WorkGroupID.x) * TO, s0 = int(gl_WorkGroupID.y) * TS;
+    int tid = int(gl_LocalInvocationID.x), tx = tid & 15, ty = tid >> 4;
+    precise float acc[2][2][8];
+    for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int l = 0; l < 8; l++) acc[a][b][l] = 0.0;
+    for (int k0 = 0; k0 < p.I; k0 += TK) {
+        for (int j = tid; j < TO * (TK / 2); j += 256) {   // 32 rows x 32 words of bf16 pairs
+            int r = j >> 5, wq = j & 31, o = o0 + r;
+            uint pk = o < p.O ? w[uint(o) * uint(p.rowWords) + uint((k0 >> 1) + wq)] : 0u;
+            ws[r][2 * wq] = uintBitsToFloat(pk << 16);
+            ws[r][2 * wq + 1] = uintBitsToFloat(pk & 0xffff0000u);
+        }
+        for (int j = tid; j < TS * TK; j += 256) {
+            int r = j >> 6, kk = j & 63, s = s0 + r;
+            xs[r][kk] = s < p.S ? x[uint(s) * uint(p.I) + uint(k0 + kk)] : 0.0;
+        }
+        barrier();
+        for (int k8 = 0; k8 < TK; k8 += 8)
+            for (int l = 0; l < 8; l++) {
+                float x0 = xs[2 * ty][k8 + l], x1 = xs[2 * ty + 1][k8 + l];
+                float w0 = ws[2 * tx][k8 + l], w1 = ws[2 * tx + 1][k8 + l];
+                acc[0][0][l] = fma(w0, x0, acc[0][0][l]);
+                acc[0][1][l] = fma(w1, x0, acc[0][1][l]);
+                acc[1][0][l] = fma(w0, x1, acc[1][0][l]);
+                acc[1][1][l] = fma(w1, x1, acc[1][1][l]);
+            }
+        barrier();
+    }
+    for (int a = 0; a < 2; a++)
+        for (int b = 0; b < 2; b++) {
+            int s = s0 + 2 * ty + a, o = o0 + 2 * tx + b;
+            precise float lo = (acc[a][b][0] + acc[a][b][4]) + (acc[a][b][2] + acc[a][b][6]);
+            precise float hi = (acc[a][b][1] + acc[a][b][5]) + (acc[a][b][3] + acc[a][b][7]);
+            if (s < p.S && o < p.O) y[uint(s) * uint(p.O) + uint(o)] = lo + hi;
+        }
+}

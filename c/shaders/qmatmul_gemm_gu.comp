@@ -1,0 +1,86 @@
+#version 450
+// Tiled fused gate+up for an expert over many positions: hid[s,o] = silu(clamp(g)) * clamp(u), g and u the
+// MXFP4 (fmt 10, ue8m0 byte scales, gs == 32) matmuls of x. Same bindings and push constants as
+// qmatmul_gate_up.comp, which re-reads the weights per position; this reads them once per 64.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X  { float x[]; };
+layout(std430, binding = 1) readonly buffer WG { uint  wg[]; };
+layout(std430, binding = 2) readonly buffer SG { uint  gsu[]; };
+layout(std430, binding = 3) readonly buffer WU { uint  wu[]; };
+layout(std430, binding = 4) readonly buffer SU { uint  usu[]; };
+layout(std430, binding = 5) writeonly buffer H { float hid[]; };
+layout(std430, binding = 5) writeonly buffer H4 { vec4 hid4[]; };
+
+layout(push_constant) uniform P { int fmt, S, I, O, rowWords, gs; float limit; int pad; } p;
+
+const int TO = 64, TS = 64, TK = 32;
+shared float wgs[TK][TO + 1];
+shared float wus[TK][TO + 1];
+shared float xs[TK][TS + 1];
+
+float mx4(uint word, int lane) {
+    uint n = (word >> (uint(lane) * 4u)) & 0xfu;
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[n & 7u];
+    return (n & 8u) != 0u ? -v : v;
+}
+
+float e8b(uint wd, uint idx) { return uintBitsToFloat(((wd >> ((idx & 3u) * 8u)) & 0xffu) << 23); }
+
+void main() {
+    int o0 = int(gl_WorkGroupID.x) * TO, s0 = int(gl_WorkGroupID.y) * TS;
+    int tid = int(gl_LocalInvocationID.x), tx = tid & 15, ty = tid >> 4;
+    int ng = (p.I + TK - 1) / TK;
+    float ag[4][4], au[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) { ag[a][b] = 0.0; au[a][b] = 0.0; }
+    for (int k0 = 0; k0 < p.I; k0 += TK) {
+        for (int j = tid; j < TO * (TK / 8); j += 256) {       // 64 rows x 4 words of nibbles, both matrices
+            int r = j >> 2, wq = j & 3, o = o0 + r, i = k0 + wq * 8;
+            uint pg = 0u, pu = 0u;
+            float sg = 0.0, su = 0.0;
+            if (o < p.O && i < p.I) {
+                uint wi = uint(o) * uint(p.rowWords) + uint(i >> 3), si = uint(o * ng + k0 / TK);
+                pg = wg[wi]; pu = wu[wi];
+                sg = e8b(gsu[si >> 2], si); su = e8b(usu[si >> 2], si);
+            }
+            for (int b = 0; b < 8; b++) {
+                bool live = o < p.O && i + b < p.I;
+                wgs[wq * 8 + b][r] = live ? mx4(pg, b) * sg : 0.0;
+                wus[wq * 8 + b][r] = live ? mx4(pu, b) * su : 0.0;
+            }
+        }
+        for (int j = tid; j < TS * TK; j += 256) {
+            int r = j >> 5, kk = j & 31, s = s0 + r;
+            xs[kk][r] = (s < p.S && k0 + kk < p.I) ? x[s * p.I + k0 + kk] : 0.0;
+        }
+        barrier();
+        for (int kk = 0; kk < TK; kk++) {
+            vec4 g4 = vec4(wgs[kk][tx * 4], wgs[kk][tx * 4 + 1], wgs[kk][tx * 4 + 2], wgs[kk][tx * 4 + 3]);
+            vec4 u4 = vec4(wus[kk][tx * 4], wus[kk][tx * 4 + 1], wus[kk][tx * 4 + 2], wus[kk][tx * 4 + 3]);
+            vec4 xb = vec4(xs[kk][ty * 4], xs[kk][ty * 4 + 1], xs[kk][ty * 4 + 2], xs[kk][ty * 4 + 3]);
+            for (int b = 0; b < 4; b++) {
+                ag[0][b] += g4.x * xb[b]; ag[1][b] += g4.y * xb[b]; ag[2][b] += g4.z * xb[b]; ag[3][b] += g4.w * xb[b];
+                au[0][b] += u4.x * xb[b]; au[1][b] += u4.y * xb[b]; au[2][b] += u4.z * xb[b]; au[3][b] += u4.w * xb[b];
+            }
+        }
+        barrier();
+    }
+    int oq = o0 + tx * 4;
+    for (int b = 0; b < 4; b++) {
+        int s = s0 + ty * 4 + b;
+        if (s >= p.S) continue;
+        vec4 h;
+        for (int a = 0; a < 4; a++) {
+            float g = ag[a][b], u = au[a][b];
+            if (p.limit > 0.0) {
+                if (g > p.limit) g = p.limit;
+                if (u > p.limit) u = p.limit;
+                if (u < -p.limit) u = -p.limit;
+            }
+            h[a] = (g / (1.0 + exp(-g))) * u;
+        }
+        if ((p.O & 3) == 0 && oq + 3 < p.O) hid4[(s * p.O + oq) >> 2] = h;
+        else for (int a = 0; a < 4; a++) if (oq + a < p.O) hid[s * p.O + oq + a] = h[a];
+    }
+}

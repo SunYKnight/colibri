@@ -41,6 +41,13 @@ int  coli_vk_matmul(ColiVkTensor **tensor,
                     float *y, const float *x,
                     const void *weights, const float *scales,
                     int fmt, int S, int I, int O, int gs);
+/* Up to 16 independent resident matmuls of one fmt over S positions in ONE submit: x holds
+ * each input [S*I_c] back to back and y receives each output [S*O_c] the same way. */
+int  coli_vk_matmul_batch(ColiVkTensor *const *tensors, int count, float *y, const float *x, int S);
+/* Row-major block GEMM for prefill: y[S,O] = x[S,I] W^T, fmt 8 with gs 32 only, tiled in shared
+ * memory (needs qmatmul_gemm.spv beside the main shader). Returns 0 -> caller falls back. */
+int  coli_vk_gemm(ColiVkTensor **tensor, float *y, const float *x, const void *weights, const float *scales,
+                  int fmt, int S, int I, int O, int gs);
 
 /* Fused first half of the expert MLP in ONE dispatch (VK equivalent of
  * grouped_hidden_w4_dual): hidden[s,o] = silu(gate(x)) * up(x), reading x once for both
@@ -68,8 +75,42 @@ int  coli_vk_expert_group_issue(ColiVkTensor *const *gates, ColiVkTensor *const 
 int  coli_vk_expert_group_take(float *y);
 
 /* Upload a resident tensor without computing (expert tier: gate/up/down uploaded once,
- * then driven by coli_vk_expert_group). Returns 0 on failure/unsupported fmt. */
+ * then driven by coli_vk_expert_group). fmt 10 is MXFP4 whose `scales` are the raw ue8m0
+ * group bytes [O, I/grp], passed as-is. Returns 0 on failure/unsupported fmt. */
 int  coli_vk_tensor_ensure(ColiVkTensor **tensor, const void *weights, const float *scales, int fmt, int I, int O, int grp);
+/* Refill a resident tensor with new weights of the same shape (a staging slot); no GPU work may read it. */
+int  coli_vk_tensor_rewrite(ColiVkTensor *t, const void *weights, const float *scales);
+/* Streamed expert groups: upload a chunk's n input rows (D floats, D % 4 == 0) once, issue groups whose packed row
+ * r is row xrows[r] of them (gathered on the GPU), and read a group's outputs in place until the next issue.
+ * Each returns 0 / NULL when the caller must use the copying calls. */
+int  coli_vk_stream_rows(const float *x, int n, int D);
+int  coli_vk_expert_group_issue_rows(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
+                                     ColiVkTensor *const *downs, const int *rows, int count, const int *xrows);
+const float *coli_vk_expert_group_take_ptr(void);
+/* The router gate (bf16, fmt 9) over the S rows of the last coli_vk_stream_rows: y [S, w->O], bit-identical to
+ * the CPU's 8-lane FMA sums. Returns 0 -> caller scores on the CPU. */
+int  coli_vk_gate_rows(ColiVkTensor *w, int S, float *y);
+/* Indexer scores out[t, j] = sum_h relu(q[t,h,:] . k[j,:]) * w[t,h]; q [S, H, D], k [L, D], w [S, H], out [S, L],
+ * S * L <= 2^31. Returns 0 -> caller scores on the CPU. */
+int  coli_vk_index_scores(float *out, const float *q, int S, const float *k, int L, const float *w, int H, int D);
+/* The shared expert (fp8 w1, w3, w2) for S rows in one submit: out [S, w2->O] = w2(SwiGLU(w1 x, w3 x)), the
+ * SwiGLU clamped at the limit coli_vk_set_swiglu_limit set. Returns 0 -> caller runs the steps. */
+int  coli_vk_shared_prefill(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, int S, float *out);
+/* Upload a layer's attention rows once; coli_vk_attn_prefill with kv0 = NULL then reads them (rows0 + rows1 must
+ * match). Returns 0 -> pass the rows to every call. */
+int  coli_vk_attn_kv(const float *kv0, int rows0, const float *kv1, int rows1, int hd);
+/* A fresh prefill block's attention from the q latent qr [S, wq_b->I] to out [S, wo_b->O] in one submit: wq_b,
+ * RoPE (tab: the S rows' cos/sin pairs, [S, rd/2, 2]), sparse attention over kv0/kv1 and idx as in
+ * coli_vk_sparse_attention, inverse RoPE, the `groups` wo_a blocks and wo_b; the intermediates stay in VRAM.
+ * Returns 0 -> caller runs the steps separately. */
+int  coli_vk_attn_prefill(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int groups, ColiVkTensor *wo_b,
+                          const float *qr, int S, const float *tab, int rd, const float *kv0, int rows0,
+                          const float *kv1, int rows1, const int *idx, int count, int H, int hd,
+                          const float *sinks, float scale, float *out);
+/* V4.1 sparse attention over S positions: rows below rows0 from kv0, the rest from kv1; q/out [S,H,hd], hd <= 512,
+ * count <= 1024. Returns 0 -> caller runs the CPU kernel. */
+int  coli_vk_sparse_attention(float *out, const float *q, const float *kv0, int rows0, const float *kv1, int rows1,
+                             const int *idx, int S, int H, int hd, int count, const float *sinks, float scale);
 
 /* SECOND DEVICE (COLI_VK_DEV2): a self-contained context on another Vulkan GPU that
  * hosts ONLY tier experts and runs ONLY the async expert-group path. devidx: -1 =

@@ -1,0 +1,61 @@
+#version 450
+// V4.1 sparse attention for a prefill block, one workgroup per (head, position): the query against a list of kv rows
+// (window rows first, then compressed rows; -1 = unreachable), softmax with the head's sink in the denominator,
+// then the weighted sum of the same rows (MQA: every head reads the same kv). Mirrors coli_sparse_attend_split.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q   { float q[]; };     // [S, H, hd]
+layout(std430, binding = 1) readonly buffer KV  { float kv[]; };    // [rows, hd]
+layout(std430, binding = 2) readonly buffer IDX { int idx[]; };     // [S, count]
+layout(std430, binding = 3) readonly buffer SNK { float sink[]; };  // [H]
+layout(std430, binding = 4) writeonly buffer O  { float o[]; };     // [S, H, hd]
+
+layout(push_constant) uniform P { int S, H, hd, count; float scale; } p;
+
+shared float qs[512];
+shared float score[1024];
+shared float red[256];
+
+void main() {
+    int h = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y);
+    int tid = int(gl_LocalInvocationID.x);
+    int lane = int(gl_SubgroupInvocationID), sgsize = int(gl_SubgroupSize), sg = int(gl_SubgroupID);
+    int nsg = 256 / sgsize;
+    uint qb = (uint(s) * uint(p.H) + uint(h)) * uint(p.hd);
+    for (int i = tid; i < p.hd; i += 256) qs[i] = q[qb + uint(i)];
+    barrier();
+    for (int j = sg; j < p.count; j += nsg) {
+        int r = idx[s * p.count + j];
+        float dot = 0.0;
+        if (r >= 0) for (int i = lane; i < p.hd; i += sgsize) dot += qs[i] * kv[uint(r) * uint(p.hd) + uint(i)];
+        dot = subgroupAdd(dot);
+        if (lane == 0) score[j] = r >= 0 ? dot * p.scale : uintBitsToFloat(0xff800000u);
+    }
+    barrier();
+    float best = -1e30;
+    for (int j = tid; j < p.count; j += 256) best = max(best, score[j]);
+    red[tid] = best;
+    barrier();
+    for (int w = 128; w > 0; w >>= 1) { if (tid < w) red[tid] = max(red[tid], red[tid + w]); barrier(); }
+    best = red[0];
+    barrier();
+    float part = 0.0;
+    for (int j = tid; j < p.count; j += 256) {
+        float e = score[j] > -1e30 ? exp(score[j] - best) : 0.0;
+        score[j] = e;
+        part += e;
+    }
+    red[tid] = part;
+    barrier();
+    for (int w = 128; w > 0; w >>= 1) { if (tid < w) red[tid] += red[tid + w]; barrier(); }
+    float denom = red[0] + exp(sink[h] - best);
+    for (int i = tid; i < p.hd; i += 256) {
+        float acc = 0.0;
+        for (int j = 0; j < p.count; j++) {
+            int r = idx[s * p.count + j];
+            if (r >= 0) acc += score[j] * kv[uint(r) * uint(p.hd) + uint(i)];
+        }
+        o[qb + uint(i)] = acc / denom;
+    }
+}

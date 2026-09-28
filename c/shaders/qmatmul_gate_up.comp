@@ -18,6 +18,8 @@ layout(std430, binding = 1) readonly buffer WG { uint  wg[]; };   // gate weight
 layout(std430, binding = 2) readonly buffer SG { float gscale[]; };
 layout(std430, binding = 3) readonly buffer WU { uint  wu[]; };   // up weights
 layout(std430, binding = 4) readonly buffer SU { float uscale[]; };
+layout(std430, binding = 2) readonly buffer SGU { uint gsu[]; };  // same buffers: fmt 10's packed ue8m0 bytes
+layout(std430, binding = 4) readonly buffer SUU { uint usu[]; };
 layout(std430, binding = 5) writeonly buffer H { float hid[]; };
 
 layout(push_constant) uniform P {
@@ -32,6 +34,15 @@ shared float xsh[6144];
 
 float i8(uint w, int l) { int b = int((w >> (uint(l) * 8u)) & 0xffu); if (b >= 128) b -= 256; return float(b); }
 float i4(uint w, int l) { return float(int((w >> (uint(l) * 4u)) & 0xfu) - 8); }
+// fmt=7 MXFP4: e2m1 nibble, bit3 = sign, low nibble = even column; f32 scale per gs inputs.
+float mx4(uint w, int l) {
+    uint n = (w >> (uint(l) * 4u)) & 0xfu;
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[n & 7u];
+    return (n & 8u) != 0u ? -v : v;
+}
+// fmt=10 scale: byte idx of a packed ue8m0 buffer as 2^(b-127).
+float e8b(uint wd, uint idx) { return uintBitsToFloat(((wd >> ((idx & 3u) * 8u)) & 0xffu) << 23); }
 
 void main() {
     int s   = int(gl_WorkGroupID.y);
@@ -81,14 +92,20 @@ void main() {
                 g += ga * gscale[sb + uint(gi)];
                 u += ua * uscale[sb + uint(gi)];
             }
-        } else if (p.fmt == 4) { // grouped int4: nibble decode, per-word group scale (gs%8==0)
+        } else if (p.fmt == 4 || p.fmt == 7 || p.fmt == 10) { // grouped int4 or MXFP4: nibble decode, per-word group scale
             int words = (p.I + 7) / 8, ng = (p.I + p.gs - 1) / p.gs;
             uint sb = uint(o) * uint(ng);
             for (int wi = lane; wi < words; wi += sgsize) {
                 uint gp = wg[rb + uint(wi)], upk = wu[rb + uint(wi)]; int i0 = wi * 8;
                 float ga = 0.0, ua = 0.0;
-                for (int k = 0; k < 8; k++) { int i = i0 + k; if (i < p.I) { float xv = xsh[i]; ga += xv * i4(gp, k); ua += xv * i4(upk, k); } }
-                float sc_g = gscale[sb + uint(i0 / p.gs)], sc_u = uscale[sb + uint(i0 / p.gs)];
+                if (p.fmt == 4) {
+                    for (int k = 0; k < 8; k++) { int i = i0 + k; if (i < p.I) { float xv = xsh[i]; ga += xv * i4(gp, k); ua += xv * i4(upk, k); } }
+                } else {
+                    for (int k = 0; k < 8; k++) { int i = i0 + k; if (i < p.I) { float xv = xsh[i]; ga += xv * mx4(gp, k); ua += xv * mx4(upk, k); } }
+                }
+                uint gi = sb + uint(i0 / p.gs);
+                float sc_g = p.fmt == 10 ? e8b(gsu[gi >> 2], gi) : gscale[gi];
+                float sc_u = p.fmt == 10 ? e8b(usu[gi >> 2], gi) : uscale[gi];
                 g += ga * sc_g; u += ua * sc_u;
             }
         } else { // int4
@@ -99,7 +116,7 @@ void main() {
             }
         }
         float gt = subgroupAdd(g), ut = subgroupAdd(u);
-        if (p.fmt != 5 && p.fmt != 4) { gt *= gscale[o]; ut *= uscale[o]; }   // per-row formats only
+        if (p.fmt != 5 && p.fmt != 4 && p.fmt != 7 && p.fmt != 10) { gt *= gscale[o]; ut *= uscale[o]; }   // per-row only
         if (p.limit > 0.0) {
             if (gt > p.limit) gt = p.limit;
             if (ut > p.limit) ut = p.limit;

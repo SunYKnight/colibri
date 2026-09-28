@@ -1,0 +1,62 @@
+#version 450
+// qmatmul_gemm.comp's fp8 path (fmt 8, f32 scales, gs == 32) over strided device buffers, for a chain that keeps its
+// intermediates in VRAM: row s of x starts at xoff + s * xstride, row s of y at yoff + s * ystride (in floats).
+// Same tiles and the same summation order per output, so the values match qmatmul_gemm.comp.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X  { float x[]; };
+layout(std430, binding = 1) readonly buffer W  { uint  w[]; };
+layout(std430, binding = 2) readonly buffer Sc { float scale[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform P { int fmt, S, I, O, rowWords, gs, xstride, xoff, ystride, yoff; } p;
+
+const int TO = 64, TS = 64, TK = 32;
+shared float ws[TK][TO + 1];
+shared float xs[TK][TS + 1];
+
+// Same decode as qmatmul.comp's e4m3: explicit subnormals (fp32 denormals flush on RADV), 0x7F/0xFF stay NaN.
+float e4m3(uint word, int lane) {
+    uint b = (word >> (uint(lane) * 8u)) & 0xffu;
+    if ((b & 0x7fu) == 0x7fu) return uintBitsToFloat(0x7fc00000u);
+    uint e = (b >> 3) & 0xfu, m = b & 0x7u;
+    float v = e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    return (b & 0x80u) != 0u ? -v : v;
+}
+
+void main() {
+    int o0 = int(gl_WorkGroupID.x) * TO, s0 = int(gl_WorkGroupID.y) * TS;
+    int tid = int(gl_LocalInvocationID.x), tx = tid & 15, ty = tid >> 4;
+    int ng = (p.I + TK - 1) / TK;
+    float acc[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
+    for (int k0 = 0; k0 < p.I; k0 += TK) {
+        for (int j = tid; j < TO * (TK / 4); j += 256) {   // 64 rows x 8 words of weights
+            int r = j >> 3, wq = j & 7, o = o0 + r, i = k0 + wq * 4;
+            uint pk = 0u;
+            float sc = 0.0;
+            if (o < p.O && i < p.I) { pk = w[uint(o) * uint(p.rowWords) + uint(i >> 2)]; sc = scale[o * ng + k0 / TK]; }
+            for (int b = 0; b < 4; b++) ws[wq * 4 + b][r] = (o < p.O && i + b < p.I) ? e4m3(pk, b) * sc : 0.0;
+        }
+        for (int j = tid; j < TS * TK; j += 256) {             // 64 positions x 32 inputs of x
+            int r = j >> 5, kk = j & 31, s = s0 + r;
+            xs[kk][r] = (s < p.S && k0 + kk < p.I) ? x[p.xoff + s * p.xstride + k0 + kk] : 0.0;
+        }
+        barrier();
+        for (int kk = 0; kk < TK; kk++) {
+            vec4 wa = vec4(ws[kk][tx * 4], ws[kk][tx * 4 + 1], ws[kk][tx * 4 + 2], ws[kk][tx * 4 + 3]);
+            vec4 xb = vec4(xs[kk][ty * 4], xs[kk][ty * 4 + 1], xs[kk][ty * 4 + 2], xs[kk][ty * 4 + 3]);
+            for (int b = 0; b < 4; b++) {
+                acc[0][b] += wa.x * xb[b]; acc[1][b] += wa.y * xb[b];
+                acc[2][b] += wa.z * xb[b]; acc[3][b] += wa.w * xb[b];
+            }
+        }
+        barrier();
+    }
+    int oq = o0 + tx * 4;
+    for (int b = 0; b < 4; b++) {
+        int s = s0 + ty * 4 + b;
+        if (s < p.S)
+            for (int a = 0; a < 4; a++) if (oq + a < p.O) y[p.yoff + s * p.ystride + oq + a] = acc[a][b];
+    }
+}

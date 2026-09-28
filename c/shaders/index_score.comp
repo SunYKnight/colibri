@@ -1,0 +1,57 @@
+#version 450
+// V4.1 indexer scores for a block of queries: out[t, j] = sum_h relu(q[t,h,:] . k[j,:]) * w[t,h], for t < S and
+// j < L (masks and top-k stay on the host). A 64x64 (t, j) tile per workgroup, each thread 4x4 outputs; per head the
+// dot runs over the head dim in steps of 16 staged in shared memory.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };    // [S, H, D]
+layout(std430, binding = 1) readonly buffer K { float k[]; };    // [L, D]
+layout(std430, binding = 2) readonly buffer W { float w[]; };    // [S, H]
+layout(std430, binding = 3) writeonly buffer O { float o[]; };   // [S, L]
+
+layout(push_constant) uniform P { int S, L, H, D; } p;
+
+const int TT = 64, TJ = 64, TK = 16;
+shared float qs[TK][TT + 1];
+shared float ks[TK][TJ + 1];
+
+void main() {
+    int t0 = int(gl_WorkGroupID.y) * TT, j0 = int(gl_WorkGroupID.x) * TJ;
+    int tid = int(gl_LocalInvocationID.x), tx = tid & 15, ty = tid >> 4;
+    float total[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) total[a][b] = 0.0;
+    for (int h = 0; h < p.H; h++) {
+        float dot[4][4];
+        for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) dot[a][b] = 0.0;
+        for (int d0 = 0; d0 < p.D; d0 += TK) {
+            for (int i = tid; i < TT * TK; i += 256) {
+                int r = i >> 4, kk = i & 15, t = t0 + r, j = j0 + r;
+                qs[kk][r] = t < p.S && d0 + kk < p.D ? q[(uint(t) * uint(p.H) + uint(h)) * uint(p.D) + uint(d0 + kk)] : 0.0;
+                ks[kk][r] = j < p.L && d0 + kk < p.D ? k[uint(j) * uint(p.D) + uint(d0 + kk)] : 0.0;
+            }
+            barrier();
+            for (int kk = 0; kk < TK; kk++) {
+                vec4 qa = vec4(qs[kk][ty * 4], qs[kk][ty * 4 + 1], qs[kk][ty * 4 + 2], qs[kk][ty * 4 + 3]);
+                vec4 kb = vec4(ks[kk][tx * 4], ks[kk][tx * 4 + 1], ks[kk][tx * 4 + 2], ks[kk][tx * 4 + 3]);
+                for (int a = 0; a < 4; a++) {
+                    dot[a][0] += qa[a] * kb.x; dot[a][1] += qa[a] * kb.y;
+                    dot[a][2] += qa[a] * kb.z; dot[a][3] += qa[a] * kb.w;
+                }
+            }
+            barrier();
+        }
+        for (int a = 0; a < 4; a++) {
+            int t = t0 + ty * 4 + a;
+            float wt = t < p.S ? w[uint(t) * uint(p.H) + uint(h)] : 0.0;
+            for (int b = 0; b < 4; b++) if (dot[a][b] > 0.0) total[a][b] += dot[a][b] * wt;
+        }
+    }
+    for (int a = 0; a < 4; a++) {
+        int t = t0 + ty * 4 + a;
+        if (t < p.S)
+            for (int b = 0; b < 4; b++) {
+                int j = j0 + tx * 4 + b;
+                if (j < p.L) o[uint(t) * uint(p.L) + uint(j)] = total[a][b];
+            }
+    }
+}

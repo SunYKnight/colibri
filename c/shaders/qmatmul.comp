@@ -23,6 +23,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer X  { float x[]; };
 layout(std430, binding = 1) readonly buffer W  { uint  w[]; };   // row o at o*rowWords
 layout(std430, binding = 2) readonly buffer Sc { float scale[]; };
+layout(std430, binding = 2) readonly buffer ScU { uint scu[]; };  // same buffer: fmt 10's packed ue8m0 bytes
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform P {
@@ -55,6 +56,27 @@ float mx4(uint word, int lane) {
     float v = lut[n & 7u];
     return (n & 8u) != 0u ? -v : v;
 }
+// fmt=10 scale: ue8m0 group byte idx of the packed buffer, 2^(b-127) with the byte placed as the exponent.
+float e8b(uint idx) { return uintBitsToFloat(((scu[idx >> 2] >> ((idx & 3u) * 8u)) & 0xffu) << 23); }
+// fmt=8 fp8-e4m3 (DeepSeek V4.1 dense): sign, 4-bit exponent (bias 7), 3-bit
+// mantissa. deepseek_v41.c's AVX2 path decodes this by reinterpreting the byte
+// as a float and rescaling by 2^120, which relies on the seven e4m3 subnormals
+// surviving as float subnormals. That does NOT hold here: RADV runs fp32
+// compute with denormals flushed, so 0x01..0x07 came back as exactly zero.
+// Measured, not assumed -- it is what the exact-decode conformance case caught.
+// So the exponent is rebuilt explicitly and the subnormal case is its own
+// branch, which needs no denormal support at any point.
+//   normal    (e != 0): 2^(e-7) * (1 + m/8)  -> exponent field e+120, mantissa m<<20
+//   subnormal (e == 0): 2^-6   * (m/8)       -> m * 2^-9, exact in fp32
+// 0x7F/0xFF are e4m3's NaNs and stay NaN rather than reading as +-480.
+float e4m3(uint word, int lane) {
+    uint b = (word >> (uint(lane) * 8u)) & 0xffu;
+    if ((b & 0x7fu) == 0x7fu) return uintBitsToFloat(0x7fc00000u);
+    uint e = (b >> 3) & 0xfu, m = b & 0x7u;
+    float v = e == 0u ? float(m) * 0.001953125           // 2^-9
+                      : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    return (b & 0x80u) != 0u ? -v : v;
+}
 
 void main() {
     int s   = int(gl_WorkGroupID.y);
@@ -75,6 +97,64 @@ void main() {
 
     for (int o = int(gl_WorkGroupID.x) * nsg + sg; o < p.O; o += stride) {
         uint rowBase = uint(o) * uint(p.rowWords);
+        // fmt=8 at one position: 16 weights per lane per step via fp16, exact for every code once scaled by 2^8.
+        if (p.fmt == 8 && p.S == 1 && (p.gs & 15) == 0) {
+            int ng = (p.I + p.gs - 1) / p.gs, full = p.I >> 4;
+            uint sb = uint(o) * uint(ng);
+            float acc = 0.0;
+            for (int c = lane; c < full; c += sgsize) {
+                uint wb = rowBase + uint(c) * 4u;
+                uvec4 pk = uvec4(w[wb], w[wb + 1u], w[wb + 2u], w[wb + 3u]);
+                int i0 = c * 16;
+                float part = 0.0;
+                uint nan = 0u;
+                for (int k = 0; k < 4; k++) {
+                    uint v = pk[k];
+                    nan |= ((v & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;   // a byte is 0x7F/0xFF
+                    uint lo = (v & 0xFFu) | ((v & 0xFF00u) << 8);
+                    uint hi = ((v >> 16) & 0xFFu) | ((v >> 8) & 0xFF0000u);
+                    vec2 a = unpackHalf2x16(((lo & 0x007F007Fu) << 7) | ((lo & 0x00800080u) << 8));
+                    vec2 b = unpackHalf2x16(((hi & 0x007F007Fu) << 7) | ((hi & 0x00800080u) << 8));
+                    int i = i0 + k * 4;
+                    vec4 xv = staged ? vec4(xsh[i], xsh[i + 1], xsh[i + 2], xsh[i + 3])
+                                     : vec4(x[i], x[i + 1], x[i + 2], x[i + 3]);
+                    part += dot(vec4(a, b), xv);
+                }
+                if (nan != 0u) part = uintBitsToFloat(0x7fc00000u);   // NaN propagates, as on the CPU
+                acc += part * (scale[sb + uint(i0 / p.gs)] * 256.0);
+            }
+            for (int i = full * 16 + lane; i < p.I; i += sgsize)
+                acc += e4m3(w[rowBase + uint(i >> 2)], i & 3) * (staged ? xsh[i] : x[i]) * scale[sb + uint(i / p.gs)];
+            float tot = subgroupAdd(acc);
+            if (lane == 0) y[o] = tot;
+            continue;
+        }
+        // fmt=8: one pass over the row serves up to 8 positions (x position-minor); host caps S at 8.
+        if (p.fmt == 8) {
+            float acc[8];
+            int SS = min(p.S, 8);
+            for (int k = 0; k < 8; k++) acc[k] = 0.0;
+            int words = (p.I + 3) / 4, ng = (p.I + p.gs - 1) / p.gs;
+            uint sb = uint(o) * uint(ng);
+            for (int wi = lane; wi < words; wi += sgsize) {
+                uint pk = w[rowBase + uint(wi)]; int i0 = wi * 4;
+                float sc0 = scale[sb + uint(i0 / p.gs)];
+                float wv[4];
+                for (int k = 0; k < 4; k++) wv[k] = e4m3(pk, k);
+                // x is position-minor (x[i*S + s]) so one weight word meets its S inputs contiguously.
+                for (int k = 0; k < 4; k++) {
+                    int i = i0 + k;
+                    if (i >= p.I) break;
+                    int xb = i * p.S;
+                    for (int s2 = 0; s2 < SS; s2++) acc[s2] += x[xb + s2] * wv[k] * sc0;
+                }
+            }
+            for (int s2 = 0; s2 < SS; s2++) {
+                float tot8 = subgroupAdd(acc[s2]);
+                if (lane == 0) y[s2 * p.O + o] = tot8;
+            }
+            continue;
+        }
         float sum = 0.0;
         if (p.fmt == 1) {
             int words = (p.I + 3) / 4;
@@ -106,7 +186,7 @@ void main() {
                 }
                 sum += a * scale[sb + uint(g)];
             }
-        } else if (p.fmt == 4 || p.fmt == 7) { // grouped int4 (#298 semantics) or MXFP4:
+        } else if (p.fmt == 4 || p.fmt == 7 || p.fmt == 10) { // grouped int4 (#298 semantics) or MXFP4:
             // nibble decode, one scale per gs inputs — gs % 8 == 0 (host-gated), so a
             // packed word never straddles a group and its scale multiplies the 8-wide
             // partial. Per-row scale must NOT run.
@@ -122,7 +202,15 @@ void main() {
                     for (int k = 0; k < 8; k++) { int i = i0 + k;
                         if (i < p.I) a += (staged ? xsh[i] : x[xoff + i]) * mx4(pk, k); }
                 }
-                sum += a * scale[sb + uint(i0 / p.gs)];
+                uint g = sb + uint(i0 / p.gs);
+                sum += a * (p.fmt == 10 ? e8b(g) : scale[g]);
+            }
+        } else if (p.fmt == 9) { // bf16: two weights per word, low half first; unscaled
+            int words = (p.I + 1) / 2;
+            for (int wi = lane; wi < words; wi += sgsize) {
+                uint pk = w[rowBase + uint(wi)]; int i = wi * 2;
+                sum += (staged ? xsh[i] : x[xoff + i]) * uintBitsToFloat(pk << 16);
+                if (i + 1 < p.I) sum += (staged ? xsh[i + 1] : x[xoff + i + 1]) * uintBitsToFloat(pk & 0xFFFF0000u);
             }
         } else { // int4
             int words = (p.I + 7) / 8;
@@ -135,6 +223,7 @@ void main() {
             }
         }
         float tot = subgroupAdd(sum);
-        if (lane == 0) y[s * p.O + o] = (p.fmt == 5 || p.fmt == 4 || p.fmt == 7) ? tot : tot * scale[o];
+        if (lane == 0) y[s * p.O + o] =
+            (p.fmt == 5 || p.fmt == 4 || p.fmt == 7 || p.fmt == 8 || p.fmt == 9 || p.fmt == 10) ? tot : tot * scale[o];
     }
 }

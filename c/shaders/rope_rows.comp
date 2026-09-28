@@ -1,0 +1,24 @@
+#version 450
+// RoPE on the trailing rd entries of every head of v [S, H, hd], as pairs, with row s at the table's row s
+// ([S, rd/2, 2] cos/sin). inverse undoes the rotation. Mirrors rope_apply.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer V { float v[]; };
+layout(std430, binding = 1) readonly buffer T { float tab[]; };
+
+layout(push_constant) uniform P { int S, H, hd, rd, inverse; } p;
+
+void main() {
+    int half_rd = p.rd / 2;
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= uint(p.S) * uint(p.H) * uint(half_rd)) return;
+    int i = int(k % uint(half_rd));
+    uint sh = k / uint(half_rd);          // s * H + h
+    int s = int(sh / uint(p.H));
+    float c = tab[(s * half_rd + i) * 2], sn = tab[(s * half_rd + i) * 2 + 1];
+    if (p.inverse != 0) sn = -sn;
+    uint at = sh * uint(p.hd) + uint(p.hd - p.rd + 2 * i);
+    float a = v[at], b = v[at + 1u];
+    v[at] = a * c - b * sn;
+    v[at + 1u] = a * sn + b * c;
+}
