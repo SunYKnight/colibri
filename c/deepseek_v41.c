@@ -946,17 +946,22 @@ static void engram_hash(const Engram *e, int table, int pos, int64_t *out) {
     }
 }
 
-/* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
- * no n-gram spans it -- model.py passes ~image_mask as the engram's token_mask for the
- * same reason. */
-static void engram_push(Engram *e, const int *ids, int n, const uint8_t *image) {
-    if (e->history_len + n > e->history_cap) {
+/* The history grows lazily; a checkpoint restored into a process that has not run a forward yet still needs it. */
+static void engram_reserve(Engram *e, int need) {
+    if (need > e->history_cap) {
         int cap = e->history_cap ? e->history_cap : 1024;
-        while (cap < e->history_len + n) cap *= 2;
+        while (cap < need) cap *= 2;
         e->history = realloc(e->history, (size_t)cap * sizeof(int32_t));
         if (!e->history) { fprintf(stderr, "OOM growing the engram history\n"); exit(1); }
         e->history_cap = cap;
     }
+}
+
+/* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
+ * no n-gram spans it -- model.py passes ~image_mask as the engram's token_mask for the
+ * same reason. */
+static void engram_push(Engram *e, const int *ids, int n, const uint8_t *image) {
+    engram_reserve(e, e->history_len + n);
     for (int i = 0; i < n; i++) {
         int id = ids[i];
         int32_t compressed = ENGRAM_DEAD;
@@ -5204,6 +5209,7 @@ static V41Ckpt g_ckpt;
 static V41Ckpt g_roll;
 static int *g_ckpt_cold = NULL;      /* the previous cold prompt: its LCP is the boundary */
 static int g_ckpt_cold_len = 0;
+static int g_state_dirty = 0;        /* a checkpoint changed since V41_STATE_FILE was written */
 
 static int v41_prefix_cache(void) {
     static int on = -1;
@@ -5296,6 +5302,7 @@ static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
     k->published_layer = m->published_index_k ? m->published_index_layer : -1;
     k->len = len;
     k->valid = 1;
+    g_state_dirty = 1;
     if (v41_prefix_log()) fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len, k == &g_roll ? " (turn end)" : "");
 }
 
@@ -5319,10 +5326,10 @@ static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
         memcpy(l->cstate_kv, k->cstate_kv[i], (size_t)ratio * hd * sizeof(float));
         memcpy(l->cstate_score, k->cstate_score[i], (size_t)ratio * hd * sizeof(float));
     }
-    if (m->engram.history && k->engram_len > 0 &&
-        k->engram_len <= m->engram.history_cap)
-        memcpy(m->engram.history, k->engram_history,
-               (size_t)k->engram_len * sizeof(int32_t));
+    if (k->engram_len > 0 && m->engram.active) {
+        engram_reserve(&m->engram, k->engram_len);
+        memcpy(m->engram.history, k->engram_history, (size_t)k->engram_len * sizeof(int32_t));
+    }
     m->engram.history_len = k->engram_len;
     m->published_index_k = k->published_layer >= 0
                          ? m->L[k->published_layer].ikey : NULL;
@@ -5372,6 +5379,155 @@ static int v41_ckpt_hint(Model *m, Tok *tokenizer, const char *payload, int pref
     return at;
 }
 
+/* V41_STATE_FILE=<path>: both checkpoints survive a restart, so an engine stopped to free RAM for another model
+ * resumes a long conversation by reading its state (~100 MB at 10k tokens) instead of prefilling it again.
+ * Written after every turn that stored a checkpoint, read once at startup. The header fingerprints the build, the
+ * model directory, config.json and the cache geometry (--ctx included): a mismatch discards the file, because a
+ * restore into a different state gives wrong answers, not slow ones. */
+#define V41_STATE_MAGIC "COLIV41S"
+#define V41_STATE_VERSION 1u
+
+static const char *v41_state_path(void) {
+    const char *p = getenv("V41_STATE_FILE");
+    return p && *p ? p : NULL;
+}
+
+static uint64_t v41_fnv(uint64_t h, const void *data, size_t n) {
+    const unsigned char *b = (const unsigned char *)data;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static uint64_t v41_state_fingerprint(const Model *m, const char *snap) {
+    const Cfg *c = &m->c;
+    /* Any rebuild may change the arithmetic that produced a state, so a file belongs to one binary. */
+    static const char build[] = __DATE__ " " __TIME__;
+    uint64_t h = v41_fnv(1469598103934665603ULL, build, sizeof(build));
+    h = v41_fnv(h, snap, strlen(snap));
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/config.json", snap);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = v41_fnv(h, buf, n);
+        fclose(f);
+    }
+    int geometry[6] = { c->n_layers, c->head_dim, c->index_head_dim, c->window, c->max_positions, c->hc_mult };
+    h = v41_fnv(h, geometry, sizeof(geometry));
+    for (int i = 0; i < c->n_layers; i++) {
+        int layer[2] = { c->compress_ratio[i], c->kv_source[i] };
+        h = v41_fnv(h, layer, sizeof(layer));
+    }
+    return h;
+}
+
+/* One routine for both directions, so the reader cannot drift from the writer. */
+typedef struct { FILE *f; int writing, ok; } V41Io;
+
+static void v41_io(V41Io *io, void *p, size_t bytes) {
+    if (io->ok && bytes)
+        io->ok = (io->writing ? fwrite(p, 1, bytes, io->f) : fread(p, 1, bytes, io->f)) == bytes;
+}
+
+static void v41_state_slot(Model *m, V41Ckpt *k, V41Io *io) {
+    Cfg *c = &m->c;
+    int head[4] = { k->valid, k->len, k->published_layer, k->engram_len };
+    v41_io(io, head, sizeof(head));
+    if (!io->writing) {
+        k->valid = 0;   /* until every byte of the slot is in */
+        if (!io->ok || !head[0]) return;
+        if (head[1] <= 0 || head[1] > c->max_positions || head[2] < -1 || head[2] >= c->n_layers ||
+            head[3] < 0 || head[3] > c->max_positions || !v41_ckpt_alloc(m, k)) { io->ok = 0; return; }
+        k->len = head[1]; k->published_layer = head[2]; k->engram_len = head[3];
+    } else if (!k->valid) return;
+    int hd = c->head_dim;
+    v41_io(io, k->ids, (size_t)k->len * sizeof(int));
+    v41_io(io, k->engram_history, (size_t)k->engram_len * sizeof(int32_t));
+    for (int i = 0; i < c->n_layers; i++) {
+        v41_io(io, k->window[i], (size_t)c->window * hd * sizeof(float));
+        v41_io(io, k->window_pos[i], (size_t)c->window * sizeof(int));
+        if (!c->kv_source[i]) continue;
+        int ratio = c->compress_ratio[i];
+        size_t rows = kv_rows(c, ratio, k->len);
+        v41_io(io, k->ckv[i], rows * hd * sizeof(float));
+        v41_io(io, k->ikey[i], rows * c->index_head_dim * sizeof(float));
+        if (ratio <= 1) continue;
+        v41_io(io, k->cstate_kv[i], (size_t)ratio * hd * sizeof(float));
+        v41_io(io, k->cstate_score[i], (size_t)ratio * hd * sizeof(float));
+    }
+    if (!io->writing && io->ok) k->valid = 1;
+}
+
+static void v41_state_save(Model *m, const char *snap) {
+    const char *path = v41_state_path();
+    if (!path || !g_state_dirty) return;
+    g_state_dirty = 0;
+    double started = now_s();
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "[STATE] cannot write %s: %s\n", tmp, strerror(errno)); return; }
+#ifndef _WIN32
+    chmod(tmp, 0600);   /* the state encodes the conversation */
+#endif
+    char magic[8];
+    memcpy(magic, V41_STATE_MAGIC, sizeof(magic));
+    uint32_t version = V41_STATE_VERSION;
+    uint64_t fingerprint = v41_state_fingerprint(m, snap);
+    V41Io io = { f, 1, 1 };
+    v41_io(&io, magic, sizeof(magic));
+    v41_io(&io, &version, sizeof(version));
+    v41_io(&io, &fingerprint, sizeof(fingerprint));
+    v41_state_slot(m, &g_roll, &io);
+    v41_state_slot(m, &g_ckpt, &io);
+    long bytes = ftell(f);
+    if (fflush(f) != 0) io.ok = 0;
+#ifndef _WIN32
+    /* rename() without it can leave a renamed but empty file after a power loss */
+    if (io.ok && fsync(fileno(f)) != 0) io.ok = 0;
+#endif
+    if (fclose(f) != 0) io.ok = 0;
+    if (!io.ok || rename(tmp, path) != 0) {
+        fprintf(stderr, "[STATE] writing %s failed: %s\n", path, strerror(errno));
+        remove(tmp);
+        return;
+    }
+    fprintf(stderr, "[STATE] saved %d + %d tokens (%.1f MB) in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+            g_ckpt.valid ? g_ckpt.len : 0, bytes / 1e6, now_s() - started);
+}
+
+static void v41_state_load(Model *m, const char *snap) {
+    const char *path = v41_state_path();
+    if (!path) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno != ENOENT) fprintf(stderr, "[STATE] cannot read %s: %s\n", path, strerror(errno));
+        return;
+    }
+    double started = now_s();
+    char magic[8] = { 0 };
+    uint32_t version = 0;
+    uint64_t fingerprint = 0;
+    V41Io io = { f, 0, 1 };
+    v41_io(&io, magic, sizeof(magic));
+    v41_io(&io, &version, sizeof(version));
+    v41_io(&io, &fingerprint, sizeof(fingerprint));
+    const char *why = NULL;
+    if (!io.ok || memcmp(magic, V41_STATE_MAGIC, sizeof(magic)) != 0) why = "not a state file";
+    else if (version != V41_STATE_VERSION) why = "another format version";
+    else if (fingerprint != v41_state_fingerprint(m, snap)) why = "another build, model or --ctx";
+    else {
+        v41_state_slot(m, &g_roll, &io);
+        v41_state_slot(m, &g_ckpt, &io);
+        if (!io.ok) { g_roll.valid = g_ckpt.valid = 0; why = "truncated or damaged"; }
+    }
+    fclose(f);
+    if (why) fprintf(stderr, "[STATE] ignoring %s: %s\n", path, why);
+    else fprintf(stderr, "[STATE] loaded %d + %d tokens in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+                 g_ckpt.valid ? g_ckpt.len : 0, now_s() - started);
+}
+
 /* Control frames seen during a turn, shared so CANCEL means the same to the abort hook and the decode loop. */
 typedef struct { const char *id; int cancelled, stopped, eof; } V41Control;
 
@@ -5402,6 +5558,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
     coli_serve_stdio_init();
     int eos_ids[8];
     int n_eos = serve_eos(m, snap, eos_ids, 8);
+    v41_state_load(m, snap);
     coli_serve_write_ready(stdout, rss_gb());
     serve_emap(m);
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
@@ -5823,6 +5980,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
+        /* Before DONE: the gateway's process group can get SIGINT the moment the client has its answer (a hub
+         * switching models), and a save still running then would be lost. The reply text is already out. */
+        v41_state_save(m, snap);
         double wall = now_s() - turn_started;
         uint64_t turn_hits = m->hits - hits0, turn_miss = m->miss - miss0;
         ColiServeDone done = {
@@ -5838,6 +5998,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         serve_emap(m);
         coli_serve_command_dispose(&command);
     }
+    v41_state_save(m, snap);
     free(ids); free(logits);
 }
 
