@@ -521,6 +521,13 @@ static int v41_gpu_attn(void) {
     if (on < 0) on = getenv("V41_GPU_ATTN") ? atoi(getenv("V41_GPU_ATTN")) : 1;
     return on;
 }
+/* V41_GPU_DECODE (default 1): a decode step runs its attention (wq_b through wo_b) and its shared expert as one GPU
+ * submit each, and wq_a with wkv as one; the GPU's attention sums move the low bits against the CPU kernel. */
+static int v41_gpu_decode(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_GPU_DECODE") ? atoi(getenv("V41_GPU_DECODE")) : 1;
+    return on && v41_gpu_on();
+}
 
 #define GEMM_ROWS 512                   /* positions per GEMM submit; bounds the host-visible scratch */
 
@@ -2805,14 +2812,35 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     /* One pass of each matrix for the whole block of positions, rather than one
      * pass per position: wq_b alone is 42 MB, and during prefill this is the
      * difference between reading it once and reading it once per prompt token. */
-    mv8_rows(scratch, c->q_lora, &l->wq_a, x, dim, n);
+    int paired = 0, decode_chain = 0;
+#ifdef COLI_VULKAN
+    /* a decode step multiplies wq_a and wkv, which share the input, in one submit */
+    if (n == 1 && v41_gpu_decode() && w8_gpu_ready(&l->wq_a) && w8_gpu_ready(&l->wkv)) {
+        ColiVkTensor *pair[2] = { l->wq_a.vk, l->wkv.vk };
+        float *x2 = xmalloc((size_t)2 * dim * sizeof(float), "paired input");
+        float *y2 = xmalloc((size_t)(c->q_lora + hd) * sizeof(float), "paired output");
+        memcpy(x2, x, (size_t)dim * sizeof(float));
+        memcpy(x2 + dim, x, (size_t)dim * sizeof(float));
+        double t0 = now_s();
+        paired = coli_vk_matmul_batch(pair, 2, y2, x2, 1);
+        if (paired) {
+            double dt = now_s() - t0;
+            g_mv8_gpu_t += dt; g_mv8_t += dt; g_mv8_gpu_n += 2; g_mv8_n += 2;
+            memcpy(scratch, y2, (size_t)c->q_lora * sizeof(float));
+            memcpy(kv_raw, y2 + c->q_lora, (size_t)hd * sizeof(float));
+        }
+        free(x2); free(y2);
+    }
+    decode_chain = n == 1 && start_pos > 0 && v41_gpu_decode() && v41_gpu_attn();
+#endif
+    if (!paired) mv8_rows(scratch, c->q_lora, &l->wq_a, x, dim, n);
     for (int t = 0; t < n; t++)
         rms_into(qr + (size_t)t * c->q_lora, scratch + (size_t)t * c->q_lora,
                  l->q_norm.w, c->q_lora, c->norm_eps);
     /* the GPU chain computes q itself, block by block; a block it refuses gets its q below */
-    int chain = n > 1 && attn_chain_ready(l, c->o_groups);   /* implies `resumed` below when start_pos > 0 */
+    int chain = (n > 1 || decode_chain) && attn_chain_ready(l, c->o_groups);   /* n > 1: implies `resumed` below */
     if (!chain) mv8_rows(q, nh * hd, &l->wq_b, qr, c->q_lora, n);
-    mv8_rows(kv_raw, hd, &l->wkv, x, dim, n);
+    if (!paired) mv8_rows(kv_raw, hd, &l->wkv, x, dim, n);
     for (int t = 0; t < n; t++) {
         for (int h = 0; !chain && h < nh; h++)
             rope_apply(q + (size_t)t * nh * hd + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 0);
@@ -2986,6 +3014,19 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     int kv_up = 0;       /* coli_vk_attn_kv holds this layer's rows */
 #endif
     for (int t = 0; t < n; t++) {
+        if (start_pos > 0 && !resumed) {
+            int pos = start_pos + t, slot = pos % c->window;
+            if (n > 1 && m->rollback_save) {
+                memcpy(l->ring_save + (size_t)t * hd, l->window + (size_t)slot * hd,
+                       (size_t)hd * sizeof(float));
+                l->ring_save_pos[t] = l->window_pos[slot];
+            }
+            memcpy(l->window + (size_t)slot * hd, kv + (size_t)t * hd, (size_t)hd * sizeof(float));
+            l->window_pos[slot] = pos;
+            int count = 0;
+            window_idxs(c, l, n, start_pos, t, idx + (size_t)t * total_idx, &count);
+            for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
+        }
 #ifdef COLI_VULKAN
         /* fresh or resumed (rows joined above), a prefill block's rows are independent here */
         if ((start_pos == 0 || resumed) && n > 1 && t % hblock == 0 && v41_gpu_on() && v41_gpu_attn()) {
@@ -3016,20 +3057,22 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
                     gpu_until = t + blk;
             }
         }
-#endif
-        if (start_pos > 0 && !resumed) {
-            int pos = start_pos + t, slot = pos % c->window;
-            if (n > 1 && m->rollback_save) {
-                memcpy(l->ring_save + (size_t)t * hd, l->window + (size_t)slot * hd,
-                       (size_t)hd * sizeof(float));
-                l->ring_save_pos[t] = l->window_pos[slot];
+        /* decode: the ring holds this position's key now, so the whole attention can run as one GPU submit */
+        if (decode_chain) {
+            ColiVkTensor *wo_a[V41_MAX_OGROUPS];
+            for (int g = 0; chain && g < c->o_groups; g++) wo_a[g] = l->wo_a_grp[g].vk;
+            if (chain && coli_vk_attn_decode(l->wq_b.vk, wo_a, c->o_groups, l->wo_b.vk, qr,
+                                             rope + (size_t)start_pos * rd, rd, window_kv, window_rows,
+                                             comp_kv, ratio ? compress_len : 0, idx, total_idx,
+                                             nh, hd, l->attn_sink.w, attn_scale, out)) {
+                chain_until = gpu_until = 1;
+            } else if (chain) {
+                mv8_rows(q, nh * hd, &l->wq_b, qr, c->q_lora, 1);
+                for (int h = 0; h < nh; h++)
+                    rope_apply(q + (size_t)h * hd + hd - rd, rope, start_pos, rd, 0);
             }
-            memcpy(l->window + (size_t)slot * hd, kv + (size_t)t * hd, (size_t)hd * sizeof(float));
-            l->window_pos[slot] = pos;
-            int count = 0;
-            window_idxs(c, l, n, start_pos, t, idx + (size_t)t * total_idx, &count);
-            for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
         }
+#endif
         const int *row = idx + (size_t)t * total_idx;
         float *row_heads = heads + (size_t)(t % hblock) * nh * hd;
         if (t >= gpu_until) {
@@ -3113,10 +3156,11 @@ static void shared_ffn_rows(Model *m, Layer *l, const float *x, int rows, float 
      * with their intermediates crossing the bus; the SwiGLU's exp may move the low bits */
     static int chained = -1;
     if (chained < 0) chained = getenv("V41_GPU_SHARED") ? atoi(getenv("V41_GPU_SHARED")) : 1;
-    if (rows > 1 && chained && v41_gpu_on() && v41_gpu_gemm() && w8_gpu_ready(&l->sh_w1) &&
-        w8_gpu_ready(&l->sh_w3) && w8_gpu_ready(&l->sh_w2)) {
+    if (chained && v41_gpu_on() && w8_gpu_ready(&l->sh_w1) && w8_gpu_ready(&l->sh_w3) && w8_gpu_ready(&l->sh_w2) &&
+        ((rows > 1 && v41_gpu_gemm()) || (rows == 1 && v41_gpu_decode()))) {
         double t0 = now_s();
-        done = coli_vk_shared_prefill(l->sh_w1.vk, l->sh_w3.vk, l->sh_w2.vk, x, rows, down);
+        done = rows > 1 ? coli_vk_shared_prefill(l->sh_w1.vk, l->sh_w3.vk, l->sh_w2.vk, x, rows, down)
+                        : coli_vk_shared_decode(l->sh_w1.vk, l->sh_w3.vk, l->sh_w2.vk, x, down);
         double dt = now_s() - t0;
         if (done) { g_mv8_gpu_t += dt; g_mv8_t += dt; g_mv8_gpu_n += 3; g_mv8_n += 3; }
     }

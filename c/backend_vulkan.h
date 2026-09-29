@@ -107,6 +107,14 @@ int  coli_vk_attn_prefill(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int gro
                           const float *qr, int S, const float *tab, int rd, const float *kv0, int rows0,
                           const float *kv1, int rows1, const int *idx, int count, int H, int hd,
                           const float *sinks, float scale, float *out);
+/* coli_vk_attn_prefill for one decode position, on the single-position GEMV kernel (qr [wq_b->I], tab [rd]).
+ * Returns 0 -> caller runs the steps separately. */
+int  coli_vk_attn_decode(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int groups, ColiVkTensor *wo_b,
+                         const float *qr, const float *tab, int rd, const float *kv0, int rows0,
+                         const float *kv1, int rows1, const int *idx, int count, int H, int hd,
+                         const float *sinks, float scale, float *out);
+/* coli_vk_shared_prefill for one decode position on the GEMV kernel. Returns 0 -> caller runs the steps. */
+int  coli_vk_shared_decode(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, float *out);
 /* V4.1 sparse attention over S positions: rows below rows0 from kv0, the rest from kv1; q/out [S,H,hd], hd <= 512,
  * count <= 1024. Returns 0 -> caller runs the CPU kernel. */
 int  coli_vk_sparse_attention(float *out, const float *q, const float *kv0, int rows0, const float *kv1, int rows1,
