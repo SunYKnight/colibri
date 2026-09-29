@@ -522,7 +522,7 @@ static int v41_gpu_attn(void) {
     return on;
 }
 /* V41_GPU_DECODE (default 1): a decode step runs its attention (wq_b through wo_b) and its shared expert as one GPU
- * submit each, and wq_a with wkv as one; the GPU's attention sums move the low bits against the CPU kernel. */
+ * submit each (attention only with V41_GPU_DECODE_ATTN=1), and wq_a with wkv as one. */
 static int v41_gpu_decode(void) {
     static int on = -1;
     if (on < 0) on = getenv("V41_GPU_DECODE") ? atoi(getenv("V41_GPU_DECODE")) : 1;
@@ -2831,7 +2831,11 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         }
         free(x2); free(y2);
     }
-    decode_chain = n == 1 && start_pos > 0 && v41_gpu_decode() && v41_gpu_attn();
+    /* V41_GPU_DECODE_ATTN (default 0): measured slower than the CPU kernel at 2.6k context (30.0 vs 26.9 s of
+     * attention for 200 tokens): one position fills 64 workgroups and the layer's rows go up every step */
+    static int decode_attn = -1;
+    if (decode_attn < 0) decode_attn = getenv("V41_GPU_DECODE_ATTN") ? atoi(getenv("V41_GPU_DECODE_ATTN")) : 0;
+    decode_chain = decode_attn && n == 1 && start_pos > 0 && v41_gpu_decode() && v41_gpu_attn();
 #endif
     if (!paired) mv8_rows(scratch, c->q_lora, &l->wq_a, x, dim, n);
     for (int t = 0; t < n; t++)
