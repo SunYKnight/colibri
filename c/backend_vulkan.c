@@ -1990,8 +1990,43 @@ int coli_vk_attn_decode(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int group
     return 1;
 }
 
-/* coli_vk_shared_prefill for one decode position on the GEMV kernel: gate, up, SwiGLU and down in one submit. */
-int coli_vk_shared_decode(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, float *out) {
+/* The attention output projection for one decode position in one submit: heads [H*hd] through the `groups` wo_a
+ * blocks (each reads its own slice) into the grouped latent, then wo_b; only heads and out [wo_b->O] cross. */
+int coli_vk_out_decode(ColiVkTensor *const *wo_a, int groups, ColiVkTensor *wo_b, const float *heads, float *out) {
+    int ok = G.ready && G.pipe && groups >= 1 && groups + 1 <= VK_BATCH_MAX && wo_b && wo_b->fmt == 8 && wo_a[0] &&
+             wo_b->I == groups * wo_a[0]->O;
+    for (int g = 0; ok && g < groups; g++)
+        ok = wo_a[g] && wo_a[g]->fmt == 8 && wo_a[g]->I == wo_a[0]->I && wo_a[g]->O == wo_a[0]->O;
+    if (!ok) return 0;
+    int per_group = wo_a[0]->I, lora = wo_a[0]->O, dim = wo_b->O;
+    size_t hb = (size_t)groups * per_group * 4, ob = (size_t)dim * 4;
+    if (!dc_aligned((size_t)per_group * 4) || !dc_aligned((size_t)lora * 4) || !mb_sets_ready() ||
+        !scratch_reserve(&G.ap_heads, hb) || !scratch_reserve(&G.ap_grp, (size_t)groups * lora * 4) ||
+        !scratch_reserve(&G.ap_y, ob) || !scratch_reserve_mt(&G.ap_out, ob, G.memtype_cached)) return 0;
+    memcpy(G.ap_heads.ptr, heads, hb);
+    VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(G.cmd, &begin), "beginCmd");
+    for (int g = 0; g < groups; g++)
+        dc_gemv(g, wo_a[g], G.ap_heads.buf, (size_t)g * per_group * 4, G.ap_grp.buf, (size_t)g * lora * 4);
+    ap_barrier();
+    dc_gemv(groups, wo_b, G.ap_grp.buf, 0, G.ap_y.buf, 0);
+    ap_barrier();
+    VkBufferCopy rg = {0, 0, ob};
+    vkCmdCopyBuffer(G.cmd, G.ap_y.buf, G.ap_out.buf, 1, &rg);
+    VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
+    if (!dc_submit()) return 0;
+    memcpy(out, G.ap_out.ptr, ob);
+    return 1;
+}
+
+/* coli_vk_shared_prefill for one decode position on the GEMV kernel: gate, up, SwiGLU and down in one submit.
+ * _begin submits and returns at once, so the CPU can multiply the routed experts meanwhile; _end waits and copies
+ * the result out. Nothing else may record into the shared command buffer in between (the routed experts' GPU
+ * groups use their own). */
+static int g_shared_inflight;
+static size_t g_shared_out;
+int coli_vk_shared_decode_begin(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x) {
     int ok = G.ready && G.pipe && G.pipe_sw && w1 && w3 && w2 && w1->fmt == 8 && w3->fmt == 8 && w2->fmt == 8 &&
              w1->O == w3->O && w1->I == w3->I && w2->I == w1->O;
     if (!ok || !mb_sets_ready()) return 0;
@@ -2019,9 +2054,25 @@ int coli_vk_shared_decode(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, 
     VkBufferCopy rg = {0, 0, (size_t)O * 4};
     vkCmdCopyBuffer(G.cmd, G.sh_y.buf, G.sh_out.buf, 1, &rg);
     VKCHECK(vkEndCommandBuffer(G.cmd), "endCmd");
-    if (!dc_submit()) return 0;
-    memcpy(out, G.sh_out.ptr, (size_t)O * 4);
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G.cmd};
+    VKCHECK(vkResetFences(G.dev, 1, &G.fence), "resetFence");
+    VKCHECK(vkQueueSubmit(G.queue, 1, &si, G.fence), "queueSubmit");
+    g_shared_inflight = 1;
+    g_shared_out = (size_t)O * 4;
     return 1;
+}
+
+int coli_vk_shared_decode_end(float *out) {
+    if (!g_shared_inflight) return 0;
+    g_shared_inflight = 0;
+    G.cmd_ready = 0; G.bound_tensor = NULL;   /* the shared command buffer/binding was clobbered */
+    if (vk_fence_wait(G.dev, G.fence) != VK_SUCCESS) { G.ready = 0; return 0; }
+    memcpy(out, G.sh_out.ptr, g_shared_out);
+    return 1;
+}
+
+int coli_vk_shared_decode(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, float *out) {
+    return coli_vk_shared_decode_begin(w1, w3, w2, x) && coli_vk_shared_decode_end(out);
 }
 
 /* q-prep chain: [q_a + kv_a pair] -> rmsnorm(q_latent) -> [q_b], recorded in ONE

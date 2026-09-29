@@ -113,8 +113,15 @@ int  coli_vk_attn_decode(ColiVkTensor *wq_b, ColiVkTensor *const *wo_a, int grou
                          const float *qr, const float *tab, int rd, const float *kv0, int rows0,
                          const float *kv1, int rows1, const int *idx, int count, int H, int hd,
                          const float *sinks, float scale, float *out);
+/* One decode position's attention output projection (wo_a groups, then wo_b) in one submit; heads [groups *
+ * wo_a[0]->I], out [wo_b->O]. Returns 0 -> caller runs the steps. */
+int  coli_vk_out_decode(ColiVkTensor *const *wo_a, int groups, ColiVkTensor *wo_b, const float *heads, float *out);
 /* coli_vk_shared_prefill for one decode position on the GEMV kernel. Returns 0 -> caller runs the steps. */
 int  coli_vk_shared_decode(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x, float *out);
+/* The same split in two: _begin submits (0 -> not started), _end waits and writes out [w2->O]. Between them only
+ * the expert-group path may use the GPU. */
+int  coli_vk_shared_decode_begin(ColiVkTensor *w1, ColiVkTensor *w3, ColiVkTensor *w2, const float *x);
+int  coli_vk_shared_decode_end(float *out);
 /* V4.1 sparse attention over S positions: rows below rows0 from kv0, the rest from kv1; q/out [S,H,hd], hd <= 512,
  * count <= 1024. Returns 0 -> caller runs the CPU kernel. */
 int  coli_vk_sparse_attention(float *out, const float *q, const float *kv0, int rows0, const float *kv1, int rows1,
