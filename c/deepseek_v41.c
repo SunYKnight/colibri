@@ -3353,7 +3353,8 @@ static int v41_tier_swap(void) {
     return on;
 }
 
-static int tier_evict_for(Model *m, int layer, uint32_t heat) {
+/* Takes the coldest resident expert's tensors out of the tier for reuse (VRAM arena slices are never freed). */
+static int tier_evict_for(Model *m, int layer, uint32_t heat, ColiVkTensor **g, ColiVkTensor **u, ColiVkTensor **d) {
     if (!v41_tier_swap() || g_heat_routes - g_tier_last_swap < (uint64_t)m->c.n_layers * m->c.n_activated) return 0;
     int victim = -1;
     uint32_t cold = UINT32_MAX;
@@ -3364,7 +3365,7 @@ static int tier_evict_for(Model *m, int layer, uint32_t heat) {
     }
     if (victim < 0 || heat < 2 * cold + v41_tier_heat()) return 0;
     TierExpert *t = &g_tier[(size_t)g_tier_res_layer[victim] * m->c.n_routed + g_tier_res_eid[victim]];
-    coli_vk_tensor_free(t->g); coli_vk_tensor_free(t->u); coli_vk_tensor_free(t->d);
+    *g = t->g; *u = t->u; *d = t->d;
     t->g = t->u = t->d = NULL;
     g_tier_res_layer[victim] = g_tier_res_layer[g_tier_res_n - 1];
     g_tier_res_eid[victim] = g_tier_res_eid[g_tier_res_n - 1];
@@ -3377,8 +3378,17 @@ static int tier_evict_for(Model *m, int layer, uint32_t heat) {
 
 static void tier_admit(Model *m, int layer, int eid, const Slot *s) {
     if (!g_tier || tier_holds(m, layer, eid) || heat_of(m, layer, eid) < v41_tier_heat()) return;
-    if (g_tier_full && !tier_evict_for(m, layer, heat_of(m, layer, eid))) return;
     int dim = m->c.dim, inter = m->c.moe_inter;
+    ColiVkTensor *g = NULL, *u = NULL, *d = NULL;
+    if (g_tier_full) {
+        if (!tier_evict_for(m, layer, heat_of(m, layer, eid), &g, &u, &d)) return;
+        if (!coli_vk_tensor_refill(g, s->w1, (const float *)s->s1, 10, dim, inter, 32) ||
+            !coli_vk_tensor_refill(u, s->w3, (const float *)s->s3, 10, dim, inter, 32) ||
+            !coli_vk_tensor_refill(d, s->w2, (const float *)s->s2, 10, inter, dim, 32)) {
+            coli_vk_tensor_free(g); coli_vk_tensor_free(u); coli_vk_tensor_free(d);
+            return;
+        }
+    }
     double need = 3.0 * ((double)dim * inter / 2 + (double)dim * inter / 32) / 1e9;
     double used = 0, budget = 0;
     if (g_tier_res_n >= TIER_RESIDENT_MAX) { g_tier_full = 1; return; }
@@ -3386,10 +3396,9 @@ static void tier_admit(Model *m, int layer, int eid, const Slot *s) {
         g_tier_full = 1;
         return;
     }
-    ColiVkTensor *g = NULL, *u = NULL, *d = NULL;
-    int ok = coli_vk_tensor_ensure(&g, s->w1, (const float *)s->s1, 10, dim, inter, 32) &&
+    int ok = g || (coli_vk_tensor_ensure(&g, s->w1, (const float *)s->s1, 10, dim, inter, 32) &&
              coli_vk_tensor_ensure(&u, s->w3, (const float *)s->s3, 10, dim, inter, 32) &&
-             coli_vk_tensor_ensure(&d, s->w2, (const float *)s->s2, 10, inter, dim, 32);
+             coli_vk_tensor_ensure(&d, s->w2, (const float *)s->s2, 10, inter, dim, 32));
     if (!ok) {
         coli_vk_tensor_free(g); coli_vk_tensor_free(u); coli_vk_tensor_free(d);
         g_tier_full = 1;

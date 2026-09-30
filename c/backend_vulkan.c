@@ -2247,6 +2247,24 @@ int coli_vk_attention_absorb_project(ColiVkTensor **kvb, const void *w, const fl
     return 1;
 }
 
+/* Overwrites a resident tensor with other weights of the same shape and format, in place: arena slices are never
+ * reclaimed, so replacing a tensor by free + upload would grow VRAM with every swap. The caller guarantees no
+ * submit that reads t is in flight. Returns 0 (t untouched) on a shape mismatch or a tensor without a mapping. */
+int coli_vk_tensor_refill(ColiVkTensor *t, const void *weights, const float *scales, int fmt, int I, int O, int gs) {
+    if (!t || t->dev == 1 || !t->wmap || !t->smap || t->fmt != fmt || t->I != I || t->O != O ||
+        t->gs != ((fmt == 4 || fmt == 7 || fmt == 8 || fmt == 10) ? gs : 0)) return 0;
+    size_t stride = (size_t)t->rowWords * 4;
+    size_t cpu_rb = (fmt == 1 || fmt == 8) ? (size_t)I
+                  : fmt == 9 ? (size_t)I * 2
+                  : fmt == 5 ? ((size_t)I + 63) / 64 * 24 : (size_t)(I + 1) / 2;
+    for (int o = 0; o < O; o++)
+        memcpy((uint8_t *)t->wmap + (size_t)o * stride, (const uint8_t *)weights + (size_t)o * cpu_rb, cpu_rb);
+    size_t sfl = scale_floats(fmt, I, O, gs);
+    size_t src = fmt == 10 ? (size_t)O * (((size_t)I + gs - 1) / gs) : sfl * sizeof(float);
+    memcpy(t->smap, scales, src);
+    return 1;
+}
+
 void coli_vk_tensor_free(ColiVkTensor *t) {
     if (!t) return;
     if (t->dev == 1) {   /* dev2 tensor: destroy on ITS device, count in ITS counters */

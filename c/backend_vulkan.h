@@ -183,6 +183,8 @@ int  coli_vk_attention_absorb_project(ColiVkTensor **kvb, const void *w, const f
                               int Q, int R, int V, int K, int st0, int T, float scale, int Dout);
 
 void   coli_vk_tensor_free(ColiVkTensor *t);
+/* In-place weight swap for a resident tensor of the same shape/format (no new VRAM). Returns 0 on mismatch. */
+int    coli_vk_tensor_refill(ColiVkTensor *t, const void *weights, const float *scales, int fmt, int I, int O, int gs);
 size_t coli_vk_tensor_bytes(const ColiVkTensor *t);
 
 /* 1 if the selected device is an integrated GPU (shares physical memory with
