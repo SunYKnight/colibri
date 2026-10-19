@@ -72,16 +72,37 @@ static inline void coli_sparse_attend_scalar(float *out, const float *q, const f
     for (int i = 0; i < hd; i++) out[i] /= denom;
 }
 
-static inline void coli_sparse_attend(float *out, const float *q, const float *kv,
-                                      const int *idx, int count, int hd,
-                                      float sink, float scale, float *score) {
+/* Rows below `rows0` come from kv0 and the rest from kv1, so a window and a compressed cache can be
+ * read in place instead of being copied into one array every step. */
+static inline void coli_sparse_attend_split(float *out, const float *q, const float *kv0, int rows0,
+                                            const float *kv1, const int *idx, int count, int hd,
+                                            float sink, float scale, float *score) {
+#define COLI_SA_ROW(r) ((r) < rows0 ? kv0 + (size_t)(r) * hd : kv1 + (size_t)((r) - rows0) * hd)
 #if !defined(__AVX2__) && !defined(COLI_SPARSE_ATTN_NEON)
-    coli_sparse_attend_scalar(out, q, kv, idx, count, hd, sink, scale, score);
+    float best = -1e30f;
+    for (int j = 0; j < count; j++) {
+        if (idx[j] < 0) { score[j] = -INFINITY; continue; }
+        const float *k = COLI_SA_ROW(idx[j]);
+        float dot = 0.0f;
+        for (int i = 0; i < hd; i++) dot += q[i] * k[i];
+        score[j] = dot * scale;
+        if (score[j] > best) best = score[j];
+    }
+    float denom = expf(sink - best);
+    for (int i = 0; i < hd; i++) out[i] = 0.0f;
+    for (int j = 0; j < count; j++) {
+        if (!(score[j] > -INFINITY)) continue;
+        float weight = expf(score[j] - best);
+        denom += weight;
+        const float *k = COLI_SA_ROW(idx[j]);
+        for (int i = 0; i < hd; i++) out[i] += weight * k[i];
+    }
+    for (int i = 0; i < hd; i++) out[i] /= denom;
 #elif defined(__AVX2__)
     float best = -1e30f;
     for (int j = 0; j < count; j++) {
         if (idx[j] < 0) { score[j] = -INFINITY; continue; }
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
         __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
         int i = 0;
@@ -106,7 +127,7 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
         if (!(score[j] > -INFINITY)) continue;
         float weight = expf(score[j] - best);
         denom += weight;
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         __m256 w = _mm256_set1_ps(weight);
         i = 0;
         for (; i + 8 <= hd; i += 8)
@@ -123,7 +144,7 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
     float best = -1e30f;
     for (int j = 0; j < count; j++) {
         if (idx[j] < 0) { score[j] = -INFINITY; continue; }
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
         float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
         int i = 0;
@@ -146,7 +167,7 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
         if (!(score[j] > -INFINITY)) continue;
         float weight = expf(score[j] - best);
         denom += weight;
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         float32x4_t w = vdupq_n_f32(weight);
         i = 0;
         for (; i + 4 <= hd; i += 4)
@@ -159,6 +180,13 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
         vst1q_f32(out + i, vdivq_f32(vld1q_f32(out + i), d));
     for (; i < hd; i++) out[i] /= denom;
 #endif
+#undef COLI_SA_ROW
+}
+
+static inline void coli_sparse_attend(float *out, const float *q, const float *kv,
+                                      const int *idx, int count, int hd,
+                                      float sink, float scale, float *score) {
+    coli_sparse_attend_split(out, q, kv, 0x7fffffff, kv, idx, count, hd, sink, scale, score);
 }
 
 #endif /* COLI_SPARSE_ATTN_H */
