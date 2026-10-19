@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the chain's sparse attention reads each listed kv row once per 8
+  heads with whole-row loads through shared memory (`chain_dsattn.comp`, online
+  softmax), and `wo_a` of a prompt runs tiled, each weight decoded once per 64
+  rows (`chain_hgemm.comp`). They were 82 s and 17 s of 122 s of device time for
+  a 2358-token prompt on a Radeon RX 6900 XT. `COLI_VK_DSV41_ATTN=upstream` and
+  `COLI_VK_DSV41_WOA=upstream` keep the old kernels.
 - deepseek_v41: a prompt's dense-chain frames are cut by their work
   (`COLI_VK_CHAIN_SLICE`, 2^35 weighted multiply-adds) and the tier's streaming
   sub-batches too (`COLI_VK_TIER_SLICE`): a 2358-row prompt reset a Radeon RX

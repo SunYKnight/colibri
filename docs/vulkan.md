@@ -2095,6 +2095,24 @@ dispatches over rows stay within the device limits at 8192. Two things did not s
   [VK] deepseek_v41 chain: a prompt of 80 rows in chunks of up to 80: 13 submissions (0 cut by COLI_VK_CHAIN_SLICE=34359738368), the longest 11.2 ms on the device; the tier's longest batch 9.8 ms; 0.10 s
   ```
 
+- **DeepSeek V4.1's attention and `wo_a`.** On the RX 6900 XT, `COLI_VK_CHAIN_PROF=1`
+  put 82 of 122 s of device time (a 2358-token prompt, 64 tokens) in `chain_dsv4.comp`'s
+  attention and 17 s in `wo_a` (`mla weights`). The model is MQA: every head reads the
+  same listed rows, and the shader gave each (head, row) a workgroup and each listed row
+  a lane, so the score loop's reads scattered over a cache line per lane, 64 times over.
+  `chain_dsattn.comp` takes a row and 8 heads per workgroup: tiles of 16 listed rows go
+  into shared memory with whole-row loads (8 lanes, 128 contiguous bytes), and a cluster
+  of 8 lanes per (head, quarter of the list) keeps its query and its value sum in
+  registers, the scores through a clustered add, the softmax online; the quarters join at
+  the end. That reads each listed row once per 8 heads instead of twice per head (16x
+  fewer bytes) and turns the attention into the arithmetic of a small GEMM per row.
+  `wo_a` ran `chain_hgemv.comp`, a GEMV per row that fetches and decodes all 8 groups of
+  1024 x 4096 weights again for each row; `vkc_mla_hgemm` (`chain_hgemm.comp`) tiles 64
+  outputs x 64 rows of a group per workgroup as `qmatmul_gemm.comp` does. Both count as
+  a tiled GEMM's work in `COLI_VK_CHAIN_SLICE`, and the run's `[VK] deepseek_v41 chain:`
+  line ends with how many dispatches took each. `COLI_VK_DSV41_ATTN=upstream` and
+  `COLI_VK_DSV41_WOA=upstream` keep the old kernels for comparison.
+
 ### Streaming (`vk_tier.c`)
 
 An engine that gives the tier `VktConfig.load` and `.release` (and `.load_batch` when it
@@ -2207,6 +2225,9 @@ The run's line counts what streamed:
 | `COLI_VK_CHAIN_GEMM` | on where supported | The chain's int8/int4 prompt matmuls (`I % 64`, `O % 128`) on `chain_gemm.comp` (cooperative matrices at subgroup size 64, x rounded to f16 once, 128 outputs x 64 rows a workgroup); `0` keeps the fp32 GEMM. On a Radeon 8060S (Qwen3.6, 1011-token prompt): 517-546 -> 282-287 ms of tiled GEMM, the first token 2.08 -> 1.85 s, perplexity unchanged (7.65). |
 | `COLI_VK_ATTN_SLICE` | `4294967296` | Rows x positions x heads x head dim past which an attention is cut over several submissions; `0` never. |
 | `COLI_VK_CHAIN_SLICE` | `34359738368` (2^35) | deepseek_v41: the weighted multiply-adds one submission of a prompt chunk takes (above); `0` never cuts. |
+| `COLI_VK_DSV41_ATTN` | coalesced | deepseek_v41: `upstream` keeps `chain_dsv4.comp`'s sparse attention instead of `chain_dsattn.comp`'s (above). |
+| `COLI_VK_DSV41_ATTN_HG` | `8` | `chain_dsattn.comp`'s heads per workgroup (2 to 32, a power of two). |
+| `COLI_VK_DSV41_WOA` | tiled | deepseek_v41: `upstream` keeps `wo_a` on `chain_hgemv.comp`'s GEMV per row instead of `chain_hgemm.comp`. |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |
 | `COLI_VK_TIER_STREAM_SLOTS` | `64` | Staging slots (experts) for streaming, out of the tier's budget. |
 | `COLI_VK_TIER_STREAM_ROWS` | the rule | Fix R, the rows from which a cold expert streams (tests). |

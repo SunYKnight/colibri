@@ -1,0 +1,165 @@
+#version 450
+// DeepSeek V4.1 Flash's sparse attention with a sink on the dense chain, coalesced
+// (vk_chain.c: vkc_dsv4_attn and vkc_kvs_ds without DeepSeek V4's bf16 roundings).
+// chain_dsv4.comp mode 0 and chain_kvs.comp mode 4 give one workgroup to each (head,
+// row) and one lane to each listed kv row, so a wave's loads scatter over as many cache
+// lines as it has lanes and every head reads the same rows again (the model is MQA).
+// Here a workgroup takes row s and HG heads: the listed rows go through shared memory
+// in tiles of T, each tile read once with whole-row loads and used by all HG heads.
+//
+// Lanes: clusters of 8 (a subgroup holds whole clusters: subgroups of 8 or more). Head
+// slot hs = cluster / C of the 32 / HG = C clusters per head; lane l of a cluster owns
+// the head's dims 4*(l + 8k) .. +3, k < hd/32, of the query and of the value sum (in
+// registers). Cluster c of a head takes the list entries j with j % C == c: per tile
+// the dot of each entry (a clustered add of the lanes' parts), the tile's largest score,
+// then the online softmax: on a new maximum the sum and the denominator scale by
+// exp(old - new), and each entry adds w = exp(score - max) * row. With C > 1 the
+// clusters of a head join at the end (their maxima, then their sums in cluster order).
+// out = sum / (denominator + exp(sink - max)), max the largest score (-1e30 without
+// one): chain_dsv4 mode 0's result, its sums in another order. A row with no entry
+// gives 0. The order depends on HG, T and hd only, never on S: a prompt cut in slices
+// or the split cache's rows one at a time give the same bits.
+//
+// mode 0 (vkc_dsv4_attn): entry e < 0 skipped, e < nwin the window ring's row e (win at
+//   w_off + e*hd), else compressed row e - nwin (cmp at c_off + (e - nwin)*hd).
+// mode 1 (vkc_kvs_ds, VKC_KVS_DSFIN): compressed row c = e - nwin in its block's slot
+//   (cmp at c_off + (slot*B + c % B)*hd, skipped without a slot); flags 16: e < -1 is
+//   staged cold row -2 - e (cold at (-2 - e)*hd).
+// Offsets and strides in floats, multiples of 4; hd a multiple of 32, at most 512.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+// the tiles' shared memory in vec4s: T * (hd/4 + 1) and HG * hd/4 fit (the host's pick)
+layout(constant_id = 0) const int KSZ = 2064;
+
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer W4 { vec4 win4[]; };
+layout(std430, binding = 2) readonly buffer C4 { vec4 cmp4[]; };
+layout(std430, binding = 3) readonly buffer L3 { int l3[]; };
+layout(std430, binding = 4) readonly buffer P4 { float prm[]; };
+layout(std430, binding = 5) writeonly buffer O5 { vec4 out4[]; };
+layout(std430, binding = 6) readonly buffer D6 { vec4 cold4[]; };
+layout(std430, binding = 7) readonly buffer T7 { int tab[]; };
+
+layout(push_constant) uniform P { int v[32]; } p;
+
+const int TMAX = 16;   // entries per tile at most
+const int KMAX = 16;   // vec4s per lane at most: hd <= 512
+
+shared vec4 ksh[KSZ];
+shared int ksrc[TMAX], koff[TMAX];
+shared float sm_m[32], sm_l[32], sm_d[32];
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+int slot_of(int t, int B, int bt_off, int nblk) {
+    int b = t / B;
+    int j = b < nblk ? tab[bt_off + b] : -1;
+    return j < 0 ? -1 : (j & 0x3fffffff);
+}
+
+void main() {
+    int mode = p.v[0], S = p.v[1], H = p.v[2], hd = p.v[3], cnt = p.v[4];
+    int l_off = p.v[5], l_row = p.v[6], nwin = p.v[7], w_off = p.v[8], c_off = p.v[9];
+    int q_off = p.v[10], q_row = p.v[11], o_off = p.v[12], o_row = p.v[13], sink_off = p.v[14];
+    float scale = intBitsToFloat(p.v[15]);
+    int HG = p.v[16], T = p.v[17], flags = p.v[18], B = p.v[19], bt_off = p.v[20], nblk = p.v[21];
+    int s = int(gl_WorkGroupID.y), h0 = int(gl_WorkGroupID.x) * HG;
+    if (s >= S) return;
+    int tid = int(gl_LocalInvocationID.x), cl = tid >> 3, ln = tid & 7;
+    int C = 32 / HG, hs = cl / C, sub = cl - hs * C, R = T / C;
+    int h = h0 + hs, hd4 = hd >> 2, KV = hd >> 5, rs = hd4 + 1;
+    bool live = h < H;
+
+    vec4 q[KMAX], o[KMAX];
+    int qb = (q_off + s * q_row + h * hd) >> 2;
+    [[unroll]] for (int k = 0; k < KMAX; k++) {
+        q[k] = live && k < KV ? q4[qb + ln + 8 * k] : vec4(0.0);
+        o[k] = vec4(0.0);
+    }
+    float m = -1.0e30, l = 0.0;
+    int lb = l_off + s * l_row;
+    for (int t0 = 0; t0 < cnt; t0 += T) {
+        if (tid < T) {                // where each entry of the tile reads its row
+            int j = t0 + tid, src = 0, off = 0;
+            if (j < cnt) {
+                int e = l3[lb + j];
+                if (mode == 1 && (flags & 16) != 0 && e < -1) { src = 3; off = (-2 - e) * hd; }
+                else if (e >= 0 && e < nwin) { src = 1; off = w_off + e * hd; }
+                else if (e >= nwin && e >= 0) {
+                    int c = e - nwin;
+                    if (mode == 0) { src = 2; off = c_off + c * hd; }
+                    else { int sl = slot_of(c, B, bt_off, nblk); if (sl >= 0) { src = 2; off = c_off + (sl * B + c % B) * hd; } }
+                }
+            }
+            ksrc[tid] = src; koff[tid] = off >> 2;
+        }
+        barrier();
+        for (int u = tid; u < T * hd4; u += 256) {   // the tile's rows, whole-row loads
+            int r = u / hd4, c = u - r * hd4, src = ksrc[r], b = koff[r] + c;
+            ksh[r * rs + c] = src == 1 ? win4[b] : src == 2 ? cmp4[b] : src == 3 ? cold4[b] : vec4(0.0);
+        }
+        barrier();
+        float sc[TMAX];
+        float tmax = NEG_INF;
+        [[unroll]] for (int r = 0; r < TMAX; r++) {
+            if (r < R) {
+                int j = sub + r * C, kb = j * rs + ln;
+                float d = 0.0;
+                [[unroll]] for (int k = 0; k < KMAX; k++) if (k < KV) d += dot(q[k], ksh[kb + 8 * k]);
+                d = subgroupClusteredAdd(d, 8u);
+                sc[r] = ksrc[j] != 0 ? d * scale : NEG_INF;
+                tmax = max(tmax, sc[r]);
+            }
+        }
+        if (tmax > m) {
+            float a = exp(m - tmax);
+            l *= a;
+            [[unroll]] for (int k = 0; k < KMAX; k++) if (k < KV) o[k] *= a;
+            m = tmax;
+        }
+        [[unroll]] for (int r = 0; r < TMAX; r++) {
+            if (r < R) {
+                int j = sub + r * C, kb = j * rs + ln;
+                if (ksrc[j] != 0) {
+                    float w = exp(sc[r] - m);
+                    l += w;
+                    [[unroll]] for (int k = 0; k < KMAX; k++) if (k < KV) o[k] += w * ksh[kb + 8 * k];
+                }
+            }
+        }
+        barrier();
+    }
+    float sink = live ? prm[sink_off + h] : 0.0;
+    if (C == 1) {
+        float den = l + exp(sink - m);
+        int ob = (o_off + s * o_row + h * hd) >> 2;
+        if (live) {
+            [[unroll]] for (int k = 0; k < KMAX; k++) if (k < KV) out4[ob + ln + 8 * k] = o[k] / den;
+        }
+        return;
+    }
+    // the clusters of a head: their maxima, then their sums in cluster order
+    if (ln == 0) { sm_m[cl] = m; sm_l[cl] = l; }
+    barrier();
+    float M = -1.0e30, L = 0.0;
+    for (int c = 0; c < C; c++) M = max(M, sm_m[hs * C + c]);
+    for (int c = 0; c < C; c++) L += sm_l[hs * C + c] * exp(sm_m[hs * C + c] - M);
+    float f = exp(m - M);
+    int ab = hs * hd4 + ln;
+    for (int c = 0; c < C; c++) {
+        if (sub == c) {
+            [[unroll]] for (int k = 0; k < KMAX; k++)
+                if (k < KV) ksh[ab + 8 * k] = (c == 0 ? vec4(0.0) : ksh[ab + 8 * k]) + f * o[k];
+        }
+        barrier();
+    }
+    if (sub == 0 && ln == 0) sm_d[hs] = L + exp(sink - M);
+    barrier();
+    for (int u = tid; u < HG * hd4; u += 256) {
+        int g = u / hd4, c = u - g * hd4;
+        if (h0 + g < H) out4[((o_off + s * o_row + (h0 + g) * hd) >> 2) + c] = ksh[u] / sm_d[g];
+    }
+}
