@@ -3462,13 +3462,15 @@ family_deepseek_chain() {
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1
   COLI_VK_CHAIN=2 $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 COLI_VK_CHAIN_ROWS=3
   # the turn's decode lines (V41_STATS) and the lookahead's count under the chain; on a
-  # device capped below a prompt's scratch beside the head, the head given up for each
-  # prompt and back for its decode steps, the turns' tokens still the CPU's
+  # device capped below a prompt's scratch beside the head (32 MiB with 600 streaming
+  # slots still to make, 9 MiB: the chain's device bytes, the slots and a quarter spare;
+  # the chain alone leaves room for both), the head given up for each prompt and back for
+  # its decode steps, the turns' tokens still the CPU's
   CHAIN_SERVE_EXPECT='(?s)\[v41\] decode: .*\[v41\] VRAM tier in decode: .*\[v41\] lookahead: ' \
     $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 V41_STATS=1
   CHAIN_SERVE_EXPECT='the head on the device for [1-9][0-9]* forwards \([1-9][0-9]* uploads; given up [1-9]' \
-    $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 COLI_VK_DENSE=1 COLI_VK_DEVICE_CAP_MB=40 \
-    COLI_VK_TIER_RESERVE_GB=0.001
+    $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 COLI_VK_DENSE=1 COLI_VK_DEVICE_CAP_MB=32 \
+    COLI_VK_TIER_RESERVE_GB=0.001 COLI_VK_TIER_STREAM_SLOTS=600
   # every prompt streams (COLI_VK_TIER_STREAM_ROWS=1): the slots lent to decode residents
   # after each prompt and taken back, the coldest residents out, at the next one
   CHAIN_SERVE_EXPECT='(?s)resident [0-9]+ \(budget [0-9]+.*stream: [1-9]' \
