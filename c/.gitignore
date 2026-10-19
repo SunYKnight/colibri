@@ -62,3 +62,4 @@ shaders/rmsnorm.spv
 tests/xdna_exec_fixtures/
 tests/xdna_fail_fixtures/
 tests/xdna_physical_probe
+glslc_shim
