@@ -108,10 +108,12 @@ typedef struct {
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
     VkPipeline dnrec[VKC_DNREC_MAX]; int dnrec_kd[VKC_DNREC_MAX], ndnrec;
-    VkShaderModule mod_gemv4; VkPipeline gemv4; int gemv4_xs;   /* chain_gemv.comp: the vectorized decode GEMV */
+    /* chain_gemv.comp: the vectorized decode GEMV, one pipeline per x staging size, ascending */
+    VkShaderModule mod_gemv4; VkPipeline gemv4[3]; int gemv4_xs[3], ngemv4;
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
+    VkPipeline hgemv4; int hgemv4_xs;   /* chain_hgemv.comp mode 2 (fp8 rows), its x staging in vec4s */
     /* chain_attn_flash.comp: the attention core on the matrix units for prompt chunks,
      * one pipeline per (head dim, query heads per kv head) */
     VkShaderModule mod_fa; VkPipeline fa[4]; int fa_hd[4], fa_gq[4], nfa;
@@ -370,18 +372,25 @@ int vkc_init(void) {
     }
     KC.mod_dnrec = load_module(KC.core.spv_path, "chain_dnrec.spv");
     if (!KC.mod_dnrec) return 0;
-    /* the vectorized decode GEMV, its x staging as large as the device's shared memory
-     * allows (16 KiB floats at most); COLI_VK_CHAIN_GEMV=0 keeps qmatmul.comp's */
+    /* the vectorized decode GEMV, its x staging up to as large as the device's shared
+     * memory allows (16 KiB floats at most): pipelines at 2 KiB and 8 KiB floats beside
+     * it, a matrix taking the smallest its row fits, since the staging is the
+     * workgroup's whatever the row and caps how many share a compute unit
+     * (COLI_VK_CHAIN_GEMV_XS=max: the largest only). COLI_VK_CHAIN_GEMV=0 keeps
+     * qmatmul.comp's (matmul_aligned's COLI_VK_CHAIN_GEMV_FP8=0: fp8's only). */
     {
-        const char *e = getenv("COLI_VK_CHAIN_GEMV");
+        const char *e = getenv("COLI_VK_CHAIN_GEMV"), *ex = getenv("COLI_VK_CHAIN_GEMV_XS");
         VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
         int xs = (int)(pp.limits.maxComputeSharedMemorySize / 16);
         if (xs > 4096) xs = 4096;
         if (!(e && *e == '0') && xs >= 256 && (KC.mod_gemv4 = load_module(KC.core.spv_path, "chain_gemv.spv"))) {
-            int32_t v = xs;
-            VkSpecializationMapEntry me = {0, 0, 4};
-            VkSpecializationInfo si = {1, &me, 4, &v};
-            if ((KC.gemv4 = make_pipe(KC.mod_gemv4, &si))) KC.gemv4_xs = xs;
+            int sz[3] = {512, 2048, xs}, small = !(ex && !strcmp(ex, "max"));
+            for (int k = small ? 0 : 2; k < 3; k++) if (k == 2 || sz[k] < xs) {
+                int32_t v = sz[k];
+                VkSpecializationMapEntry me = {0, 0, 4};
+                VkSpecializationInfo si = {1, &me, 4, &v};
+                if ((KC.gemv4[KC.ngemv4] = make_pipe(KC.mod_gemv4, &si))) KC.gemv4_xs[KC.ngemv4++] = v;
+            }
         }
     }
     /* the int8/int4 decode GEMV with lanes per row and rows per workgroup chosen per
@@ -408,6 +417,20 @@ int vkc_init(void) {
         if (f && (KC.mmod[i] = load_module(KC.core.spv_path, mla_file[i]))) KC.mpipe[i] = make_pipe(KC.mmod[i], NULL);
     }
     KC.mla_ok = KC.mpipe[PM_MLA] && KC.mpipe[PM_HGEMV] && KC.mpipe[PM_DSA];
+    /* vkc_mla_hgemv's fp8 rows (chain_hgemv.comp mode 2), x staged in up to 4 Ki floats
+     * beside mode 1's 1 Ki; COLI_VK_CHAIN_HGEMV_FP8=0 keeps them on mode 0 */
+    if (KC.mpipe[PM_HGEMV]) {
+        const char *e = getenv("COLI_VK_CHAIN_HGEMV_FP8");
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
+        int xs = ((int)pp.limits.maxComputeSharedMemorySize - 4096) / 16;
+        if (xs > 1024) xs = 1024;
+        if (!(e && *e == '0') && xs >= 256) {
+            int32_t v = xs;
+            VkSpecializationMapEntry me = {0, 0, 4};
+            VkSpecializationInfo si = {1, &me, 4, &v};
+            if ((KC.hgemv4 = make_pipe(KC.mmod[PM_HGEMV], &si))) KC.hgemv4_xs = xs;
+        }
+    }
     /* the attention core on the matrix units (vkc_attn_flash_rows): subgroups of 64 with
      * cooperative matrices, the shader's tiling assumes four of them */
     if (KC.core.coop_sg == 64) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
@@ -867,10 +890,17 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     x->last_frame = y->last_frame = KC.serial;
     struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
     int ok;
-    /* the vectorized GEMV where the row is whole 16-byte steps and fits the staging */
-    int per = ti->fmt == 1 ? 16 : ti->fmt == 4 ? 32 : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
-    int v4 = path < 0 && KC.gemv4 && per && ti->rowWords % 4 == 0 && ti->I % 4 == 0 &&
-             (ti->fmt != 4 || (ti->gs > 0 && ti->gs % 32 == 0)) && (ti->rowWords / 4) * per / 4 <= KC.gemv4_xs;
+    /* the vectorized GEMV where the row is whole 16-byte steps and fits the staging (fp8:
+     * a scale group whole steps, a power of two for the shader's shift; on it unless
+     * COLI_VK_CHAIN_GEMV_FP8=0) */
+    const char *e8 = ti->fmt == 12 ? getenv("COLI_VK_CHAIN_GEMV_FP8") : NULL;
+    int per = ti->fmt == 1 || (ti->fmt == 12 && !(e8 && *e8 == '0')) ? 16 : ti->fmt == 4 ? 32
+            : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
+    int need = (ti->rowWords / 4) * per / 4, gv = 0;
+    while (gv < KC.ngemv4 && KC.gemv4_xs[gv] < need) gv++;
+    int v4 = path < 0 && gv < KC.ngemv4 && per && ti->rowWords % 4 == 0 && ti->I % 4 == 0 &&
+             (ti->fmt != 4 || (ti->gs > 0 && ti->gs % 32 == 0)) &&
+             (ti->fmt != 12 || (ti->gs >= 16 && !(ti->gs & (ti->gs - 1))));
     KC.kind = path >= 0 ? PK_GEMM : ti->fmt == 1 ? PK_GEMV8 : PK_GEMV;
     int g2 = path < 0 && KC.gv2 && Sw <= 4 && ti->fmt == 1 &&   /* int4 measured slower than chain_gemv here */
              ti->I % 32 == 0 && ti->I <= 16384 && ti->rowWords % 4 == 0;
@@ -893,7 +923,8 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         struct { int fmt, S, I, O, rowWords, gs, lpr; } pc7 = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr};
         int rows_wg = 256 / lpr;   /* at least, at subgroups of 64 */
         int wg = (ti->O + rows_wg - 1) / rows_wg; if (wg > 1024) wg = 1024;
-        ok = record(KC.gemv4, bd, 4, &pc7, sizeof pc7, (uint32_t)wg, (uint32_t)S, 1);
+        ok = record(KC.gemv4[gv], bd, 4, &pc7, sizeof pc7, (uint32_t)wg, (uint32_t)S, 1);
+        KC.st.fp8_gemvs += ok && ti->fmt == 12;
     }
     else if (path >= 0 && KC.tg && (ti->fmt == 1 || ti->fmt == 2 || (ti->fmt == 4 && ti->gs >= 8 && ti->gs % 8 == 0)) &&
              ti->I % 64 == 0 && ti->O % 128 == 0 && ti->rowWords % 4 == 0) {
@@ -1231,14 +1262,25 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
     if ((f == 4 || f == 7 || f == 12 || f == 13) && ti.gs < 1) return 0;
     if ((int64_t)(p->H - 1) * p->hstride + p->hoff + p->n > (int64_t)ti.O) return 0;   /* the rows exist */
     struct { int mode, fmt, I, rowWords, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
-             g_off, g_row, has_gate; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n, p->hstride, p->hoff,
-             p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
+             g_off, g_row, has_gate, rpw, lpr; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n,
+             p->hstride, p->hoff, p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row,
+             gate && p->has_gate, 64, 4};
     /* the tiled form, decided for the whole op: its slices keep it, so no row's sums
      * change; never for a verify's rows (vkc_gemm_rows(0)), which get a decode step's bits */
     const char *woa = getenv("COLI_VK_DSV41_WOA");
     VkPipeline hp = tile && !p->trans && p->S >= 8 && KC.gemm_rows != 0 && !(woa && !strcmp(woa, "upstream")) &&
                     ti.I % 4 == 0 && p->x_off % 4 == 0 && p->x_row % 4 == 0 && p->x_seg % 4 == 0 ? hgemm_pipe()
                                                                                                   : VK_NULL_HANDLE;
+    /* fp8 rows otherwise on mode 2 (COLI_VK_CHAIN_HGEMV_FP8=0: mode 0's): lanes a row by
+     * the row's length alone, as chain_gemv's, so a verify's rows get a decode step's
+     * bits; rows a workgroup to spread its x staging while enough of them fill the device */
+    const char *e8 = f == 12 ? getenv("COLI_VK_CHAIN_HGEMV_FP8") : NULL;
+    while (pc.lpr < 64 && pc.lpr * 16 < ti.rowWords / 4) pc.lpr *= 2;
+    while (pc.rpw > 16 && (int64_t)p->H * ((p->n + pc.rpw - 1) / pc.rpw) < 512) pc.rpw /= 2;
+    int m2 = !hp && !p->trans && f == 12 && KC.hgemv4 && !(e8 && *e8 == '0') && ti.gs >= 16 && !(ti.gs & (ti.gs - 1)) &&
+             ti.rowWords % 4 == 0 && ti.I % 4 == 0 && ti.I <= 4 * KC.hgemv4_xs && p->x_off % 4 == 0 &&
+             p->x_row % 4 == 0 && p->x_seg % 4 == 0 && (p->n + pc.rpw - 1) / pc.rpw <= 65535;
+    if (m2) pc.mode = 2;
     int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;   /* mode 0: a subgroup a row, grid-stride */
     if (wg > 4096) wg = 4096;
     double per = (double)p->H * p->n * ti.I * (hp ? VKC_W_GEMM : VKC_W_GEMV);
@@ -1253,6 +1295,11 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
             if (!record(hp, bd, 5, &pc, sizeof pc, (uint32_t)((p->n + 63) / 64), (uint32_t)((n + 63) / 64), (uint32_t)p->H))
                 return 0;
             KC.st.hgemms++;
+        } else if (m2) {
+            if (!record(KC.hgemv4, bd, 5, &pc, sizeof pc, (uint32_t)((p->n + pc.rpw - 1) / pc.rpw), (uint32_t)n,
+                        (uint32_t)p->H))
+                return 0;
+            KC.st.fp8_gemvs++;
         } else if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg,
                            (uint32_t)n, 1))
             return 0;
@@ -1931,7 +1978,8 @@ void vkc_shutdown(void) {
     if (KC.tg) vkDestroyPipeline(KC.dev, KC.tg, NULL);
     if (KC.mod_tg) vkDestroyShaderModule(KC.dev, KC.mod_tg, NULL);
     for (int i = 0; i < KC.ndnrec; i++) vkDestroyPipeline(KC.dev, KC.dnrec[i], NULL);
-    if (KC.gemv4) vkDestroyPipeline(KC.dev, KC.gemv4, NULL);
+    for (int i = 0; i < KC.ngemv4; i++) vkDestroyPipeline(KC.dev, KC.gemv4[i], NULL);
+    if (KC.hgemv4) vkDestroyPipeline(KC.dev, KC.hgemv4, NULL);
     if (KC.mod_gemv4) vkDestroyShaderModule(KC.dev, KC.mod_gemv4, NULL);
     if (KC.gv2) vkDestroyPipeline(KC.dev, KC.gv2, NULL);
     if (KC.mod_gv2) vkDestroyShaderModule(KC.dev, KC.mod_gv2, NULL);

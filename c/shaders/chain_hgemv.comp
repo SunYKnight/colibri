@@ -13,6 +13,13 @@
 //   d < n, i < I (the absorbed query from kv_b's key rows: q_nope's n values times
 //   the head's n rows, into the latent's I columns). One workgroup per (h, s), x's
 //   slice staged in shared memory (n <= 1024), a thread per column, d in order.
+// mode 2: mode 0 for fp8 e4m3 rows, 16 bytes a lane a step (vk_chain.c hgemv_run's
+//   gate: rowWords % 4 == 0, I % 4 == 0, gs a power of two from 16, x's offsets and
+//   strides multiples of 4, I <= 4 * XS). Mode 0 reads a byte a lane and x from
+//   global memory per weight; here workgroup (b, s, h) stages head h's x[s] once in
+//   shared memory and takes its rows [b*rpw, b*rpw + rpw), lpr lanes a row (a power
+//   of two from the host, by the row's length only, so a row's sums never depend on
+//   S), the e4m3 decode with bit operations (chain_gemv.comp's, the same values).
 // x[s][h][.] is at x_off + s*x_row + h*x_seg, y[s][h][.] at y_off + s*y_row + h*y_seg.
 //
 // Formats (the backend's, qmatmul.comp's layout: row r at r*rowWords words):
@@ -21,10 +28,14 @@
 //   10 f32, 11 bf16 (low half = even column), 12 fp8 e4m3 (scale per gs), 13 int8 in
 //   groups of gs.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const int XS = 1;   // mode 2's x staging in vec4s
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
 layout(std430, binding = 2) readonly buffer Sc { float sc[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 layout(std430, binding = 4) readonly buffer G { float g[]; };
@@ -34,9 +45,11 @@ layout(push_constant) uniform P {
     int S, H, n, hstride, hoff;
     int x_off, x_row, x_seg, y_off, y_row, y_seg;
     int g_off, g_row, has_gate;
+    int rpw, lpr;       // mode 2: rows a workgroup, lanes a row
 } p;
 
 shared float xs[1024];
+shared vec4 xs4[XS];
 
 float i8(uint word, int lane) { return float(bitfieldExtract(int(word), lane * 8, 8)); }
 float i4(uint word, int lane) { return float(bitfieldExtract(word, lane * 4, 4)) - 8.0; }
@@ -52,6 +65,20 @@ float e4m3(uint word, int lane) {
     uint e = (b >> 3) & 0xfu, m = b & 7u;
     float v = e == 0u ? float(m) * 0.001953125 : ldexp(1.0 + float(m) * 0.125, int(e) - 7);
     return (b & 0x80u) != 0u ? -v : v;
+}
+// chain_gemv.comp's e4m3x4 and nan8: four bytes, and their NaN codes per word
+vec4 e4m3x4(uint w) {
+    uvec4 b = (uvec4(w) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu, mag = b & 0x7fu;
+    vec4 v = mix(uintBitsToFloat((mag << 20) + 0x3c000000u), vec4(mag) * 0.001953125, lessThan(mag, uvec4(8u)));
+    return uintBitsToFloat(floatBitsToUint(v) | ((b & 0x80u) << 24));
+}
+uint nan8(uint w) { return ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u; }
+void fp8_step(uvec4 w, int q, float s, inout vec4 a) {
+    int xb = q * 4;
+    vec4 t = vec4(dot(xs4[xb], e4m3x4(w.x)), dot(xs4[xb + 1], e4m3x4(w.y)), dot(xs4[xb + 2], e4m3x4(w.z)),
+                  dot(xs4[xb + 3], e4m3x4(w.w)));
+    if ((nan8(w.x) | nan8(w.y) | nan8(w.z) | nan8(w.w)) != 0u) t.x = uintBitsToFloat(0x7fc00000u);
+    a += t * s;
 }
 
 // W[row][i], dequantized
@@ -76,6 +103,38 @@ float wv(int row, int i) {
 
 void main() {
     int tid = int(gl_LocalInvocationID.x);
+    if (p.mode == 2) {
+        int s = int(gl_WorkGroupID.y), h = int(gl_WorkGroupID.z);
+        int nq = p.rowWords / 4, i4 = p.I / 4, xb4 = (p.x_off + s * p.x_row + h * p.x_seg) / 4;
+        for (int k = tid; k < i4; k += 256) xs4[k] = x4[xb4 + k];
+        barrier();
+        int sgs = int(gl_SubgroupSize), lpr = min(p.lpr, sgs), rps = sgs / lpr;
+        int sub = int(gl_SubgroupInvocationID) / lpr, lane = int(gl_SubgroupInvocationID) % lpr;
+        int ob = int(gl_WorkGroupID.x) * p.rpw, oe = min(ob + p.rpw, p.n);
+        uint ng = uint((p.I + p.gs - 1) / p.gs);
+        int gsh = findLSB(p.gs >> 4);
+        for (int o0 = ob + int(gl_SubgroupID) * rps; o0 < oe; o0 += (256 / sgs) * rps) {
+            int o = o0 + sub;
+            bool live = o < oe;
+            uint row = uint(h * p.hstride + p.hoff + o), rb = row * uint(nq), sb = row * ng;
+            int nql = live ? nq : 0, q = lane;
+            vec4 a = vec4(0.0);
+            for (; q + lpr < nql; q += 2 * lpr) {   // two loads in flight a lane
+                uvec4 wa = w4[rb + uint(q)], wb = w4[rb + uint(q + lpr)];
+                float sa = sc[sb + uint(q >> gsh)], sc2 = sc[sb + uint((q + lpr) >> gsh)];
+                fp8_step(wa, q, sa, a);
+                fp8_step(wb, q + lpr, sc2, a);
+            }
+            if (q < nql) fp8_step(w4[rb + uint(q)], q, sc[sb + uint(q >> gsh)], a);
+            float tot = (a.x + a.y) + (a.z + a.w);
+            for (int off = lpr / 2; off > 0; off >>= 1) tot += subgroupShuffleXor(tot, uint(off));
+            if (lane == 0 && live) {
+                if (p.has_gate != 0) tot *= 1.0 / (1.0 + exp(-g[p.g_off + s * p.g_row + h * p.n + o]));
+                y[p.y_off + s * p.y_row + h * p.y_seg + o] = tot;
+            }
+        }
+        return;
+    }
     if (p.mode == 0) {
         int s = int(gl_WorkGroupID.y);
         int lane = int(gl_SubgroupInvocationID), sgs = int(gl_SubgroupSize);

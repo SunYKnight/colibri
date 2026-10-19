@@ -1121,6 +1121,8 @@ f32 throughout, as the CPU's f32 path.
 | `COLI_VK_CHAIN_LAYERS` | what fits | The engines on [the partial chain](#a-partial-chain): the first N layers on the device, the CPU the rest and the head. Unset or `auto`: the most layers the device's free memory holds (every layer when they fit, the chain as before); `n`: n layers; `0`: the chain off. |
 | `COLI_VK_CHAIN_FLASH` | `16` | Rows from which a forward's plain causal attention runs on the matrix units (`chain_attn_flash.comp`: query heads of one kv head folded into 16-row tiles, K/V staged once per block as f16, two passes); `0` never. Needs cooperative matrices at subgroup size 64; otherwise, and for a selection list, a window, a ring or a sink, the blocked shader or `chain_attn.comp`. On a Radeon 8060S (Qwen3.6, 1011-token prompt) the attention went from 186 ms (`chain_attnb`) to 22 ms, the first token from 2.08 to 1.85 s, perplexity unchanged (7.65). |
 | `COLI_VK_CHAIN_GEMV` | on | `0`: the decode matrices take `qmatmul.comp`'s GEMV instead of `chain_gemv.comp`'s. |
+| `COLI_VK_CHAIN_GEMV_FP8` | on | `0`: fp8 e4m3 decode matrices (fmt 12) keep `qmatmul.comp`'s GEMV (a word a lane, `ldexp` decode) instead of `chain_gemv.comp`'s (16 bytes a lane, bit-operation decode). |
+| `COLI_VK_CHAIN_GEMV_XS` | smallest that fits | `max`: `chain_gemv.comp` always stages x in its largest array (the device's shared-memory limit) instead of the smallest of 2 Ki, 8 Ki floats and that limit the row fits. Same bits. |
 | `COLI_VK_SUBGROUP` | on where the size varies | Every chain pipeline requires the subgroup size the device reports (`VK_EXT_subgroup_size_control`), where the device has more than one. Without it an Intel Iris Xe (Windows driver 101.7076) compiled the chain's GEMVs at another size than the shaders read: Qwen3.6 answered garbage with the chain on and correctly with it off. `0`: the driver's choice. |
 | `COLI_VK_CHAIN_GEMV2` | on where supported | `0`: the int8 decode matrices keep `chain_gemv.comp` instead of `chain_gemv2.comp` (rows a workgroup by the matrix's length). On a Radeon 8060S (Qwen3.6, a 256-token answer, int8 trunk) decode went from 36.8 to 39.0 tok/s; at int4 (`COLI_DENSE_BITS=4`) it measured slower, so it takes int8 only. |
 | `COLI_VK_CHAIN_SPIN_US` | `2000` | How long a wait on a chain frame polls the fence before blocking. |
@@ -2113,6 +2115,24 @@ dispatches over rows stay within the device limits at 8192. Two things did not s
   line ends with how many dispatches took each. `COLI_VK_DSV41_ATTN=upstream` and
   `COLI_VK_DSV41_WOA=upstream` keep the old kernels for comparison.
 
+- **DeepSeek V4.1's decode step.** At 2400 positions a decode token took 0.56 s on the RX
+  6900 XT beside 0.31 s on our earlier v1.12.1 build. Per token: the indexer's scores ran
+  one workgroup a row (`dsa`, 175 ms, linear in the context; now spread over the keys,
+  `COLI_VK_DSV41_SCORE_ROWS`), the fp8 GEMVs read a word a lane (75 ms; now 16 bytes a
+  lane, `COLI_VK_CHAIN_GEMV_FP8`, and `wo_a`'s rows `COLI_VK_CHAIN_HGEMV_FP8`), the
+  attention ran 8 workgroups for 64 heads (now 32 below 8 rows), and the head stayed on
+  the CPU (0.1 s): its device copy is made at its first multiply, after a long prompt's
+  chunk scratch had taken the room, and a refused copy stays refused. The chain now gives
+  a prompt's scratch back once the prompt is through, puts the head up then and runs it
+  through `chain_gemv.comp`, and gives the copy up before a prompt whose scratch would not
+  fit beside it (`COLI_VK_DSV41_HEAD`). The router's GEMV runs in the layer's frame, its
+  scores coming back with the FFN input, instead of a submission and wait of its own per
+  layer (`COLI_VK_DSV41_ROUTER`), and the pre-attention lookahead (`V41_LOOKAHEAD`) runs
+  in a frame of its own that the host reads while the attention's frame runs. The run's
+  `[VK] deepseek_v41 chain:` line counts the spread scores and the fp8 GEMVs, a second
+  line the head's forwards on the device; `V41_STATS` adds `[v41] decode:` (the turn's
+  split for the steps after the prompt) and `[v41] VRAM tier in decode:`.
+
 ### Streaming (`vk_tier.c`)
 
 An engine that gives the tier `VktConfig.load` and `.release` (and `.load_batch` when it
@@ -2231,6 +2251,7 @@ The run's line counts what streamed:
 | `COLI_VK_DSV41_SCORE_ROWS` | `64` | deepseek_v41: up to this many rows the indexer's scores spread a row's keys over workgroups (`chain_dsv4.comp` mode 10, mode 3's bits); `0` keeps a workgroup a row. |
 | `COLI_VK_DSV41_CAND_ALL` | on | deepseek_v41: `0` picks the candidate blocks one by one even when every block above -inf is kept. |
 | `COLI_VK_DSV41_WOA` | tiled | deepseek_v41: `upstream` keeps `wo_a` on `chain_hgemv.comp`'s GEMV per row instead of `chain_hgemm.comp`. |
+| `COLI_VK_CHAIN_HGEMV_FP8` | on | deepseek_v41: `0` keeps fp8 per-head rows below the tiled form's 8 (`wo_a` at decode, a verify's rows) on `chain_hgemv.comp` mode 0 (a byte a lane) instead of mode 2 (x staged once a workgroup, 16 bytes a lane). |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |
 | `COLI_VK_TIER_STREAM_SLOTS` | `64` | Staging slots (experts) for streaming, out of the tier's budget. |
 | `COLI_VK_TIER_STREAM_ROWS` | the rule | Fix R, the rows from which a cold expert streams (tests). |
