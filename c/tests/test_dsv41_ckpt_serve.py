@@ -6,11 +6,13 @@ published its index keys -- and a later prompt that starts with the same ids pre
 That tail is a resumed PREFILL, which is exact on this engine, so every reply here must equal the reply of an
 engine that read the whole prompt cold, byte for byte. Three ways to the same restore: the end of the previous
 prompt (turn end), the common prefix of two cold prompts, and the gateway's byte-offset hint on the first one.
+With V41_STATE_FILE the checkpoints outlive the process, and a restarted engine restores them the same way.
 
 Runs against the tiny random-init fixture (tools/make_dsv41_tiny.py), whose tokenizer has one id per byte.
 """
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -106,6 +108,29 @@ class Dsv41CheckpointServeTest(unittest.TestCase):
         log = finish(engine)
         self.assertNotIn("[PREFIX] restored", log)
         self.assertNotIn("[PREFIX] stored", log)
+
+    def test_state_file_carries_the_checkpoints_across_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "conversation.v41state")
+            first = SYSTEM + b" question one"
+            engine = spawn(V41_STATE_FILE=state)
+            reply = engine.ask("1", first, max_tok=6)
+            log = finish(engine)
+            self.assertIn("[STATE] saved", log)
+            self.assertEqual(os.stat(state).st_mode & 0o777, 0o600)
+            second = first + reply + b" question two"
+            engine = spawn(V41_STATE_FILE=state)
+            warm = engine.ask("2", second, max_tok=6)
+            log = finish(engine)
+            self.assertIn(f"[STATE] loaded {len(first)} + 0 tokens", log)
+            self.assertIn(f"[PREFIX] restored {len(first)} of {len(second)} prompt tokens (turn end)", log)
+            self.assertEqual(warm, cold(second))
+            # another context size is another cache geometry: the file is refused, the prompt prefilled cold
+            engine = spawn(V41_STATE_FILE=state, CTX="200")
+            engine.ask("3", second, max_tok=6)
+            log = finish(engine)
+            self.assertIn("another build, model or --ctx", log)
+            self.assertNotIn("[PREFIX] restored", log)
 
 
 if __name__ == "__main__":
