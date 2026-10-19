@@ -187,9 +187,11 @@ static struct {
     unsigned long long f_pool, f_copy, f_sets;
     int plan_hist;                        /* the last plan's experts from the history (vkt_plan) */
     double dev_ms, cpu_ms, wait_ms;
+    double peak_ms, peak_run;             /* the longest batch on the device: since vkt_peak_ms(1), and of the run */
     unsigned long long rep_routed, rep_served;
     /* streaming (big prefill steps; see "streaming" below) */
     int st_ok, st_slots, st_n, st_per, st_half, st_rows_env, gemm_rows, st_par;
+    int st_wcap;                          /* a sub-batch's work in GEMM rows (COLI_VK_TIER_SLICE) */
     VStage *st;
     double bw_up, cpu_row_ms;             /* measured: bytes per ms into a slot; CPU ms per (row, expert) */
     int big, big_fail, big_n, big_taken, said_fwd;
@@ -1017,6 +1019,9 @@ static int grow_rows(int need) {
  * rows a sub-batch; sub-batch k goes to half k % 2 of the scratch, so while the device
  * computes one the engine thread loads and uploads the experts of the next (double
  * buffering). An expert with more rows than a sub-batch holds is cut into parts.
+ * A sub-batch also holds at most COLI_VK_TIER_SLICE multiply-adds (2^35; 0 = no such
+ * bound), a row of an expert's GEMV route counting 4: each one is a submission, and a
+ * driver resets a job that runs past its timeout (amdgpu: 2 s by default, every queue).
  *
  * The rule, per cold expert of a step: stream it when it has at least R rows,
  *     R = max(G, ceil(upload / cpu_row)),
@@ -1044,6 +1049,18 @@ int vkt_step_rows(int S, int block) {
     if (T.on && T.st_ok && S >= T.gemm_rows) return S;
     return S < block ? S : block;
 }
+
+static void note_ms(double ms) {
+    if (ms > T.peak_ms) T.peak_ms = ms;
+    if (ms > T.peak_run) T.peak_run = ms;
+}
+double vkt_peak_ms(int reset) {
+    double p = T.peak_ms;
+    if (reset) T.peak_ms = 0;
+    return p;
+}
+/* a part of `rows` rows of one expert in GEMM rows: the GEMV route decodes the weights per row */
+static int st_work(int rows) { return rows >= T.gemm_rows ? rows : 4 * rows; }
 
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
@@ -1210,7 +1227,7 @@ static int st_join_half(int h) {
     double dms = 0, t0 = vkt_now_ms();
     int ok = coli_vk_xb_sub_join(h, b->yout, &dms);
     T.wait_ms += vkt_now_ms() - t0;
-    T.dev_ms += dms;
+    T.dev_ms += dms; note_ms(dms);
     for (int i = 0; i < b->nslot; i++) {
         VStage *v = &T.st[b->slot[i]];
         if (--v->pending <= 0) { v->pending = 0; v->state = SS_FREE; }
@@ -1367,6 +1384,8 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
                 layer, ndev, nst, npool, nkept, kept_rows);
         if (nhy) fprintf(stderr, ", %d of the host pool on the CPU in place (%d rows or fewer)", nhy, T.hy_big);
         if (T.d2) fprintf(stderr, ", %d on the second device", nd2);
+        fprintf(stderr, "; sub-batches of at most %d rows, %d streamed experts and %d GEMM rows of work (COLI_VK_TIER_SLICE)",
+                T.st_half, T.st_per ? T.st_per : T.st_slots / 2, T.st_wcap);
         fprintf(stderr, "\n");
     }
     T.st_kept += (unsigned long long)nkept; T.st_kept_rows += (unsigned long long)kept_rows;
@@ -1424,7 +1443,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     /* the second device's batch first, so it runs beside every sub-batch */
     int d2_taken = nd2 ? d2_issue_big(layer, x, K, w, cnt, ofs, cls, taken) : 0;
     /* sub-batches */
-    int cnt_b = 0, rows_b = 0, nst_b = 0, total = 0;
+    int cnt_b = 0, rows_b = 0, nst_b = 0, work_b = 0, total = 0;
     VSub *cur = NULL;
     int curh = 0;
 #define SUBMIT_CURRENT() do { \
@@ -1441,7 +1460,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
                 cur->nslot = 0; cur->n = 0; \
             } \
         } \
-        cnt_b = rows_b = nst_b = 0; cur = NULL; \
+        cnt_b = rows_b = nst_b = work_b = 0; cur = NULL; \
     } while (0)
     for (int o = 0; o < no && !T.big_fail; o++) {
         int e = order[o];
@@ -1493,7 +1512,8 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
         }
         ColiVkExpert *ex = sl >= 0 ? T.st[sl].ex : slot(layer, e)->ex;
         for (int r0 = 0; r0 < cnt[e] && !T.big_fail; ) {
-            if (rows_b && rows_b + (cnt[e] - r0 < half ? cnt[e] - r0 : half) > half) SUBMIT_CURRENT();
+            int part = cnt[e] - r0; if (part > half) part = half; if (part > T.st_wcap) part = T.st_wcap;
+            if (rows_b && (rows_b + part > half || work_b + st_work(part) > T.st_wcap)) SUBMIT_CURRENT();
             if (T.big_fail) break;
             if (!cur) {   /* a new sub-batch in half sk % 2: the one there before is joined first */
                 curh = (int)(T.sk % 2);
@@ -1501,6 +1521,12 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
                 cur = &T.hf[curh]; cur->n = cur->nslot = 0;
             }
             int take = cnt[e] - r0; if (take > half - rows_b) take = half - rows_b;
+            int room = T.st_wcap - work_b;   /* the rest: a GEMM part when it holds one, else GEMV rows */
+            if (st_work(take) > room) {
+                take = room >= T.gemm_rows && room < take ? room : room / 4 < take ? room / 4 : take;
+                if (take < 1) take = 1;
+            }
+            work_b += st_work(take);
             bex[cnt_b] = ex; brows[cnt_b] = take; cnt_b++;
             for (int q = 0; q < take; q++) {
                 int i = T.blist[ofs[e] + r0 + q];
@@ -1566,7 +1592,7 @@ static int join_big(const float **rows) {
     if (T.d2_inflight) {   /* the second device's rows to their places */
         double dms = 0, t1 = vkt_now_ms();
         ok1 = coli_vk_xb_join_dev(1, T.d2_y, &dms);
-        T.wait_ms += vkt_now_ms() - t1; T.dev_ms += dms; T.d2_ms += dms;
+        T.wait_ms += vkt_now_ms() - t1; T.dev_ms += dms; T.d2_ms += dms; note_ms(dms);
         if (ok1) for (int q = 0; q < T.nd2; q++) memcpy((T.sy_step ? T.sy_step : T.sy) + (size_t)T.d2_idx[q] * T.c.hidden, T.d2_y[q], (size_t)T.c.hidden * sizeof(float));
         T.d2_inflight = 0;
     }
@@ -2414,7 +2440,7 @@ int vkt_join(const float **rows) {
     T.d0_inflight = T.d2_inflight = 0;
     double tw = vkt_now_ms() - t0;
     T.wait_ms += tw;
-    T.dev_ms += dms + dms1; T.d2_ms += dms1;
+    T.dev_ms += dms + dms1; T.d2_ms += dms1; note_ms(dms); note_ms(dms1);
     if (dms1 > dms) dms = dms1;   /* the two ran side by side: the step waited for the slower */
     /* The balance moves only on steps where it had a choice. Waiting for more than
      * a tenth of the CPU's own time: give the CPU more. The device done well before
@@ -2462,7 +2488,7 @@ int vkt_join_sum(const float **rows, const float *w, const float **sum) {
             for (int i = 0; i < T.big_n; i++) use[i] = T.map[i] >= 0;
             double dms = 0, t0 = vkt_now_ms();
             *sum = coli_vk_xb_step_sum(w, use, &dms);
-            T.wait_ms += vkt_now_ms() - t0; T.dev_ms += dms;
+            T.wait_ms += vkt_now_ms() - t0; T.dev_ms += dms; note_ms(dms);
             if (*sum) T.st_sums++;
             free(use);
         }
@@ -3008,6 +3034,10 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
             T.st_par = !(sp && *sp == '0');
             const char *sh = getenv("COLI_VK_TIER_STREAM_HALF");   /* tests: small sub-batches */
             if (sh && *sh && atoi(sh) > 0) T.st_half = atoi(sh) > 65535 ? 65535 : atoi(sh);
+            /* a sub-batch's multiply-adds (gate, up and down: 3 * hidden * inter a row) in GEMM rows */
+            const char *sw = getenv("COLI_VK_TIER_SLICE");
+            double wb = sw && *sw ? atof(sw) : (double)(1LL << 35), wr = wb / (3.0 * T.c.hidden * T.c.inter);
+            T.st_wcap = wb <= 0 || wr > (double)(1 << 26) ? 1 << 26 : wr < T.gemm_rows ? T.gemm_rows : (int)wr;
             T.bcnt = malloc((size_t)T.c.experts * sizeof(int)); T.bofs = malloc((size_t)T.c.experts * sizeof(int));
             T.bcls = malloc((size_t)T.c.experts * sizeof(int));
             T.pred = calloc((size_t)T.c.layers * T.c.experts, sizeof(uint32_t)); T.pred_ok = calloc((size_t)T.c.layers, 1);
@@ -3134,6 +3164,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.failed)
         fprintf(stderr, " | failed: %llu refused by the pool, %llu copies to the device, %llu not taken by the batch",
                 T.f_pool, T.f_copy, T.f_sets);
+    if (T.peak_run > 0) fprintf(stderr, " | longest batch %.1f ms", T.peak_run);
     if (T.balance) fprintf(stderr, " | balance: device share %.2f, %llu rows handed to the CPU", T.share, T.handed);
     if (T.chain_served) fprintf(stderr, " | in the dense chain: %llu routed experts with no host step", T.chain_served);
     if (T.hy_steps || T.hyb_steps) {

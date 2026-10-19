@@ -118,6 +118,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_join_sum cut_join_sum
 #define vkt_layers cut_layers
 #define vkt_note cut_note
+#define vkt_peak_ms cut_peak_ms
 #define vkt_plan cut_plan
 #define vkt_put cut_put
 #define vkt_put_done cut_put_done

@@ -2993,6 +2993,22 @@ v41_gate() {  # <tag> <env...> -- <argv...>
   local lg; lg=$(logits_close cpu.f32 vk.f32) || { echo "$lg"; fail "$tag: logits"; }
   echo "OK $tag: tokens = CPU (exit $rc_cpu), $lg, $(chain_count deepseek_v41 vk.log) chain forwards$(grep -q 'the device was lost' vk.log && echo ', the device lost and the CPU on')"
 }
+# v41_slice_gate <tag> <env...> -- <argv...>: v41_gate with every prompt frame cut to a row
+# (COLI_VK_CHAIN_SLICE=1), frames counted as cut, then the logits of the same run uncut
+# (COLI_VK_CHAIN_SLICE=0) bit for bit: a slice keeps its op's kernel and rows
+v41_slice_gate() {
+  local tag=$1; shift
+  v41_gate "$tag" COLI_VK_CHAIN_SLICE=1 "$@"
+  local cuts; cuts=$(sed -n 's/^\[VK\] deepseek_v41 chain: [0-9]* forwards, .* \([0-9]*\) frames cut by COLI_VK_CHAIN_SLICE.*/\1/p' vk.log | tail -1)
+  [ "${cuts:-0}" -gt 0 ] || { grep -a '\[VK\] deepseek_v41 chain' vk.log; fail "$tag: no frame was cut"; }
+  mv vk.f32 cut.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 \
+    COLI_VK_CHAIN_SLICE=0 ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+  cmp -s cut.f32 vk.f32 || fail "$tag: the cut frames' logits differ from the uncut chain's"
+  echo "OK $tag: $cuts frames cut, logits = the uncut chain's bit for bit"
+}
 v41_chain_fixtures() {
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json > /dev/null
   $PY tools/make_dsv41_tiny.py --out dsv41_long --emit-ref dsv41_long/ref.json --prompt-len 40 --max-new 6 > /dev/null
@@ -3381,6 +3397,11 @@ family_deepseek_chain() {
   v41_gate "chain deepseek_v41 DSpark spec=5, one cache slot" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 1 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 3" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 7" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 2 dsv41_long/ref.json
+  # a prompt's frames cut to a row each (COLI_VK_CHAIN_SLICE=1): the CPU's tokens with the
+  # tier, and without it the uncut chain's logits bit for bit; a device lost between cuts
+  v41_gate "chain deepseek_v41 prompt frames cut to a row" SNAP=dsv41_long COLI_VK_CHAIN_SLICE=1 -- 8 dsv41_long/ref.json
+  v41_slice_gate "chain deepseek_v41 cut frames = uncut" SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
+  FAULT_BACK=300 v41_gate "chain deepseek_v41 device lost between cut frames" SNAP=dsv41_long COLI_VK_CHAIN_SLICE=1 -- 8 dsv41_long/ref.json
   CHAINMODE=2 v41_gate "chain deepseek_v41 prompts only" SNAP=dsv41_long -- 8 dsv41_long/ref.json
   CHAINMODE=2 v41_gate "chain deepseek_v41 prompts only, DSpark spec=2" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=2 -- 8 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 tier off" SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
@@ -3916,6 +3937,13 @@ family_prefill_deepseek() {
   pf_runs "pf_v4 deepseek_v4_tiny_p ids:$ids:4" deepseek_v4 "deepseek_v4" v4-vk.err 300 COLI_VK_TIER_GB=0.0005
   PF_PREFETCH=1 v41_gate "pf deepseek_v41 prefetch across chunks" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=64 -- 2 dsv41_vlong/ref.json
   PF_PREFETCH=1 pf_check deepseek_v41 vk.log "pf deepseek_v41 prefetch across chunks" forced
+  # sub-batches bounded by their work (COLI_VK_TIER_SLICE=1: a GEMM's 16 rows each, or 4
+  # rows of the per-row GEMV): experts cut into more parts, the CPU's tokens
+  v41_gate "pf deepseek_v41 sub-batches cut by their work" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 \
+    COLI_VK_CHAIN_ROWS=64 COLI_VK_TIER_SLICE=1 -- 2 dsv41_vlong/ref.json
+  pf_check deepseek_v41 vk.log "pf deepseek_v41 sub-batches cut by their work" forced
+  grep -aq "sub-batches of at most 24 rows, 2 streamed experts and 16 GEMM rows of work" vk.log ||
+    { grep -a '\[VK\] tier' vk.log; fail "pf deepseek_v41 sub-batches cut by their work: the bound is not 16 GEMM rows"; }
   PF_PREFETCH=1 v4_chain_gate "pf deepseek_v4 prefetch across chunks" deepseek_v4_tiny_p "ids:$ids:4" $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=100
   PF_PREFETCH=1 pf_check deepseek_v4 v4-vk.err "pf deepseek_v4 prefetch across chunks" forced
   make clean >/dev/null 2>&1 || true

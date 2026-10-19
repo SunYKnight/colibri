@@ -118,6 +118,16 @@ static int v41c_rows(void) {
     int v = e && *e && strcmp(e, "auto") ? atoi(e) : 512;
     return v < 1 ? 1 : v > 65535 ? 65535 : v;
 }
+/* COLI_VK_CHAIN_SLICE: the weighted multiply-adds one submission of a prompt takes
+ * (vkc_slice), 2^35 unless set; 0 records each layer's attention frame whole. At 2^35 a
+ * frame is about 70 ms of tiled GEMM at 0.5 T multiply-adds a second, or 170 ms of the
+ * attention's scattered reads at 25 G a second (8 each): far below the 2 s after which
+ * amdgpu resets a job, at a few percent of a prompt's time in submissions. */
+static long long v41c_slice(void) {
+    static long long v = -1;
+    if (v < 0) { const char *e = getenv("COLI_VK_CHAIN_SLICE"); v = e && *e ? atoll(e) : 1LL << 35; if (v < 0) v = 0; }
+    return v;
+}
 /* v41c_res counts instead of reserving while g_v41c_count >= 0 (the chunk's sizing) */
 static long long g_v41c_count = -1;
 static int v41c_res(VkcBuf **b, size_t floats, int kind) {
@@ -1103,6 +1113,11 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         m->shared_topk_rows = n; m->shared_topk_width = list_w;
     }
     vkc_gemm_rows(spec ? 0 : -1);                          /* a verify's rows get a decode step's bits */
+    /* a prompt chunk's layer is seconds of device work in one frame: cut by its work */
+    long long slice_was = vkc_slice(!spec && n > 1 ? v41c_slice() : 0);
+    VkcStats st0; vkc_stats(&st0);
+    vkc_frame_peak(1); vkt_peak_ms(1);
+    double fwd0 = now_s();
     for (int c0 = 0; c0 < n; c0 += rows) {
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
          * starts the state over, on the host and on the device (model_reset, v41c_reset) */
@@ -1200,7 +1215,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 VkcMhc mean = {nr, H, D, 0, 0, HD, 0, 0, 0, 0, k * D, T * D, 0, 0, 0.f, 0.f, 0.f};
                 ok = vkc_mhc(VKC_MHC_MEAN, ch->xs, NULL, NULL, NULL, ch->mh, &mean);
             }
-            double ta = now_s();
+            double ta = now_s(), pt = prof_t(nr);
             ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
                  v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
                  v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
@@ -1211,6 +1226,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             if (ok) vkt_stream_prefetch(i, nr);
             ok = ok && vkc_finish();
             m->t_attn += now_s() - ta;
+            prof_add(P_DEV, pt);
             if (!ok) break;
             if (ch->ks.on && ch->sli[i] >= 0) {            /* this chunk's new compressed rows into the host's ckv */
                 int r = c->compress_ratio[i], g0 = pb / r, np = (pb + nr) / r - g0;
@@ -1227,8 +1243,10 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             /* A2: the shared expert, while the host computes the routed experts */
             ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);
             double t1 = now_s();
+            pt = prof_t(nr);
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
                        ch->host_routed, 0);
+            prof_add(P_MOE, pt);
             memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
             ok = ok && vkc_begin();
@@ -1331,10 +1349,19 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     if (all) { memcpy(h, outs, (size_t)n * HD * sizeof(float)); memcpy(pre_mix, pres, (size_t)n * H * sizeof(float)); }
     else { memcpy(h + (size_t)(n - 1) * HD, outs, (size_t)HD * sizeof(float)); memcpy(pre_mix + (size_t)(n - 1) * H, pres, (size_t)H * sizeof(float)); }
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+    vkc_slice(slice_was);
+    if (!spec && n > 1 && vkc_finish()) {   /* every frame's span read: what a driver's job timeout measures */
+        VkcStats st1; vkc_stats(&st1);
+        fprintf(stderr, "[VK] %s chain: a prompt of %d rows in chunks of up to %d: %llu submissions (%llu cut by "
+                        "COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest batch %.1f ms; "
+                        "%.2f s\n", nmc, n, rows, st1.frames - st0.frames, st1.slices - st0.slices, v41c_slice(),
+                vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0);
+    }
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+    vkc_slice(slice_was);
     if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
     *lost = 1;
     return 0;
@@ -1391,9 +1418,10 @@ static void v41c_report(void) {
         int was = vkc_device(d);
         VkcStats st; vkc_stats(&st);
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
-                        "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device\n",
+                        "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device, "
+                        "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);

@@ -52,8 +52,12 @@ static const char *const pipe_file[P_NPIPE] = {
 #define VKC_ADG_MAX 32 /* chain_attn_dec's grouped pipelines (mode 2), a (head dim, query heads a KV head, cache type) each */
 #define VKC_FA_ROWS 64 /* chain_attn_flash's query rows a workgroup (its R) */
 #define VKC_FA_SLICE 16 /* chain_attn_flash's units of COLI_VK_ATTN_SLICE's budget to chain_attnb's one */
-#define VKC_FRAMES 16
-#define VKC_STAGE0 (((size_t)16 << 20) / VKC_FRAMES)   /* a frame's first staging buffer: 16 MiB over the frames, as when they were 4 of 4 MiB */
+/* Frames in flight: VKC_RING, or while a prompt is cut by its work (vkc_slice) all
+ * VKC_FRAMES, so a second of device work stays queued while the host loads the experts
+ * the layer will stream. Only the ring's frames keep a staging buffer between uses. */
+#define VKC_FRAMES 32
+#define VKC_RING 16
+#define VKC_STAGE0 (((size_t)16 << 20) / VKC_RING)   /* a frame's first staging buffer: 16 MiB over the ring, as when it was 4 of 4 MiB */
 #define VKC_BIND 8
 #define VKC_TRACK 64
 #define VKC_PROF_Q 512
@@ -97,6 +101,7 @@ typedef struct {
     uint64_t wait_h, sig_g;           /* hybrid steps: the host's value this frame waits for, the value it signals */
     VkQueryPool qp; int nq; unsigned char kind[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF: a timestamp after each op */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
+    VkQueryPool tq; int timed;        /* the frame's first and last timestamps (vkc_frame_peak) */
 } VkcFrame;
 
 typedef struct {
@@ -178,6 +183,9 @@ typedef struct {
     double prof_ms[PK_N]; unsigned long long prof_n[PK_N];
     /* COLI_VK_CHAIN_PROF=2: the matmuls' time by (fmt, rows of x, O, I), the slots' keys */
     int prof_shapes; uint64_t prof_key[64]; double prof_sh_ms[64]; unsigned long long prof_sh_n[64];
+    double tq_period; uint64_t tq_mask;   /* the frame timestamps' tick in ns and valid bits */
+    double fpeak;                     /* the longest frame since vkc_frame_peak(1), ms */
+    long long slice; double fwork;    /* vkc_slice: a frame's budget, and what the open frame holds */
 } VkcCtx;
 /* One context per device (vkc_device): 0 the primary, 1 COLI_VK_DEV2's, for the layers an
  * engine places there. Every call works on the current device's; a buffer remembers its
@@ -720,6 +728,15 @@ int vkc_init(void) {
                 if (vkCreateQueryPool(KC.dev, &qi, NULL, &KC.fr[i].qp) != VK_SUCCESS) KC.prof = 0;
             }
         }
+        if (bits && pp.limits.timestampPeriod > 0) {   /* every frame's span, for vkc_frame_peak */
+            KC.tq_period = pp.limits.timestampPeriod;
+            KC.tq_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+            for (int i = 0; i < VKC_FRAMES; i++) {
+                VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+                if (vkCreateQueryPool(KC.dev, &qi, NULL, &KC.fr[i].tq) != VK_SUCCESS) KC.fr[i].tq = VK_NULL_HANDLE;
+            }
+        }
     }
     for (int k = 0; k < 3; k++) {
         KC.pool[k].memtype = memtype_of(k);
@@ -738,6 +755,8 @@ static void frame_reclaim(VkcFrame *f) {
     for (int i = 0; i < f->ntmp; i++) buf_release(f->tmp[i]);
     f->ntmp = 0;
     f->stage_used = 0;
+    /* a frame beyond the ring gives its staging back: it may not be used again for long */
+    if (f->stage && f - KC.fr >= VKC_RING) { buf_release(f->stage); f->stage = NULL; }
     for (int i = 0; i < f->npools; i++) vkResetDescriptorPool(KC.dev, f->pools[i], 0);
     f->cur_pool = 0;
 }
@@ -780,6 +799,16 @@ static int frame_wait(VkcFrame *f) {
             }
         f->nq = 0;
     }
+    if (f->timed) {   /* the frame's span on the device: what a driver's job timeout measures */
+        uint64_t ts[2];
+        if (vkGetQueryPoolResults(KC.dev, f->tq, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double ms = (double)((ts[1] - ts[0]) & KC.tq_mask) * KC.tq_period / 1e6;
+            KC.st.frame_ms += ms; KC.st.frames_timed++;
+            if (ms > KC.st.frame_max_ms) KC.st.frame_max_ms = ms;
+            if (ms > KC.fpeak) KC.fpeak = ms;
+        }
+        f->timed = 0;
+    }
     frame_reclaim(f);
     return 1;
 }
@@ -821,7 +850,7 @@ int vkc_begin(void) {
     if (KC.ready && !KC.lost && !coli_vk_available_dev(g_kd)) lose("the backend's device", VK_ERROR_DEVICE_LOST);
     if (!vkc_ready()) return 0;
     if (KC.cur >= 0) return 1;                     /* already open */
-    int i = (int)(KC.serial % VKC_FRAMES);
+    int i = (int)(KC.serial % (KC.slice > 0 ? VKC_FRAMES : VKC_RING));
     VkcFrame *f = &KC.fr[i];
     if (!frame_wait(f)) return 0;
     frame_reclaim(f);
@@ -841,6 +870,11 @@ int vkc_begin(void) {
         vkCmdPipelineBarrier(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 0, 1, &hb, 0, NULL, 0, NULL);
     }
     track_reset();
+    KC.fwork = 0;
+    if (f->tq) {
+        vkCmdResetQueryPool(f->cmd, f->tq, 0, 2);
+        vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f->tq, 0);
+    }
     if (KC.prof && f->qp) {
         vkCmdResetQueryPool(f->cmd, f->qp, 0, VKC_PROF_Q);
         f->nq = 0;
@@ -853,6 +887,7 @@ int vkc_submit(int wait) {
     if (KC.cur < 0) return vkc_ready();
     VkcFrame *f = &KC.fr[KC.cur];
     barrier_now(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (f->tq) vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->tq, 1);
     vkEndCommandBuffer(f->cmd);
     f->open = 0; KC.cur = -1;
     if (KC.lost) return 0;
@@ -877,7 +912,7 @@ int vkc_submit(int wait) {
     }
     VkResult r = (VkResult)coli_vk_queue_submit_dev(g_kd, KC.queue, &si, f->fence);   /* the backend's lock, staged uploads */
     if (r != VK_SUCCESS) { lose("queue submit", r); return 0; }
-    f->inflight = 1;
+    f->inflight = 1; f->timed = f->tq != VK_NULL_HANDLE;
     KC.st.frames++;
     return wait ? frame_wait(f) : 1;
 }
@@ -1283,6 +1318,40 @@ int vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes) {
     return ok;
 }
 
+/* ---- prompt frames cut by their work (vkc_slice) ---------------------------------
+ * An op's multiply-adds count by how its shader reads memory: a tiled GEMM stages x and
+ * the weights in shared memory, a GEMV decodes every weight again for each row, and in
+ * chain_dsv4's attention and indexer scores each lane walks a listed row of its own, so
+ * the reads of a wave scatter over as many cache lines as it has lanes. */
+#define VKC_W_GEMM 1.0
+#define VKC_W_GEMV 4.0
+#define VKC_W_LIST 8.0
+long long vkc_slice(long long budget) {
+    long long was = KC.slice;
+    KC.slice = budget > 0 ? budget : 0;
+    return was;
+}
+double vkc_frame_peak(int reset) {
+    double p = KC.fpeak;
+    if (reset) KC.fpeak = 0;
+    return p;
+}
+/* The rows of an op of S rows at `per` a row that go into the open frame now: as many as
+ * its budget still takes (at least one); when the frame holds counted work and not even
+ * one row fits, the frame is submitted first and the rows open the next. 0: the cut
+ * failed (the device is lost). */
+static int slice_rows(double per, int S) {
+    if (KC.slice <= 0 || per <= 0) return S;
+    double room = (double)KC.slice - KC.fwork;
+    if (KC.fwork > 0 && room < per) {
+        KC.st.slices++;
+        if (!vkc_submit(0) || !vkc_begin()) return 0;
+        room = (double)KC.slice;
+    }
+    double n = room / per;
+    return n >= S ? S : n < 1 ? 1 : (int)n;
+}
+static void slice_used(double work) { if (KC.slice > 0) KC.fwork += work; }
 /* ---- matmul ---------------------------------------------------------------------- */
 void vkc_gemm_rows(int rows) { KC.gemm_rows = rows; }
 struct VkcPC { int fmt, S, I, O, rowWords, gs; };
@@ -1406,7 +1475,8 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
     }
     return KC.bdg[t];
 }
-static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
+/* S rows of an op of Sw rows: the kernel is the whole op's (vkc_slice) */
+static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S, int Sw) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
     if (!KC.bd || !tab) return 0;
     VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, {y->buf, yb, 0, 1}};
@@ -1416,12 +1486,12 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
      * speculative verify's (vkc_gemm_rows(0)): its rows past 4 the GEMV a row each, a decode
      * step's bits (the tiles gave a verify of 5 or 6 rows other bits, and speculative decoding's
      * output then followed the drafts' count) */
-    VkPipeline gp = S > 4 && KC.gemm_rows != 0 && ti->fmt < 164 && ti->I % 64 == 0 ? bdg_pipe(ti->fmt - 100, ti->rowWords) : VK_NULL_HANDLE;
+    VkPipeline gp = Sw > 4 && KC.gemm_rows != 0 && ti->fmt < 164 && ti->I % 64 == 0 ? bdg_pipe(ti->fmt - 100, ti->rowWords) : VK_NULL_HANDLE;
     if (gp) {
         struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
         KC.kind = PK_GEMM;
         /* 128 x 128 where the rows fill it, on the matrix units */
-        VkPipeline wp = S >= 128 && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
+        VkPipeline wp = Sw >= 128 && gp == KC.bdgc[ti->fmt - 100] ? bdgw_pipe(ti->fmt - 100) : VK_NULL_HANDLE;
         if (wp) {
             int ok = record(wp, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 127) / 128), 1);
             KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.tile_gemms += ok; KC.st.tile_wide += ok;
@@ -1433,7 +1503,7 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
         return ok;
     }
     /* a speculative verify's rows (S <= 4) share each weight's decode */
-    int nr = S <= 4 ? S : 1;
+    int nr = Sw <= 4 ? S : 1;
     VkPipeline v = ti->fmt < 164 && ti->I % 32 == 0 ? bdv8_pipe(ti->fmt - 100, nr, ti->rowWords, ti->I) : VK_NULL_HANDLE;
     if (v) KC.st.gemv_i8++;
     else if (ti->fmt < 164 && ti->I % 32 == 0) v = bdv_pipe(ti->fmt - 100, nr, ti->rowWords, ti->I);
@@ -1460,15 +1530,22 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     KC.st.matmuls += ok;
     return ok;
 }
-static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
-    if (ti->fmt >= 100) return matmul_bd(ti, x, xb, y, yb, S);
-    int path = -1;   /* GEMM slot, -1 the GEMV */
+/* The kernel a matmul of S rows takes, decided for the whole op: its slices (vkc_slice)
+ * keep it, so no row's arithmetic changes. A GEMM slot, -1 the GEMV. */
+static int matmul_path(const ColiVkTensorInfo *ti, int S) {
+    int path = -1;
     if (KC.ngemm && S >= 2) {
         int take = KC.gemm_rows < 0 ? (KC.core.gemm_min_s && S >= KC.core.gemm_min_s &&
                                       (int64_t)S * ti->O >= KC.core.gemm_min_so)
                                    : (KC.gemm_rows > 0 && S >= KC.gemm_rows);
         if (take) { path = 0; while (path + 1 < KC.ngemm && S > KC.gemm_bn[path]) path++; }
     }
+    return path;
+}
+/* S rows of an op of Sw rows */
+static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S, int Sw) {
+    if (ti->fmt >= 100) return matmul_bd(ti, x, xb, y, yb, S, Sw);
+    int path = matmul_path(ti, Sw);
     VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {(VkBuffer)ti->sbuf, 0, 0, 0},
                      {y->buf, yb, 0, 1}};
     x->last_frame = y->last_frame = KC.serial;
@@ -1491,7 +1568,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
      * router 11 -> 5, 10240 x 2560 90 -> 71), decode Qwen3.8 IQ2_XS 39.5/44.4 -> 45.5/45.6
      * tok/s and Qwen3.6's int8 trunk 62.2/61.9 -> 65.2/65.0. A Radeon 8060S measured
      * chain_gemv2 faster (docs/vulkan.md). */
-    int g2 = path < 0 && KC.gv2 && S <= 4 && ti->fmt == 1 &&   /* int4 measured slower than chain_gemv here */
+    int g2 = path < 0 && KC.gv2 && Sw <= 4 && ti->fmt == 1 &&   /* int4 measured slower than chain_gemv here */
              ti->I % 32 == 0 && xv <= KC.gv2_floats / 4 && ti->rowWords % 4 == 0 && (KC.gv2_all || few);
     if (g2) {
         /* rows a workgroup: short matrices in small blocks, so they still fill the device;
@@ -1499,7 +1576,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         int rpw = ti->O <= 1024 ? 16 : ti->O <= 4096 ? 32 : 64;
         if (few) rpw = 0;
         /* a speculative verify's rows (S <= 4) share each weight load */
-        int nr = S <= 4 && S * xv <= KC.gv2_floats / 4 ? S : 1;
+        int nr = Sw <= 4 && S * xv <= KC.gv2_floats / 4 ? S : 1;
         struct { int fmt, S, I, O, rowWords, gs, rpw, nr; } pc8 = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, rpw, nr};
         ok = record(KC.gv2, bd, 4, &pc8, sizeof pc8, (uint32_t)(rpw ? (ti->O + rpw - 1) / rpw : ti->O), (uint32_t)((S + nr - 1) / nr), 1);
     }
@@ -1517,12 +1594,12 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         /* a few long rows: a row a workgroup, every lane on it (lpr 0), where the rows would
          * leave the device short of workgroups: a decode's or a verify's rows (a prompt's
          * would stage x once a row of W) */
-        if (!(e && *e) && S <= 4 && wg < 128 && nq >= 256) { pc7.lpr = 0; wg = ti->O; }
+        if (!(e && *e) && Sw <= 4 && wg < 128 && nq >= 256) { pc7.lpr = 0; wg = ti->O; }
         /* a verify's rows (S <= 4) in one workgroup, every weight load shared, as many as the
          * staging holds (x read from its buffer: all of them), where the matrix has the
          * workgroups to fill the device without its rows (512 x 2048 int8, 16 workgroups:
          * 9 us -> 11 to 15 sharing) */
-        int xrow = (ti->rowWords / 4) * per / 4, nr = S <= 4 && wg >= 64 ? S : 1;
+        int xrow = (ti->rowWords / 4) * per / 4, nr = Sw <= 4 && wg >= 64 ? S : 1;
         xrow += xrow / 8 + 1;
         while (nr > 1 && !xg && nr * xrow > KC.gemv4_xs) nr--;
         if (!(xg ? KC.gemv4xn : KC.gemv4n)) nr = 1;
@@ -1553,12 +1630,9 @@ int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int 
     g_prof_shape = 0;
     return ok;
 }
-static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
-    ColiVkTensorInfo ti;
-    if (!open_frame() || KC.lost || S < 1 || S > 65535 || !vkc_tensor_info(t, &ti)) return 0;
-    size_t xb = xo * 4, yb = yo * 4, xn = (size_t)S * ti.I * 4, yn = (size_t)S * ti.O * 4;
-    if (xb + xn > x->bytes || yb + yn > y->bytes) { fprintf(stderr, "[VK] chain: matmul out of range\n"); return 0; }
-    if (xb % KC.align == 0 && yb % KC.align == 0) return matmul_aligned(&ti, x, xb, y, yb, S);
+static int matmul_part(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int Sw) {
+    size_t xb = xo * 4, yb = yo * 4, xn = (size_t)S * ti->I * 4, yn = (size_t)S * ti->O * 4;
+    if (xb % KC.align == 0 && yb % KC.align == 0) return matmul_aligned(ti, x, xb, y, yb, S, Sw);
     /* an offset the device cannot bind: through temporaries that live with the frame */
     VkcFrame *f = open_frame();
     VkcBuf *tx = vkc_buf(xn, VKC_DEV), *ty = vkc_buf(yn, VKC_DEV);
@@ -1570,7 +1644,22 @@ static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_
         f->tmp = n; f->ctmp = c;
     }
     f->tmp[f->ntmp++] = tx; f->tmp[f->ntmp++] = ty;
-    return copy_bytes(tx, 0, x, xb, xn) && matmul_aligned(&ti, tx, 0, ty, 0, S) && copy_bytes(y, yb, ty, 0, yn);
+    return copy_bytes(tx, 0, x, xb, xn) && matmul_aligned(ti, tx, 0, ty, 0, S, Sw) && copy_bytes(y, yb, ty, 0, yn);
+}
+static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
+    ColiVkTensorInfo ti;
+    if (!open_frame() || KC.lost || S < 1 || S > 65535 || !vkc_tensor_info(t, &ti)) return 0;
+    size_t xn = (size_t)S * ti.I * 4, yn = (size_t)S * ti.O * 4;
+    if (xo * 4 + xn > x->bytes || yo * 4 + yn > y->bytes) { fprintf(stderr, "[VK] chain: matmul out of range\n"); return 0; }
+    int gemm = ti.fmt >= 100 ? S > 4 && KC.gemm_rows != 0 : matmul_path(&ti, S) >= 0;
+    double per = (double)ti.I * ti.O * (gemm ? VKC_W_GEMM : VKC_W_GEMV);
+    for (int r0 = 0; r0 < S; ) {
+        int n = slice_rows(per, S - r0);
+        if (n < 1 || !matmul_part(&ti, x, xo + (size_t)r0 * ti.I, y, yo + (size_t)r0 * ti.O, n, S)) return 0;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 
 /* ---- the chain's shaders ----------------------------------------------------------- */
@@ -1644,8 +1733,9 @@ static void kab_shutdown(void) {
 /* ---- attention over a prompt chunk, cut over several submissions ----------------
  * The attention ops' work grows with rows x positions: a chunk of thousands of rows makes
  * one dispatch of seconds (8192 rows of Qwen3.6 at its full context: about 5 s on a Radeon
- * 780M), past what a driver lets one submission run (amdgpu resets a ring after 10 s;
- * Windows' TDR after 2 s). An attention whose rows x positions x heads x head dim passes
+ * 780M), past what a driver lets one submission run (amdgpu resets a ring after its
+ * lockup_timeout, 2 s by default on current kernels; Windows' TDR after 2 s). An
+ * attention whose rows x positions x heads x head dim passes
  * COLI_VK_ATTN_SLICE (2^32; 0 = never) is recorded in slices of rows, each ending the
  * frame it is in (submitted, not waited for) and the next opening a frame of its own: the
  * next frame's first barrier orders it after the slice. A slice starts at a multiple of
@@ -2177,12 +2267,22 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
     struct { int mode, fmt, I, rowWords, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
              g_off, g_row, has_gate; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n, p->hstride, p->hoff,
              p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
-    VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1), B(pc.has_gate ? gate : NULL, 0)};
-    if (p->trans) return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1);
-    /* rows: a subgroup each, grid-stride (at least four subgroups a workgroup) */
-    int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;
+    int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;   /* mode 0: a subgroup a row, grid-stride */
     if (wg > 4096) wg = 4096;
-    return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)wg, (uint32_t)p->S, 1);
+    double per = (double)p->H * p->n * ti.I * VKC_W_GEMV;
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        pc.S = n;
+        pc.x_off = p->x_off + r0 * p->x_row; pc.y_off = p->y_off + r0 * p->y_row; pc.g_off = p->g_off + r0 * p->g_row;
+        VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1),
+                         B(pc.has_gate ? gate : NULL, 0)};
+        if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg, (uint32_t)n, 1))
+            return 0;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 
 #define VKC_DSA_GRID 32   /* positions (pools, columns) from which the indexers score on a grid */
@@ -3331,7 +3431,7 @@ size_t vkc_fit_reserve(void) {
  * first staging buffers: what the pools may hold beyond the bytes asked for. */
 size_t vkc_fit_pools(void) {
     return coli_vk_block_bytes_dev(g_kd, (size_t)256 << 20) + 3 * (size_t)coli_vk_block_bytes_dev(g_kd, VKC_BLOCK) +
-           (size_t)VKC_FRAMES * VKC_STAGE0;
+           (size_t)VKC_RING * VKC_STAGE0;
 }
 int vkc_fit_rows(int def) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
@@ -3493,6 +3593,7 @@ void vkc_shutdown(void) {
         free(f->pools);
         if (f->fence) vkDestroyFence(KC.dev, f->fence, NULL);
         if (f->qp) vkDestroyQueryPool(KC.dev, f->qp, NULL);
+        if (f->tq) vkDestroyQueryPool(KC.dev, f->tq, NULL);
     }
     if (KC.tsem_g) p_vkDestroySemaphore(KC.dev, KC.tsem_g, NULL);
     if (KC.tsem_h) p_vkDestroySemaphore(KC.dev, KC.tsem_h, NULL);
@@ -3643,8 +3744,18 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->cnt > 3072)
         return 0;
     if (p->cnt == 0) return 0;
-    VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
-    return dsv4_rec(PK_ATTN, 0, p, sizeof *p, bd, 6, (uint32_t)p->H, (uint32_t)p->S);
+    double per = 2.0 * p->H * p->cnt * p->hd * VKC_W_LIST;   /* the scores and the value sum */
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        VkcDsAttn a = *p;
+        a.S = n; a.l_off += r0 * p->l_row; a.q_off += r0 * p->q_row; a.o_off += r0 * p->o_row;
+        VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
+        if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p) {
     if (p->nseg < 0 || p->per_row < 1 || p->rd < 2 || (p->rd & 1)) return 0;
@@ -3666,13 +3777,25 @@ int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *s
     if (p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 4096 || p->ID < 1 || p->ratio < 1 ||
         p->width < 0 || p->sc_row < p->width || (p->mask_row > 0 && !mask)) return 0;
     if (p->width == 0) return open_frame() && !KC.lost;
-    VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(p->mask_row > 0 ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
     /* many columns: on a grid of 256 / IH columns a workgroup (mode 10, the same bits) */
-    if (dsa_grid_on() && p->IH <= 256 && p->width >= VKC_DSA_GRID) {
-        int P = 256 / p->IH;
-        return dsv4_rec(PK_DSA, 10, p, sizeof *p, bd, 6, (uint32_t)((p->width + P - 1) / P), (uint32_t)p->S);
+    int grid = dsa_grid_on() && p->IH <= 256 && p->width >= VKC_DSA_GRID, P = grid ? 256 / p->IH : 1;
+    /* a row scores the keys its position reaches, at most the last row's */
+    int reach = (p->pos_base + p->S) / p->ratio;
+    double per = (double)(reach < p->width ? reach : p->width) * p->IH * p->ID * VKC_W_LIST;
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        VkcDsScore a = *p;
+        a.S = n; a.pos_base += r0; a.q_off += r0 * p->q_row; a.w_off += r0 * p->w_row; a.sc_off += r0 * p->sc_row;
+        if (p->mask_row > 0) a.mask_off += r0 * p->mask_row;
+        VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(p->mask_row > 0 ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
+        int ok = grid ? dsv4_rec(PK_DSA, 10, &a, sizeof a, bd, 6, (uint32_t)((p->width + P - 1) / P), (uint32_t)n)
+                      : dsv4_rec(PK_DSA, wide ? 9 : 3, &a, sizeof a, bd, 6, (uint32_t)n, 1);
+        if (!ok) return 0;
+        slice_used(per * n);
+        r0 += n;
     }
-    return dsv4_rec(PK_DSA, wide ? 9 : 3, p, sizeof *p, bd, 6, (uint32_t)p->S, 1);
+    return 1;
 }
 int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p) {
     if (p->S < 1 || p->S > 65535 || p->block < 1 || p->ratio < 1 || p->width < 0 ||
@@ -3805,10 +3928,20 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
         p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->B < 1 || p->ns < 1 || p->nblk < 0 ||
         ((p->flags & VKC_KVS_DSCOLD) && (!cold || !(p->flags & VKC_KVS_DSFIN))) ||
         ((p->flags & VKC_KVS_V4) && !(p->flags & VKC_KVS_DSFIN))) return 0;
-    struct { int mode; VkcKvsDs b; } pc = {4, *p};
     KC.kind = PK_ATTN;
-    VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(out, 1), B(prm, 0), B(list, 0), B(cold, 0), B(tab, 0)};
-    return record(pipe, bd, 8, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1);
+    double per = 2.0 * p->H * p->cnt * p->hd * VKC_W_LIST;
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        struct { int mode; VkcKvsDs b; } pc = {4, *p};
+        pc.b.S = n; pc.b.l_off += r0 * p->l_row; pc.b.q_off += r0 * p->q_row; pc.b.o_off += r0 * p->o_row;
+        pc.b.st_off += r0 * p->H * 2;
+        VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(out, 1), B(prm, 0), B(list, 0), B(cold, 0), B(tab, 0)};
+        if (!record(pipe, bd, 8, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)n, 1)) return 0;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 int vkc_kvs_ds(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *out, VkcBuf *prm, VkcBuf *list, VkcBuf *tab, const VkcKvsDs *p) {
     return vkc_kvs_ds_cold(q, win, cmp, NULL, out, prm, list, tab, p);

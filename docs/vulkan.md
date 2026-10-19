@@ -2922,6 +2922,26 @@ dispatches over rows stay within the device limits at 8192. Two things did not s
   slices. Each slice ends its frame, submitted and not waited for, and the next starts a
   new one, which its first barrier orders after the slice. A slice starts on a multiple
   of the blocked attention's rows, so no row's arithmetic changes.
+- **DeepSeek V4.1's frames.** `deepseek_v41_chain.h` records a whole layer's attention
+  as one frame: the projections, the compressor, the indexer, the sparse attention, the
+  grouped output projection. At 2358 rows of the released checkpoint that is about 300 G
+  multiply-adds of tiled GEMM, 80 G of per-row GEMV (`wo_a`) and 80 to 90 G of
+  `chain_dsv4.comp`'s attention, whose score loop has each lane walk a listed row of
+  its own, so a wave's reads scatter over as many cache lines as it has lanes: on a
+  Radeon RX 6900 XT a frame of 0.4 to 5 s by estimate, past amdgpu's 2 s. While the chain
+  runs a prompt it sets `COLI_VK_CHAIN_SLICE` (2^35 multiply-adds, a tiled GEMM's
+  counting 1, a GEMV's 4, the attention's and the indexer scores' 8) as the frame's
+  budget (`vkc_slice`): `vkc_matmul`, `vkc_mla_hgemv`, `vkc_dsv4_attn`,
+  `vkc_dsv4_score` and `vkc_kvs_ds` count what they record, and when the next rows would
+  pass it the frame is submitted and those rows open the next. A sliced op keeps the
+  kernel its whole row count chose, so the logits are the uncut chain's bit for bit.
+  Up to 32 frames stay in flight then (4 otherwise), so the device has work queued while
+  the host loads the layer's streamed experts. Each frame's span is timed on the device;
+  per prompt one line says what happened:
+
+  ```
+  [VK] deepseek_v41 chain: a prompt of 80 rows in chunks of up to 80: 13 submissions (0 cut by COLI_VK_CHAIN_SLICE=34359738368), the longest 11.2 ms on the device; the tier's longest batch 9.8 ms; 0.10 s
+  ```
 
 ### Streaming (`vk_tier.c`)
 
@@ -2955,7 +2975,12 @@ engine has them. For a step of at least `COLI_VK_TIER_GEMM_ROWS` rows (16),
   doubled descriptor windows and allocation growth; existing buffers count only
   their additional bytes. A tight budget therefore reduces rows before an allocation
   failure could disable the tier. An expert with more rows than a batch holds is cut
-  into parts.
+  into parts. A batch also holds at most `COLI_VK_TIER_SLICE` multiply-adds (2^35; a row
+  of an expert costs 3 x hidden x inter, a row on the per-row GEMV counts 4 times): each
+  batch is one submission, and amdgpu resets a job that runs past its `lockup_timeout`,
+  2 s by default for every queue on current kernels. DeepSeek V4.1 takes 970 rows a batch
+  (1638 by the 32 MiB cap). The run's `[VK] tier` line gives the longest batch on the
+  device (timestamps).
   Batch k goes to half k % 2 of the scratch, so while the device computes one, the engine
   thread loads and uploads the experts of the next (double buffering), and a batch's
   outputs are copied out when it is joined. The recording is the single batch's,
@@ -3084,10 +3109,12 @@ experts came from the host pool (`135 streamed (135 of them copied from the host
 | `COLI_VK_GEMM_WIDE` | on where supported | A GGUF's dense prompt matmuls from 128 rows on `qmatmul_gemm_bdcw.comp` (128 outputs x 128 rows a workgroup) instead of `qmatmul_gemm_bdc.comp`'s 64, for the types with no IQ grid in shared memory. RTX PRO 4000: a 4096 x 2048 Q4_K matrix against 4096 rows 3.30 -> 1.97 ms; Qwen3.6 UD-Q4_K_M's prompt at 4K tokens 1960-1979 -> 2344-2358 tok/s. `0`: the 64 tile. |
 | `COLI_VK_GRP_WIDE` | `32` | A prompt chunk's GGUF experts on `qmatmul_grp_bdcw.comp` (64 rows by 128 decoded rows an item) when the chunk's rows give each expert this many on average, both passes on the matrix units. One layer of Qwen3.6's Q4_K experts: 1024 rows 4.40 -> 3.69 ms, 512 rows 2.90 -> 3.28 (so the threshold); its prompt at 4K tokens 2366-2371 -> 2621-2637 tok/s. `0`: never. |
 | `COLI_VK_ATTN_SLICE` | `4294967296` | Rows x positions x heads x head dim past which an attention is cut over several submissions; `0` never. The matrix units' attention (`chain_attn_flash.comp`) counts a unit as a sixteenth: it runs one 8.5 to 13 times faster than `chain_attnb`. |
+| `COLI_VK_CHAIN_SLICE` | `34359738368` (2^35) | deepseek_v41: the weighted multiply-adds one submission of a prompt chunk takes (above); `0` never cuts. |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |
 | `COLI_VK_TIER_STREAM_SLOTS` | `64` | Staging slots (experts) for streaming, out of the tier's budget. |
 | `COLI_VK_TIER_STREAM_ROWS` | the rule | Fix R, the rows from which a cold expert streams (tests). |
 | `COLI_VK_TIER_STREAM_HALF` | x rows within 32 MiB | Rows of a sub-batch (tests: small ones cut experts into parts). |
+| `COLI_VK_TIER_SLICE` | `34359738368` (2^35) | Multiply-adds a sub-batch takes at most (a GEMV row counts 4); `0`: rows and slots only. |
 | `COLI_VK_TIER_STREAM_PAR` | on | `0`: a streamed expert's conversion on the engine thread alone. |
 | `COLI_VK_TIER_POOL_COPY` | on with the host pool and streaming | `0`: a big step's host pool experts of block types are read in place over PCIe again, not copied into the slots. |
 | `COLI_VK_HYBRID_BIG_ROWS` | `2` | A big step's host pool experts of block types with at most this many rows are computed by the CPU in place; `0` none. |
