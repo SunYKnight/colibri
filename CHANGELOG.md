@@ -33,6 +33,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   bit; each prompt logs its submissions and the longest frame on the device.
 - deepseek_v41: the CPU attention reads each kv row once per run of heads
   (bit-identical), and `V41_PROF=1` prints a decode profile per turn.
+- deepseek_v41: the chain's fp8 decode matrices run on `chain_gemv.comp` (16
+  bytes a lane, an exact bit-operation e4m3 decode) instead of `qmatmul.comp`'s
+  word-a-lane `ldexp` decode, and `wo_a`'s decode rows on `chain_hgemv.comp`
+  mode 2 (x staged once a workgroup, 16 bytes a lane) instead of a byte a lane.
+  A verify's rows keep a decode step's bits. `COLI_VK_CHAIN_GEMV_FP8=0` and
+  `COLI_VK_CHAIN_HGEMV_FP8=0` keep the old paths.
 
 ## [2.1.0] - 2026-10-31
 

@@ -296,6 +296,10 @@ int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p);
  *          sigmoid(gate[g_off + s*g_row + h*n + o]));
  * trans 1: y[s][h][i] = sum_d W[row d][i] * x[s][h][d], d < n, i < I.
  * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg.
+ * fp8 rows (fmt 12, trans 0) take chain_hgemv.comp's mode 2 where its scale groups are a
+ * power of two from 16, x's offsets, strides and I are multiples of 4 and I fits its
+ * staging (4096 floats where shared memory allows): a row's lanes follow I alone, so its
+ * sums never depend on S (COLI_VK_CHAIN_HGEMV_FP8=0: mode 0).
  * vkc_mla_hgemm: the same op, trans 0, from 8 rows in the tiled form (chain_hgemm.comp:
  * each weight decoded once per 64 rows; the sums in another order) where the shader is
  * there, x's offsets, strides and I are multiples of 4, no verify is recording
@@ -921,6 +925,7 @@ typedef struct {
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
     unsigned long long tile_wide;      /* of the tile GEMMs, a GGUF's on 128 x 128 tiles (qmatmul_gemm_bdcw.comp) */
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
+    unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */

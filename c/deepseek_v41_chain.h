@@ -1552,9 +1552,11 @@ static void v41c_report(void) {
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                         "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device, "
                         "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
-                        "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm)\n",
+                        "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm), "
+                        "%llu indexer scores spread over the keys (chain_dsv4 mode 10), %llu fp8 GEMVs (chain_gemv, "
+                        "chain_hgemv mode 2)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs);
         if (!d && (g_v41c_heads || g_v41c_head_parks))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
                             "for a prompt's scratch)\n", v41c_name(ch), g_v41c_heads, g_v41c_head_ups, g_v41c_head_parks);

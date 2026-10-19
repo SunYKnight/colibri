@@ -6,7 +6,10 @@
  * and in another order; the references sum in double):
  *   matmul   GEMV (chain_gemv.comp's vectorized one and qmatmul.comp's) and tiled
  *            GEMM, int8 rows, int4-g64, f32, bf16, offsets the device can bind and
- *            offsets it cannot (through the frame's temporaries)
+ *            offsets it cannot (through the frame's temporaries); fp8 e4m3 (DeepSeek
+ *            V4.1's dense weights) on chain_gemv.comp and chain_hgemv.comp's rows at
+ *            the model's shapes, every code against quant.h's E4M3_LUT, a verify's
+ *            rows each with a one-row call's bits
  *   norm     zero-centred, plain, no weight, L2; heads with a gate between them, a
  *            weight slice per stream, in place
  *   rope     rotate-half from a host table, heads at a stride
@@ -75,6 +78,7 @@
 #include "../sparse_index.h"         /* GLM-5.3's k-pooled indexer */
 #include "../sparse_attn.h"          /* DeepSeek V4.1's attention kernel */
 #include "../ggml_quants.h"          /* the block formats' CPU decoders, the reference of matmul_bd */
+#include "../quant.h"                /* E4M3_LUT, the CPU's fp8 decode */
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -4197,6 +4201,163 @@ static void test_gemv_rows(int fmt, int S, int I, int O) {
     vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(x); free(codes); free(sc);
 }
+/* random fp8 e4m3 codes, every one but the NaNs, and a scale per gs inputs */
+static void fp8_fill(uint8_t *q, size_t n, float *sc, size_t ns) {
+    for (size_t i = 0; i < n; i++) { uint8_t b; do b = (uint8_t)rnd(); while ((b & 0x7f) == 0x7f); q[i] = b; }
+    for (size_t k = 0; k < ns; k++) sc[k] = (0.5f + (rnd() % 1000) / 1000.f) / 256.f;
+}
+/* fp8 e4m3 (fmt 12, a scale per 32 inputs: DeepSeek V4.1's dense weights) on the decode
+ * GEMV: S = 1..4 rows (a verify's, on the GEMV) against the sums in double over
+ * E4M3_LUT within 2e-5 of the largest |y|; S = 4's rows each with a one-row call's
+ * bits; COLI_VK_CHAIN_GEMV_FP8=0 (qmatmul.comp) against the same sums. Every call must
+ * take chain_gemv.comp, a row past its staging with x read from its buffer. */
+static void test_fp8_gemv(int O, int I) {
+    int gs = 32, ng = (I + gs - 1) / gs, SM = 4;
+    uint8_t *q = malloc((size_t)O * I);
+    float *sc = malloc((size_t)O * ng * sizeof *sc), *x = fvec((size_t)SM * I, 1.f);
+    float *ref = malloc((size_t)SM * O * sizeof *ref);
+    fp8_fill(q, (size_t)O * I, sc, (size_t)O * ng);
+    for (int s = 0; s < SM; s++) for (int o = 0; o < O; o++) {
+        const uint8_t *r = q + (size_t)o * I;
+        double a = 0;
+        for (int i = 0; i < I; i++) a += (double)x[(size_t)s * I + i] * E4M3_LUT[r[i]] * sc[(size_t)o * ng + i / gs];
+        ref[(size_t)s * O + o] = (float)a;
+    }
+    ColiVkTensor *t = NULL;
+    if (!coli_vk_tensor_ensure(&t, q, sc, 12, I, O, gs)) {
+        CHECK(0, "fp8 gemv O %d I %d: upload", O, I); free(q); free(sc); free(x); free(ref); return; }
+    VkcBuf *xb = up(x, (size_t)SM * I);
+    VkcBuf *ya = vkc_buf((size_t)SM * O * 4, VKC_DOWN), *y1 = vkc_buf((size_t)SM * O * 4, VKC_DOWN);
+    unsigned long long fast = 0;
+    double emax = 0;
+    vkc_gemm_rows(0);
+    for (int S = 1; S <= SM; S++) {
+        VkcStats s0, s1; vkc_stats(&s0);
+        int ok = vkc_begin() && vkc_matmul(t, xb, 0, ya, 0, S) && vkc_submit(1);
+        vkc_stats(&s1); fast += s1.fp8_gemvs - s0.fp8_gemvs;
+        const float *y = vkc_ptr(ya);
+        double e = relerr(y, ref, (size_t)S * O, 0);
+        if (e > emax) emax = e;
+        CHECK(ok && e < 2e-5 && !bad(y, (size_t)S * O), "fp8 gemv O %d I %d S %d: ok %d err %.2e", O, I, S, ok, e);
+    }
+    int ok = vkc_begin();
+    for (int s = 0; s < SM; s++) ok = ok && vkc_matmul(t, xb, (size_t)s * I, y1, (size_t)s * O, 1);
+    ok = ok && vkc_submit(1);
+    CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), (size_t)SM * O * 4),
+          "fp8 gemv O %d I %d: a row's bits depend on the rows beside it", O, I);
+    CHECK(fast == (unsigned long long)SM, "fp8 gemv O %d I %d: %llu of %d calls on chain_gemv", O, I, fast, SM);
+    setenv("COLI_VK_CHAIN_GEMV_FP8", "0", 1);
+    VkcStats s0, s1; vkc_stats(&s0);
+    ok = vkc_begin() && vkc_matmul(t, xb, 0, y1, 0, SM) && vkc_submit(1);
+    vkc_stats(&s1);
+    unsetenv("COLI_VK_CHAIN_GEMV_FP8");
+    vkc_gemm_rows(-1);
+    double eq = relerr(vkc_ptr(y1), ref, (size_t)SM * O, 0);
+    CHECK(ok && eq < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
+          "fp8 gemv O %d I %d, COLI_VK_CHAIN_GEMV_FP8=0: ok %d err %.2e", O, I, ok, eq);
+    printf("  fp8 gemv [%5d x %5d]: rel err %.2e (S 1..4, %llu of %d on chain_gemv), %.2e on qmatmul.comp\n", O, I,
+           emax, fast, SM, eq);
+    vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
+    free(q); free(sc); free(x); free(ref);
+}
+/* chain_hgemv.comp's fp8 rows (mode 2): H heads of n rows hstride apart from hoff, x on
+ * quads inside wider rows, a gate or none; S = 1..4 against the sums in double within
+ * 2e-5 of the largest |y|, S = 4's rows each with a one-row call's bits, mode 0
+ * (COLI_VK_CHAIN_HGEMV_FP8=0) against the same sums */
+static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate) {
+    int gs = 32, ng = (I + gs - 1) / gs, SM = 4, O = (H - 1) * hstride + hoff + n + 1;
+    int xoff = 4, xseg = I + 4, xrow = H * xseg + 8, yseg = n + 3, yrow = H * yseg + 1;
+    size_t ny = (size_t)SM * yrow;
+    uint8_t *q = malloc((size_t)O * I);
+    float *sc = malloc((size_t)O * ng * sizeof *sc), *x = fvec(xoff + (size_t)SM * xrow, 1.f);
+    float *g = fvec((size_t)SM * H * n, 2.f);
+    float *ref = calloc(ny, sizeof *ref);
+    fp8_fill(q, (size_t)O * I, sc, (size_t)O * ng);
+    for (int s = 0; s < SM; s++) for (int h = 0; h < H; h++) for (int o = 0; o < n; o++) {
+        int row = h * hstride + hoff + o;
+        const float *xs = x + xoff + (size_t)s * xrow + (size_t)h * xseg;
+        double a = 0;
+        for (int i = 0; i < I; i++)
+            a += (double)xs[i] * E4M3_LUT[q[(size_t)row * I + i]] * sc[(size_t)row * ng + i / gs];
+        ref[(size_t)s * yrow + h * yseg + o] = gate ? (float)a * sigm(g[(size_t)s * H * n + h * n + o]) : (float)a;
+    }
+    ColiVkTensor *t = NULL;
+    if (!coli_vk_tensor_ensure(&t, q, sc, 12, I, O, gs)) {
+        CHECK(0, "fp8 hgemv: upload"); free(q); free(sc); free(x); free(g); free(ref); return; }
+    VkcBuf *xb = up(x, xoff + (size_t)SM * xrow), *gb = up(g, (size_t)SM * H * n);
+    VkcBuf *ya = vkc_buf(ny * 4, VKC_DOWN), *y1 = vkc_buf(ny * 4, VKC_DOWN);
+    VkcHgemv p = {0, SM, H, n, hstride, hoff, xoff, xrow, xseg, 0, yrow, yseg, 0, H * n, gate};
+    unsigned long long fast = 0;
+    double emax = 0;
+    for (int S = 1; S <= SM; S++) {
+        VkcHgemv ps = p; ps.S = S;
+        VkcStats s0, s1; vkc_stats(&s0);
+        int ok = vkc_begin() && vkc_zero(ya, 0, ny) && vkc_mla_hgemv(t, xb, ya, gb, &ps) && vkc_submit(1);
+        vkc_stats(&s1); fast += s1.fp8_gemvs - s0.fp8_gemvs;
+        double e = relerr(vkc_ptr(ya), ref, (size_t)S * yrow, 0);
+        if (e > emax) emax = e;
+        CHECK(ok && e < 2e-5, "fp8 hgemv H %d n %d I %d S %d: ok %d err %.2e", H, n, I, S, ok, e);
+    }
+    int ok = vkc_begin() && vkc_zero(y1, 0, ny);
+    for (int r = 0; r < SM; r++) {
+        VkcHgemv p1 = p; p1.S = 1; p1.x_off = xoff + r * xrow; p1.y_off = r * yrow; p1.g_off = r * H * n;
+        ok = ok && vkc_mla_hgemv(t, xb, y1, gb, &p1);
+    }
+    ok = ok && vkc_submit(1);
+    CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4),
+          "fp8 hgemv H %d n %d I %d: a row's bits depend on the rows beside it", H, n, I);
+    CHECK(fast == (unsigned long long)SM, "fp8 hgemv H %d n %d I %d: %llu of %d calls on mode 2", H, n, I, fast, SM);
+    setenv("COLI_VK_CHAIN_HGEMV_FP8", "0", 1);
+    VkcStats s0, s1; vkc_stats(&s0);
+    ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
+    vkc_stats(&s1);
+    unsetenv("COLI_VK_CHAIN_HGEMV_FP8");
+    double e0 = relerr(vkc_ptr(y1), ref, ny, 0);
+    CHECK(ok && e0 < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
+          "fp8 hgemv H %d n %d I %d, COLI_VK_CHAIN_HGEMV_FP8=0: ok %d err %.2e", H, n, I, ok, e0);
+    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0\n", H, n, I, emax, e0);
+    vkc_free(xb); vkc_free(gb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
+    free(q); free(sc); free(x); free(g); free(ref);
+}
+/* Every e4m3 code through each fp8 path: row o holds code o at column o % 32 (every
+ * byte of a 16-byte step) among zeros, x all ones, scales 1, so y[o] is the decoded
+ * code: E4M3_LUT's value for the finite codes (zero's sign aside), NaN for 0x7F/0xFF.
+ * chain_gemv.comp, qmatmul.comp, chain_hgemv.comp modes 2 and 0. */
+static void test_fp8_codes(void) {
+    int O = 256, I = 32;
+    uint8_t *q = calloc((size_t)O * I, 1);
+    float *sc = malloc(O * sizeof *sc), x[32];
+    for (int o = 0; o < O; o++) { q[o * I + o % 32] = (uint8_t)o; sc[o] = 1.f; }
+    for (int i = 0; i < I; i++) x[i] = 1.f;
+    ColiVkTensor *t = NULL;
+    if (!coli_vk_tensor_ensure(&t, q, sc, 12, I, O, 32)) { CHECK(0, "fp8 codes: upload"); free(q); free(sc); return; }
+    VkcBuf *xb = up(x, I), *yb = vkc_buf((size_t)O * 4, VKC_DOWN);
+    static const char *const name[4] = {"chain_gemv", "qmatmul", "chain_hgemv mode 2", "chain_hgemv mode 0"};
+    for (int k = 0; k < 4; k++) {
+        const char *knob = k < 2 ? "COLI_VK_CHAIN_GEMV_FP8" : "COLI_VK_CHAIN_HGEMV_FP8";
+        if (k & 1) setenv(knob, "0", 1);
+        VkcHgemv p = {0, 1, 1, O, O, 0, 0, I, I, 0, O, O, 0, 0, 0};
+        VkcStats s0, s1; vkc_stats(&s0);
+        int ok = vkc_begin() && (k < 2 ? vkc_matmul(t, xb, 0, yb, 0, 1) : vkc_mla_hgemv(t, xb, yb, NULL, &p)) &&
+                 vkc_submit(1);
+        vkc_stats(&s1);
+        unsetenv(knob);
+        const float *y = vkc_ptr(yb);
+        int wrong = 0, first = -1;
+        for (int o = 0; o < O; o++) {
+            float want = E4M3_LUT[o];
+            int same = isnan(want) ? isnan(y[o]) : y[o] == want;
+            if (!same && first < 0) first = o;
+            wrong += !same;
+        }
+        CHECK(ok && !wrong && (s1.fp8_gemvs - s0.fp8_gemvs == (k & 1 ? 0u : 1u)),
+              "fp8 codes on %s: ok %d, %d codes wrong (first 0x%02x), %llu fp8 GEMVs", name[k], ok, wrong, first & 0xff,
+              s1.fp8_gemvs - s0.fp8_gemvs);
+    }
+    printf("  fp8 codes: all 256 as E4M3_LUT on chain_gemv, qmatmul, chain_hgemv modes 2 and 0\n");
+    vkc_free(xb); vkc_free(yb); coli_vk_tensor_free(t);
+    free(q); free(sc);
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4276,6 +4437,12 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 2; k++) {   /* a verify's rows: the decode step's bits each */
         int f = k ? 4 : 1;
         test_gemv_rows(f, 2, 2048, 512); test_gemv_rows(f, 3, 4096, 256); test_gemv_rows(f, 4, 2048, 300);
+    }
+    {   /* fp8 at DeepSeek V4.1's shapes (O x I): wq_b, wo_b, wq_a, the mHC mix's (past the
+         * staging: x from its buffer), an indexer's, and a partial scale group, odd steps */
+        int fs[6][2] = {{32768, 1280}, {5120, 8192}, {1280, 5120}, {24, 20480}, {1000, 4096}, {37, 1040}};
+        for (int k = 0; k < 6; k++) test_fp8_gemv(fs[k][0], fs[k][1]);
+        printf("fp8 gemv done\n");
     }
     test_rope();
     test_chunk_rows();
@@ -4422,6 +4589,11 @@ int main(int argc, char **argv) {
         int hf[9] = {1, 2, 4, 5, 7, 10, 11, 12, 13};
         for (int k = 0; k < 9; k++) if (hf[k] != 7) { test_hgemv(hf[k], 0); test_hgemv(hf[k], 1); test_hgemm(hf[k], 70, 70, 128); }
         test_hgemm(12, 9, 64, 100); test_hgemm(1, 130, 20, 36);
+        /* fp8 rows on chain_hgemv mode 2: wo_a (8 groups x 1024 rows x 4096), gated heads
+         * apart in the tensor, a partial scale group with an odd number of steps */
+        test_fp8_hgemv(8, 1024, 4096, 1024, 0, 0); test_fp8_hgemv(3, 70, 256, 79, 5, 1);
+        test_fp8_hgemv(2, 33, 1040, 40, 3, 0);
+        test_fp8_codes();
         test_mla_rows();
         printf("mla ops done\n");
         /* H Q R V K q_lora D S pos kv_start style split list gate fq fkv fo */

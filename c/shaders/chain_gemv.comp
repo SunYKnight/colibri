@@ -5,6 +5,7 @@
 //   1  int8 rows, one scale per row (16 weights per step)
 //   4  int4 in groups of 64, nibble - 8, low nibble = even column (32 per step)
 //   10 f32 (4 per step), 11 bf16 and 14 f16, low half = even column (8 per step)
+//   12 fp8 e4m3, one scale per gs inputs, gs a power of two from 16 (16 per step)
 // qmatmul.comp reads one 32-bit word per lane per step and checks every element
 // against I; on an integrated GPU at its floor clock that leaves the GEMV short of
 // loads in flight and long on instructions (measured on a Radeon 780M: int8 at 22 to
@@ -66,6 +67,17 @@ shared vec4 part[32];   // lpr 0: each subgroup's sums
 float sb(uint w, int off) { return float(bitfieldExtract(int(w), off, 8)); }      // signed byte
 float nb(uint w, int off) { return float(bitfieldExtract(w, off, 4)) - 8.0; }      // nibble - 8
 vec2 bf(uint w) { return vec2(uintBitsToFloat(w << 16), uintBitsToFloat(w & 0xffff0000u)); }
+// fp8 e4m3 (OCP E4M3-FN, qmatmul.comp's e4m3() bit for bit): a normal byte's f32 is
+// its seven low bits moved under the f32 exponent, rebiased by 120; exponent 0 is
+// m * 2^-9, an f32 normal (never an f32 denormal: a GPU may flush those). The NaN
+// codes 0x7F/0xFF decode to 480 here; nan8 flags them per word.
+vec4 e4m3x4(uint w) {
+    uvec4 b = (uvec4(w) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu, mag = b & 0x7fu;
+    vec4 v = mix(uintBitsToFloat((mag << 20) + 0x3c000000u), vec4(mag) * 0.001953125, lessThan(mag, uvec4(8u)));
+    return uintBitsToFloat(floatBitsToUint(v) | ((b & 0x80u) << 24));
+}
+// nonzero when a byte of w is 0x7F or 0xFF: only 0x7F + 1 carries into bit 7
+uint nan8(uint w) { return ((w & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u; }
 
 // row o's steps q0, q0 + qs, ... below nq: the lane's part of its dot with each of the
 // workgroup's nrow rows of x, component r for row r
@@ -126,6 +138,28 @@ vec4 rowpart(int o, int nq, int q0, int qs, int nrow) {
                 a3[r] += x1.z * b3.x + x1.w * b3.y;
             }
         }
+    } else if (p.fmt == 12) {
+        // two steps a turn: two loads in flight; the scale group by a shift; a step's
+        // four dots go to the four partial sums, the NaN codes' flag to the first
+        int sbase = o * ng, gsh = findLSB(p.gs >> 4);
+        for (int q = q0; q < nq; q += 2 * qs) {
+            uvec4 wv0 = w4[rb + q];
+            uvec4 wv1 = q + qs < nq ? w4[rb + q + qs] : uvec4(0u);
+            [[unroll]] for (int t = 0; t < 2; t++) {
+                int qq = q + t * qs;
+                if (qq >= nq) break;
+                uvec4 w = t == 0 ? wv0 : wv1; int xb = qq * 4;
+                float sc = scale[sbase + (qq >> gsh)];
+                vec4 e0 = e4m3x4(w.x), e1 = e4m3x4(w.y), e2 = e4m3x4(w.z), e3 = e4m3x4(w.w);
+                bool nan = (nan8(w.x) | nan8(w.y) | nan8(w.z) | nan8(w.w)) != 0u;
+                [[unroll]] for (int r = 0; r < NR; r++) if (r < nrow) {
+                    float t0 = dot(XV(r, xb), e0), t1 = dot(XV(r, xb + 1), e1);
+                    float t2 = dot(XV(r, xb + 2), e2), t3 = dot(XV(r, xb + 3), e3);
+                    if (nan) t0 = uintBitsToFloat(0x7fc00000u);
+                    a0[r] += t0 * sc; a1[r] += t1 * sc; a2[r] += t2 * sc; a3[r] += t3 * sc;
+                }
+            }
+        }
     } else {
         for (int q = q0; q < nq; q += qs) {
             vec4 wf = uintBitsToFloat(w4[rb + q]);
@@ -141,7 +175,7 @@ void main() {
     int nrow = NR == 1 ? 1 : min(nr, p.S - s0);
     int tid = int(gl_LocalInvocationID.x);
     int nq = p.rowWords / 4;                            // uvec4 steps per row
-    int per = p.fmt == 1 ? 16 : p.fmt == 4 ? 32 : p.fmt == 11 || p.fmt == 14 ? 8 : 4;   // values per step
+    int per = p.fmt == 1 || p.fmt == 12 ? 16 : p.fmt == 4 ? 32 : p.fmt == 11 || p.fmt == 14 ? 8 : 4;   // values a step
     int nx4 = nq * per / 4, i4 = p.I / 4;              // padded x length in vec4s
     g_xb = s0 * i4; g_i4 = i4; g_xr = nx4 + nx4 / 8 + 1;
     if (XG == 0) {
