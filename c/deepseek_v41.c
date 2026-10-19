@@ -5462,6 +5462,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             fprintf(stderr, "[v41] prefill %d positions: layer %d/%d, %.0f s\n",
                     n, layer + 1, c->n_layers, now_s() - forward_started);
     }
+#ifdef COLI_VULKAN
+    if (n > 1 && !spec_batch) vkt_stream_lend();   /* the steps after a prompt stream nothing */
+#endif
 
     if (stopped) {
         free(collapsed); free(comb); free(post); free(pre);

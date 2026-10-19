@@ -298,6 +298,11 @@ int  vkt_step_rows(int S, int block);
  * layer's routing in the previous big step (else the history); an expert it misses
  * is streamed after the routing, one it adds costs an upload. Returns how many. */
 int  vkt_stream_prefetch(int layer, int S);
+/* Streaming, optional: a prompt is through and the steps after it (decode) stream nothing:
+ * the staging slots go and their room holds that many more residents, the coldest of which
+ * go again at the next streaming step, before the slots are made again. The engine calls it
+ * with nothing in flight. COLI_VK_TIER_LEND=0: the slots stay. */
+void vkt_stream_lend(void);
 /* The longest batch or streamed sub-batch on the device in ms (its timestamps), since the
  * last call with reset: one submission each, what a driver's job timeout measures. */
 double vkt_peak_ms(int reset);
@@ -416,6 +421,7 @@ static inline void vkt_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline void vkt_stream_lend(void){}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}

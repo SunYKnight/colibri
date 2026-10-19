@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the head's device copy is checked after its upload (the free
+  device memory it took, its first GEMV's speed) and made again when it landed
+  outside VRAM (`COLI_VK_DSV41_HEAD_RETRY`): after a 2358-token prompt it ran at
+  92 ms a token, PCIe speed, against 3 ms after a 250-token one. Between prompts
+  the tier's 64 staging slots go and their room holds more resident experts for
+  decode (`COLI_VK_TIER_LEND`); the next prompt takes it back.
 - deepseek_v41: the candidate blocks are all kept in one pass when the picks
   would keep them all (the same mask), and a step below 8 rows takes
   `chain_dsattn.comp` at 2 heads a workgroup, 32 workgroups for 64 heads

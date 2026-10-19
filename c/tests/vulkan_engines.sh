@@ -3454,6 +3454,10 @@ family_deepseek_chain() {
   CHAIN_SERVE_EXPECT='the head on the device for [1-9][0-9]* forwards \([1-9][0-9]* uploads; given up [1-9]' \
     $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 COLI_VK_DENSE=1 COLI_VK_DEVICE_CAP_MB=40 \
     COLI_VK_TIER_RESERVE_GB=0.001
+  # every prompt streams (COLI_VK_TIER_STREAM_ROWS=1): the slots lent to decode residents
+  # after each prompt and taken back, the coldest residents out, at the next one
+  CHAIN_SERVE_EXPECT='(?s)resident [0-9]+ \(budget [0-9]+.*stream: [1-9]' \
+    $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 V41_STATS=1 COLI_VK_TIER_STREAM_ROWS=1
   $PY tests/vulkan_chain_v41_image.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 COLI_USAGE=$PWD/chain.usage \
     $PY -m unittest tests.test_dsv41_prefix_serve tests.test_dsv41_dspark_serve
