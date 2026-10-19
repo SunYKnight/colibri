@@ -10,11 +10,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   two of positions; from 65536 on a Radeon RX 6900 XT they took memory the next
   prompt chunk's scratch also took, the driver moved buffers to system memory,
   and the longest submissions went from 28 to 540-570 ms (the tier's to 200-410).
-  The KV split now decides beside the index keys, a chunk's scratch, the tier's
-  streaming slots and a spare 512 MiB; each prompt's chunk rows come from the
-  free memory then; the head goes up only into free memory. Each prompt prints
-  `[VK] deepseek_v41 chain: device memory at N positions: ...` (the driver's use
-  and budget, the KV mirrors, the scratch, the head, the slots to make).
+  The mirrors stay whole while they fit the free memory beside the index keys, a
+  256-row chunk's device scratch, the tier's streaming slots not made yet and a
+  spare 512 MiB (the head's copy counts as room for a prompt); past that the KV
+  split takes over. Each prompt's chunk rows come from the free memory then, the
+  mirrors grow in steps of 16384 positions past that size instead of doubling,
+  and after a prompt the head goes up only into free memory, ahead of the
+  residents the slots were lent to. Lines: `KV mirrors for N positions: ...`
+  (what the plan compared), `a chunk at N positions: ...` (when rows are cut),
+  `device memory at N positions: ...` after each prompt.
 - deepseek_v41: before a prompt the head's device copy stays only when the
   prompt's scratch and the tier's streaming slots fit beside it. The slots are
   lent to residents after a prompt (or not made before the first), so their 1.35

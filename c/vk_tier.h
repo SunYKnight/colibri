@@ -303,6 +303,10 @@ int  vkt_stream_prefetch(int layer, int S);
  * go again at the next streaming step, before the slots are made again. The engine calls it
  * with nothing in flight. COLI_VK_TIER_LEND=0: the slots stay. */
 void vkt_stream_lend(void);
+/* The lending taken back (the residents it let in go again, the coldest first) while the
+ * slots stay unmade until the next streaming step: the engine wants that room for itself
+ * (deepseek_v41's head). Nothing in flight. */
+void vkt_stream_unlend(void);
 /* Device bytes the next streaming step will take for its slots (not made yet, or lent):
  * free device memory seen before a prompt is not all free for it. 0 when they are there. */
 size_t vkt_stream_room(void);
@@ -425,6 +429,7 @@ static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(vo
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
 static inline void vkt_stream_lend(void){}
+static inline void vkt_stream_unlend(void){}
 static inline size_t vkt_stream_room(void){return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline int  vkt_devices(void){return 0;}
