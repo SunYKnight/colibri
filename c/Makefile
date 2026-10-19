@@ -708,7 +708,10 @@ endif
 VK        ?= 0
 VK_OBJ     =
 VK_SPV     =
-GLSLC     ?= glslc
+# Distros that ship libshaderc without glslc (openSUSE) get tools/glslc_shim.c, a
+# stand-in over the library that takes the flags the shader rules below pass.
+GLSLC_SHIM = ./glslc_shim$(EXE)
+GLSLC     ?= $(if $(shell command -v glslc 2>/dev/null),glslc,$(GLSLC_SHIM))
 ifeq ($(VK),1)
 CFLAGS   += -DCOLI_VULKAN
 # Nothing links the Vulkan loader: backend_vulkan.c opens it at run time (vk_load.h),
@@ -928,6 +931,12 @@ backend_vulkan.o: backend_vulkan.c .build-config
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
 vk_tier.o: vk_tier.c .build-config
 	$(CC) $(CFLAGS) -c vk_tier.c -o $@
+# The shim is built before the first shader when it stands in for glslc.
+glslc_shim$(EXE): tools/glslc_shim.c
+	$(CC) -O2 tools/glslc_shim.c -o $@ -ldl
+ifeq ($(GLSLC),$(GLSLC_SHIM))
+$(VK_SPV): | glslc_shim$(EXE)
+endif
 # The expert batch's grouped GEMM (qmatmul_grp.comp): down, and gate+up+SwiGLU with
 # -DGATE_UP. Same glslc requirement and fallback as qmatmul_coop.spv; at run
 # time the batch keeps its per-expert route without them.

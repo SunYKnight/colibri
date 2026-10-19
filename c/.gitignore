@@ -71,7 +71,11 @@ shaders/qmatmul_gate_up.spv
 shaders/expert_act.spv
 shaders/expert_act_v4.spv
 shaders/rmsnorm.spv
+shaders/chain_dnconv_rows.spv
+shaders/qmatmul_bd.spv
+shaders/qmatmul_gate_up_bd.spv
 # Optional XDNA test scaffolding that the *.o / *.dll globs above do not cover.
 tests/xdna_exec_fixtures/
 tests/xdna_fail_fixtures/
 tests/xdna_physical_probe
+glslc_shim
