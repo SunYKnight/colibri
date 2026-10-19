@@ -1018,8 +1018,8 @@ static int v4c_attention(V4Chain *ch, int i, const V4cFwd *f) {
              vkc_matmul(ly->iwp, ch->nrm, 0, ch->ihw, 0, nr);
         if (ok && width > 0) {
             VkcDsScore sp = {nr, pb, 4, IH, ID, width, 0, IH * ID, 0, IH, 0, ID, 0, (int)ch->wcap,
-                             1.0f / sqrtf((float)(ID * IH)), 0, 0};
-            VkcDsTopk tp = {nr, width, K, (int)ch->wcap, ch->W, f->LR, ch->Wd, 1};
+                             1.0f / sqrtf((float)(ID * IH)), 0, 0, 0, 0};
+            VkcDsTopk tp = {nr, width, K, (int)ch->wcap, ch->W, f->LR, ch->Wd, 1, 0};
             ok = vkc_dsv4_score(ch->iq, ch->ihw, ly->ikey, NULL, ch->isc, &sp) && vkc_dsv4_topk(ch->isc, ch->list, &tp);
             if (ok && f->s_ident > 0) {                                 /* V4_IDX_IDENTITY: index order while all fit */
                 VkcDsTopk ti = tp; ti.S = f->s_ident; ti.order = 0;

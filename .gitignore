@@ -143,6 +143,7 @@ c/olmoe_i4/
 c/tiny_inkling/
 c/qwen38_tiny/
 c/dsv41_tiny/
+c/dsv41_ctx/
 c/qwen36_tiny/
 c/qwen36_tiny_c/
 # tests/spec_drafts_harness.py: the ASCII-vocabulary fixture whose replies round-trip as text

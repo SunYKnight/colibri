@@ -3012,6 +3012,10 @@ v41_slice_gate() {
 v41_chain_fixtures() {
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json > /dev/null
   $PY tools/make_dsv41_tiny.py --out dsv41_long --emit-ref dsv41_long/ref.json --prompt-len 40 --max-new 6 > /dev/null
+  # a long context: 3000 positions, a top-k of 16 and 24 candidate blocks of 4 (the
+  # candidate list past 96 positions, the ranges of COLI_VK_DSV41_TOPK_RANGE past it)
+  $PY tools/make_dsv41_tiny.py --out dsv41_ctx --emit-ref dsv41_ctx/ref.json --prompt-len 3000 --max-new 4 \
+    --max-seq-len 8192 --index-topk 16 --cand-blocks 24 --cand-block-size 4 > /dev/null
 }
 # A published deepseek41 GGUF (tests/test_gguf_import.py write_deepseek41: IQ1_S experts
 # with IQ2_XXS, Q4_K and Q5_K in other layers, a Q5_K, Q6_K and Q8_0 trunk, BF16
@@ -3393,6 +3397,17 @@ family_deepseek_chain() {
   local cap f
   for cap in 1 2 8; do v41_gate "chain deepseek_v41 cap=$cap" SNAP=dsv41_tiny -- $cap dsv41_tiny/ref.json; done
   for cap in 2 8; do v41_gate "chain deepseek_v41 40-token prompt cap=$cap" SNAP=dsv41_long -- $cap dsv41_long/ref.json; done
+  # a 3000-token context: whole, in chunks of 300 with ranges of 64 columns (47 partial
+  # lists a row), and so with frames cut to 500000 (the scores of a row by their
+  # workgroups); the prompt's and the decode turn's lines with their longest submission
+  v41_gate "chain deepseek_v41 3000-token context" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  v41_gate "chain deepseek_v41 3000-token context in ranges" SNAP=dsv41_ctx COLI_VK_DSV41_TOPK_RANGE=64 \
+    COLI_VK_CHAIN_ROWS=300 -- 8 dsv41_ctx/ref.json
+  v41_slice_gate "chain deepseek_v41 3000-token context in ranges, cut frames = uncut" SNAP=dsv41_ctx \
+    COLI_VK_DSV41_TOPK_RANGE=64 COLI_VK_CHAIN_ROWS=300 COLI_VK_CHAIN_SLICE=500000 -- 8 dsv41_ctx/ref.json
+  grep -q "a prompt of 3000 rows at positions 0..2999 .* the longest [0-9.]* ms on the device" vk.log &&
+    grep -q "a decode turn of 3 steps at positions 3000..3002: .* the longest [0-9.]* ms on the device" vk.log ||
+    { cat vk.log; fail "the prompt's or the decode turn's longest submission is not reported"; }
   for f in 1 2 3 4 5; do v41_gate "chain deepseek_v41 DSpark spec=$f" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=$f -- 8 dsv41_tiny/ref.json; done
   v41_gate "chain deepseek_v41 DSpark spec=5, one cache slot" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 1 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 3" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json

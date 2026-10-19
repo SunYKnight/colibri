@@ -2795,10 +2795,12 @@ position's IH x ID products took a decode step on an RTX PRO 4000 (32 index head
 top 2048) 16.2 ms a layer at 8000 positions and 63.8 at 32000; now 345 us and 1.25 ms,
 the k-pooled form (pools of 8) 2.19 ms -> 86 us at 8000 positions. The selection's
 counts are subgroup sums (integers: the same totals in any order).
-DeepSeek V4/V4.1's indexer scores (`chain_dsv4`, modes 3 and 9) take the same grid
-(mode 10, the queries in shared memory or read where they are as modes 3 and 9 do): its 64
-heads of 128 over 2000 compressed columns 8.1 ms -> 141 us, over 8000 31.6 ms -> 470 us.
-`COLI_VK_DSA_GRID=0` keeps every row's scores in its own workgroup.
+DeepSeek V4/V4.1's indexer scores (`chain_dsv4`) take the same grid (mode 10, the queries
+in shared memory or read where they are as mode 9 does): its 64 heads of 128 over 2000
+compressed columns 8.1 ms -> 141 us, over 8000 31.6 ms -> 470 us. `COLI_VK_DSA_GRID=0` keeps
+every row's scores in its own workgroup (mode 9) where the queries are read from memory
+(DeepSeek V4's); staged queries (V4.1's) always spread over the keys, which the chain's
+ranges and candidate block lists need.
 
 `make vk-chain-check VK=1` runs them against double-precision references of colibri.c's
 absorbed attention: every weight format both ways through the per-head blocks, RoPE in
@@ -2827,9 +2829,10 @@ of their own (`chain_dsv4.comp`), optional like the MLA ones:
 | `vkc_dsv4_attn` | the sparse attention of `sparse_attn.h`: per row a list of window rows, compressed rows and skipped entries; the sink in the denominator only, the value sum and the denominator in list order; optionally DeepSeek V4's roundings (the weights and the output to bf16) |
 | `vkc_dsv4_rope` | RoPE on interleaved pairs in place from a host table, forward or inverse (the attention output's un-rotation) |
 | `vkc_dsv4_compress` | the compressor's rolling group: each row's kv and score rows into the ring slot of its position, the per-channel softmax pooling when a group completes; DeepSeek V4's overlapping form (two halves, a position bias per slot) too |
-| `vkc_dsv4_score` | the indexer's scores: the relu-gated, head-weighted dot of each reachable compressed row, a candidate mask, -inf past the row's reach |
-| `vkc_dsv4_cand` | DeepSeek V4.1's candidate blocks: each block's best score, the newest block pinned, the best blocks kept whole |
+| `vkc_dsv4_score` | the indexer's scores: the relu-gated, head-weighted dot of each reachable compressed row, a candidate mask or the keys of a candidate block list, -inf past the row's reach; columns from c0 on (a pass of the chain's) |
+| `vkc_dsv4_blockmax` | DeepSeek V4.1's candidate blocks' scores: each block's best score, the newest block pinned (`vkc_dsv4_topk` over them picks the blocks) |
 | `vkc_dsv4_topk` | the top-k of the CPU's selection (ties to the lower column), in column order (V4.1) or by rank (V4), padded with skipped entries |
+| `vkc_dsv4_topk_part`, `vkc_dsv4_topk_merge` | the same top-k (column order) in two steps: each range's best into a partial list of its own, then the best of a row's lists |
 | `vkc_dsv4_engram` | DeepSeek V4.1's engram gate on the residual streams |
 
 `make vk-chain-check VK=1` checks them against references transcribed from
@@ -2837,8 +2840,10 @@ of their own (`chain_dsv4.comp`), optional like the MLA ones:
 compressed rows with skipped entries and a row with none (within 1.1e-6 of the largest
 output on Lavapipe), RoPE both ways, the compressor over three calls with its ring
 carried (ratios 1 to 4, the overlapping form with its bias, within 2e-6), the scores,
-the candidate mask and the top-k list slot for slot on scores exact in float on both
-sides, ties included, with and without a mask, and the engram gate (within 2e-6).
+the candidate blocks and the top-k list slot for slot on scores exact in float on both
+sides, ties included, with and without a mask, whole and in the chain's passes of
+ranges (partial lists merged, the masked layer through the block list, frames cut a
+workgroup at a time), and the engram gate (within 2e-6).
 
 ## Big prompt chunks and expert streaming
 
@@ -2930,19 +2935,45 @@ dispatches over rows stay within the device limits at 8192. Two things did not s
   `chain_dsv4.comp`'s attention, whose score loop has each lane walk a listed row of
   its own, so a wave's reads scatter over as many cache lines as it has lanes: on a
   Radeon RX 6900 XT a frame of 0.4 to 5 s by estimate, past amdgpu's 2 s. While the chain
-  runs a prompt it sets `COLI_VK_CHAIN_SLICE` (2^35 multiply-adds, a tiled GEMM's
-  counting 1, a GEMV's 4, the attention's and the indexer scores' 8) as the frame's
-  budget (`vkc_slice`): `vkc_matmul`, `vkc_mla_hgemv`, `vkc_dsv4_attn`,
-  `vkc_dsv4_score` and `vkc_kvs_ds` count what they record, and when the next rows would
-  pass it the frame is submitted and those rows open the next. A sliced op keeps the
-  kernel its whole row count chose, so the logits are the uncut chain's bit for bit.
-  Up to 32 frames stay in flight then (4 otherwise), so the device has work queued while
-  the host loads the layer's streamed experts. Each frame's span is timed on the device;
-  per prompt one line says what happened:
+  runs it sets `COLI_VK_CHAIN_SLICE` (2^35 multiply-adds, a tiled GEMM's
+  counting 1, a GEMV's and the indexer scores' 4, the attention's 8, a top-k column
+  256, an uploaded byte 32) as the frame's budget (`vkc_slice`), a decode step's too:
+  `vkc_matmul`, `vkc_mla_hgemv`, `vkc_dsv4_attn`, `vkc_dsv4_score`, the top-k ops,
+  `vkc_kvs_ds` and `vkc_write` count what they record, and when the next rows would
+  pass it the frame is submitted and those rows open the next (a single row past the
+  budget, the indexer's scores and partial top-k of a long context, an upload, goes by
+  its workgroups or MiB). A sliced op keeps the kernel its whole row count chose, so
+  the logits are the uncut chain's bit for bit. Up to 32 frames stay in flight then
+  (staging past 4 MiB is given back beyond the first 4), so the device has work queued
+  while the host loads the layer's streamed experts. Each frame's span is timed on the
+  device; per prompt, and per turn for its decode steps (with the frames between them:
+  the head's, the lookahead's, the shared expert's), one line says what happened:
 
   ```
-  [VK] deepseek_v41 chain: a prompt of 80 rows in chunks of up to 80: 13 submissions (0 cut by COLI_VK_CHAIN_SLICE=34359738368), the longest 11.2 ms on the device; the tier's longest batch 9.8 ms; 0.10 s
+  [VK] deepseek_v41 chain: a prompt of 80 rows at positions 0..79 in chunks of up to 80: 13 submissions (0 cut by COLI_VK_CHAIN_SLICE=34359738368), the longest 11.2 ms on the device; the tier's longest batch 9.8 ms; 0.10 s
+  [VK] deepseek_v41 chain: a decode turn of 3 steps at positions 80..82: 57 submissions (0 cut by COLI_VK_CHAIN_SLICE=34359738368), the longest 4.1 ms on the device; the tier's longest batch 3.7 ms; 0.08 s
   ```
+
+- **DeepSeek V4.1 at long context.** The indexer is the only part of a layer whose work
+  grows with the context: each row scores every compressed position it reaches (32
+  heads of 128 against a key a position, a million keys at 1M positions on the ratio-1
+  layers) and keeps the best 512. With a workgroup a row (the old mode 3) a frame cut to
+  fewer rows than the GPU has compute units took as long as one row's scores, so the
+  longest submission of an 8192-row prompt grew with the context, 181 ms at 0-8k to 335
+  ms at 24-32k on the RX 6900 XT, and would pass amdgpu's 2 s near 250k (9.5 s at 1M).
+  Now a row's keys spread over workgroups at any row count (mode 10; a frame holds a
+  row's key ranges when the row alone passes the budget), and the selection runs in
+  ranges: `COLI_VK_DSV41_TOPK_RANGE` (32768) columns at a time pass through the scratch,
+  each range's best 512 going into a partial list (mode 11), merged per row at the end
+  (mode 12) into the list the whole row's top-k gives: a column among a row's best is
+  among its range's best, ties in column order. The candidate source keeps a row's block
+  scores (mode 13) and picks its 2048 blocks with the same top-k, as a block list; the
+  layers that filter with it score those blocks' 16384 columns instead of the whole row.
+  The scratch is a range a row and a list a range (about 0.8 MiB a row at 1M positions,
+  the block scores the most), so a prompt chunk keeps its rows: they had shrunk to
+  32M / context (1049 at 32k, 32 at 1M) because a row held all its scores and a mask.
+  The candidate picks had also stopped at 4096 blocks: past 32768 positions the chain
+  took the forward's failure for a lost device and the CPU ran the rest.
 
 - **DeepSeek V4.1's attention and `wo_a`.** On the RX 6900 XT, `COLI_VK_CHAIN_PROF=1`
   put 82 of 122 s of device time (a 2358-token prompt, 64 tokens) in `chain_dsv4.comp`'s
@@ -2965,7 +2996,7 @@ dispatches over rows stay within the device limits at 8192. Two things did not s
 - **DeepSeek V4.1's decode step.** At 2400 positions a decode token took 0.56 s on the RX
   6900 XT beside 0.31 s on our earlier v1.12.1 build. Per token: the indexer's scores ran
   one workgroup a row (`dsa`, 175 ms, linear in the context; now spread over the keys,
-  `COLI_VK_DSV41_SCORE_ROWS`), the fp8 GEMVs read a word a lane (75 ms; now 16 bytes a
+  mode 10), the fp8 GEMVs read a word a lane (75 ms; now 16 bytes a
   lane, `COLI_VK_CHAIN_GEMV_FP8`, and `wo_a`'s rows `COLI_VK_CHAIN_HGEMV_FP8`), the
   attention ran 8 workgroups for 64 heads (now 32 below 8 rows), and the head stayed on
   the CPU (0.1 s): its device copy is made at its first multiply, after a long prompt's
@@ -3150,7 +3181,7 @@ experts came from the host pool (`135 streamed (135 of them copied from the host
 | `COLI_VK_DSV41_ATTN` | coalesced | deepseek_v41: `upstream` keeps `chain_dsv4.comp`'s sparse attention instead of `chain_dsattn.comp`'s (above). |
 | `COLI_VK_DSV41_ATTN_HG` | `8`; `2` below `COLI_VK_DSV41_ATTN_HG_ROWS` rows | `chain_dsattn.comp`'s heads per workgroup (2 to 32, a power of two). |
 | `COLI_VK_DSV41_ATTN_HG_ROWS` | `8` | deepseek_v41: a step of fewer rows (decode, a verify) takes the fewest heads per workgroup the tile allows, 32 workgroups for 64 heads; `0` keeps 8. |
-| `COLI_VK_DSV41_CAND_ALL` | on | deepseek_v41: `0` picks the candidate blocks one by one even when every block above -inf is kept. |
+| `COLI_VK_DSV41_TOPK_RANGE` | `32768` | deepseek_v41: the indexer's columns a partial top-k takes; a row's scores pass through the scratch a range at a time, the ranges' lists merged (above). |
 | `COLI_VK_DSV41_WOA` | tiled | deepseek_v41: `upstream` keeps `wo_a` on `chain_hgemv.comp`'s GEMV per row instead of `chain_hgemm.comp`. |
 | `COLI_VK_CHAIN_HGEMV_FP8` | on | deepseek_v41: `0` keeps fp8 per-head rows below the tiled form's 8 (`wo_a` at decode, a verify's rows) on `chain_hgemv.comp` mode 0 (a byte a lane) instead of mode 2 (x staged once a workgroup, 16 bytes a lane). |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |

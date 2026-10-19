@@ -85,9 +85,10 @@ typedef struct {
     int *kv_valid, *ccap;
     int win_valid;
     VkcBuf *xs, *xn, *mix, *hpa, *hpf, *col, *nrm, *qa, *qr, *q, *kv, *heads, *grp, *br, *craw, *cscr;
-    VkcBuf *iq, *ihw, *isc, *mask, *list, *cs, *erows, *ekv, *gs, *us, *hs, *ds;
+    VkcBuf *iq, *ihw, *isc, *pv, *pc, *bm, *blist, *list, *cs, *erows, *ekv, *gs, *us, *hs, *ds;
     VkcBuf *h2d, *mh, *xd, *hpd, *pull, *routed;
-    size_t wcap;                               /* score columns per row */
+    size_t row0;                               /* a chunk row's bytes, and the chunk's rows, at the first forward */
+    int rows0;
     float *host_routed;
     unsigned long long forwards;
     double host_ms;
@@ -95,8 +96,11 @@ typedef struct {
     int *sli, nsl, rmin, planned;              /* per layer its table (-1 none), tables, the least ratio */
     VkcBuf *cnew, *cdn;                        /* a chunk's new compressed rows, and their copy for the host */
     int lo, d;                                 /* its layers start at lo, on device d (vkc_device) */
+    unsigned long long dsteps, dframes, dslices;   /* the turn's decode steps so far (v41c_turn) */
+    int dpos0, dpos1;
+    double dsec;
     int n;                                     /* the layers on the device: lo..lo+n-1 (a partial chain) */
-    VkcBuf *cmd, *ld;                          /* the handoff: the candidate mask and the index list, down */
+    VkcBuf *cmd, *ld;                          /* the handoff: the candidate blocks and the index list, down */
     VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
     VkcBuf *lac, *lan, *lsc;                   /* the lookahead's collapse, norm and gate scores (v41c_look) */
     VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
@@ -336,7 +340,7 @@ static const char *v41c_unsupported(const Model *m) {
     }
     int cs = c->candidate_source;
     if (cs >= 0 && cs < L && c->index_source[cs] && c->compress_ratio[cs] > 0) {
-        if (c->candidate_block_size < 1) return "candidate blocks it does not take";
+        if (c->candidate_block_size < 1 || c->candidate_topk_blocks < 1) return "candidate blocks it does not take";
         for (int i = cs + 1; i < L; i++)
             if (c->index_source[i] && c->compress_ratio[i] > 0 && c->compress_ratio[i] != c->compress_ratio[cs])
                 return "a candidate mask read by a layer of another ratio";
@@ -346,6 +350,33 @@ static const char *v41c_unsupported(const Model *m) {
 static int v41c_cand_on(const Cfg *c) {
     int cs = c->candidate_source;
     return cs >= 0 && cs < c->n_layers && c->index_source[cs] && c->compress_ratio[cs] > 0;
+}
+/* The indexer's selection for a forward reaching ctx positions (v41c_attention): a row's
+ * scores go through the scratch in passes of whole ranges of rg columns (a multiple of the
+ * candidate block), each range's top-k into one of `slots` partial lists a row, merged
+ * into the row's list, so the scratch does not grow with the context but by a list a
+ * range. The candidate source keeps a row's block scores (bmr) and its block list (topb),
+ * which the layers after it score through instead of the whole row. COLI_VK_DSV41_TOPK_RANGE
+ * sets rg (32768 unless set; a shorter context's columns, in blocks, when fewer): at a
+ * million positions 32 lists a row of top-k 512. */
+typedef struct { int rg, slots, bmr, topb, blk; } V41Idx;
+static V41Idx v41c_idx(const Cfg *c, size_t ctx) {
+    static int rg0 = -1;
+    if (rg0 < 0) { const char *e = getenv("COLI_VK_DSV41_TOPK_RANGE"); rg0 = e && *e ? atoi(e) : 32768; if (rg0 < 1) rg0 = 1; }
+    V41Idx x = {rg0, 1, 0, 0, 1};
+    if (v41c_cand_on(c)) {
+        x.blk = c->candidate_block_size; x.topb = c->candidate_topk_blocks;
+        x.bmr = (int)((ctx + (size_t)x.blk - 1) / (size_t)x.blk);
+    }
+    size_t cols = (ctx + 2 * (size_t)x.blk - 1) / (size_t)x.blk * (size_t)x.blk;   /* ctx and a block's slack */
+    x.rg = (rg0 + x.blk - 1) / x.blk * x.blk;
+    if ((size_t)x.rg > cols) x.rg = (int)cols;
+    x.slots = (int)((ctx + (size_t)x.blk + (size_t)x.rg - 1) / (size_t)x.rg);
+    return x;
+}
+/* a row's whole columns in one pass (a decode step's): ctx and a block's slack, in ranges */
+static size_t v41c_idx_full(const V41Idx *x, size_t ctx) {
+    return (ctx + (size_t)x->blk + (size_t)x->rg - 1) / (size_t)x->rg * (size_t)x->rg;
 }
 /* Whether the second device's chain may start at layer b: its layers read nothing the
  * layers before b make in a forward but index keys (the host's, written back by then).
@@ -760,22 +791,33 @@ static int v41c_cache(V41Chain *ch, Model *m, int i, int rows) {
 }
 
 /* Prompt rows per chunk (vkc_chunk_rows, decided at the first forward, after the tier
- * filled): the chain's scratch a row at the model's context (the indexer's scores and
- * mask) at the forward's context, the window ring's row, and the routed experts' outputs. */
+ * filled): the chain's scratch a row at the forward's context (the indexer's ranges, its
+ * partial lists and block scores), the window ring's row, and the routed experts' outputs.
+ * A later forward's longer context makes a row's scratch larger: its chunks keep the
+ * first forward's bytes, and no buffer past what one binding addresses. */
 static int v41c_chunk_rows(V41Chain *ch, Model *m, int ctx) {
-    if (!vkc_chunk_auto()) return v41c_rows();
-    size_t wcap = ch->wcap;
-    g_v41c_count = 0; v41c_scratch(ch, m, 1, ctx); long long b1 = g_v41c_count;
-    g_v41c_count = 0; v41c_scratch(ch, m, 2, ctx); long long b2 = g_v41c_count;
-    g_v41c_count = -1; ch->wcap = wcap;
     const Cfg *c = &m->c;
-    size_t row = (size_t)(b2 - b1) + (size_t)ch->n * c->head_dim * sizeof(float) +
-                 (size_t)(2 * c->n_activated + 1) * c->dim * sizeof(float);
-    /* The CPU expert path gathers one expert's rows and keeps its gate/up and
-     * output beside the rank-order contribution buffer. */
-    row += 2 * ((size_t)c->dim + c->moe_inter) * sizeof(float);
-    if (ch->ks.on) row += (size_t)(ch->W + ch->K) * sizeof(int);
-    return vkc_chunk_rows(v41c_name(ch), row);
+    int rows = v41c_rows();
+    if (vkc_chunk_auto()) {
+        g_v41c_count = 0; v41c_scratch(ch, m, 1, ctx); long long b1 = g_v41c_count;
+        g_v41c_count = 0; v41c_scratch(ch, m, 2, ctx); long long b2 = g_v41c_count;
+        g_v41c_count = -1;
+        size_t row = (size_t)(b2 - b1) + (size_t)ch->n * c->head_dim * sizeof(float) +
+                     (size_t)(2 * c->n_activated + 1) * c->dim * sizeof(float);
+        /* The CPU expert path gathers one expert's rows and keeps its gate/up and
+         * output beside the rank-order contribution buffer. */
+        row += 2 * ((size_t)c->dim + c->moe_inter) * sizeof(float);
+        if (ch->ks.on) row += (size_t)(ch->W + ch->K) * sizeof(int);
+        if (!ch->row0) { ch->rows0 = vkc_chunk_rows(v41c_name(ch), row); ch->row0 = row; }
+        double fit = (double)ch->rows0 * (double)ch->row0 / (double)row;
+        rows = fit >= ch->rows0 ? ch->rows0 : fit < 1 ? 1 : (int)fit;
+    }
+    V41Idx x = v41c_idx(c, (size_t)ctx);
+    size_t big = (size_t)x.rg, rng = vkc_ssbo_range() / sizeof(float), full = v41c_idx_full(&x, (size_t)ctx);
+    if ((size_t)x.slots * c->index_topk > big) big = (size_t)x.slots * c->index_topk;
+    if ((size_t)x.bmr > big) big = (size_t)x.bmr;
+    if (rng > full && (size_t)rows > (rng - full) / big) rows = (rng - full) / big < 1 ? 1 : (int)((rng - full) / big);
+    return rows;
 }
 /* The window rings for chunks of `rows`: W + rows rows each (a chunk never overwrites a
  * row one of its earlier queries reads); a ring that grows is mirrored again. */
@@ -796,7 +838,8 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
     int IH = c->index_n_heads > 0 ? c->index_n_heads : 1, ID = c->index_head_dim > 0 ? c->index_head_dim : 1;
     int ew = m->engram.active ? m->engram.cols * m->engram.head_dim : 1, T = c->n_spec_targets > 0 ? c->n_spec_targets : 1;
     size_t r = (size_t)rows;
-    ch->wcap = (size_t)ctx;
+    V41Idx x = v41c_idx(c, (size_t)ctx);
+    size_t K = (size_t)(c->index_topk > 0 ? c->index_topk : 1);
     int ok = v41c_res(&ch->xs, r * HD, VKC_DEV) && v41c_res(&ch->xn, r * HD, VKC_DEV) && v41c_res(&ch->mix, r * nm, VKC_DEV) &&
              v41c_res(&ch->hpa, r * hr, VKC_DEV) && v41c_res(&ch->hpf, r * hr, VKC_DEV) && v41c_res(&ch->col, r * D, VKC_DEV) &&
              v41c_res(&ch->nrm, r * D, VKC_DEV) && v41c_res(&ch->qa, r * c->q_lora, VKC_DEV) && v41c_res(&ch->qr, r * c->q_lora, VKC_DEV) &&
@@ -804,7 +847,9 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
              v41c_res(&ch->grp, r * c->o_groups * c->o_lora, VKC_DEV) && v41c_res(&ch->br, r * D, VKC_DEV) &&
              v41c_res(&ch->craw, r * hd, VKC_DEV) && v41c_res(&ch->cscr, r * hd, VKC_DEV) &&
              v41c_res(&ch->iq, r * IH * ID, VKC_DEV) && v41c_res(&ch->ihw, r * IH, VKC_DEV) &&
-             v41c_res(&ch->isc, r * ch->wcap, VKC_DEV) && v41c_res(&ch->mask, r * ch->wcap, VKC_DEV) &&
+             v41c_res(&ch->isc, (r - 1) * x.rg + v41c_idx_full(&x, (size_t)ctx), VKC_DEV) &&
+             v41c_res(&ch->pv, r * x.slots * K, VKC_DEV) && v41c_res(&ch->pc, r * x.slots * K, VKC_DEV) &&
+             v41c_res(&ch->bm, r * x.bmr, VKC_DEV) && v41c_res(&ch->blist, r * x.topb, VKC_DEV) &&
              v41c_res(&ch->list, r * (ch->W + ch->K), VKC_DEV) &&
              v41c_res(&ch->cs, (r + ch->rmax) * 2 * c->rope_dim, VKC_DEV) && v41c_res(&ch->erows, r * ew, VKC_DEV) &&
              v41c_res(&ch->ekv, r * (size_t)D * (H + 1), VKC_DEV) && v41c_res(&ch->gs, r * c->moe_inter, VKC_DEV) &&
@@ -857,26 +902,31 @@ static int v41c_head_retries(void) {
 static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
     VkEntry *e = m->head.w ? vk_find(m->head.w, 11, m->head.O, m->head.I) : NULL;
     if (!v41c_head_on() || ch->d || !e || !e->t) return;
-    size_t wcap = ch->wcap;
     g_v41c_count = 0; v41c_scratch(ch, m, rows, ctx); long long need = g_v41c_count;
-    g_v41c_count = -1; ch->wcap = wcap;
+    g_v41c_count = -1;
     double used = 0, bud = 0;
     if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + (double)((size_t)512 << 20)) return;
     coli_vk_tensor_free(e->t); e->t = NULL;
     coli_vk_weights_trim();
     g_v41c_head_parks++;
 }
+/* Every buffer of a forward's scratch back to the driver (vkc_free waits for the frames
+ * that read them); the next forward reserves its own again. */
+static void v41c_scratch_free(V41Chain *ch) {
+    VkcBuf **b[] = {&ch->xs, &ch->xn, &ch->mix, &ch->hpa, &ch->hpf, &ch->col, &ch->nrm, &ch->qa, &ch->qr, &ch->q, &ch->kv,
+                    &ch->heads, &ch->grp, &ch->br, &ch->craw, &ch->cscr, &ch->iq, &ch->ihw, &ch->isc, &ch->pv, &ch->pc,
+                    &ch->bm, &ch->blist,
+                    &ch->list, &ch->cs, &ch->erows, &ch->ekv, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->h2d, &ch->mh,
+                    &ch->xd, &ch->hpd, &ch->routed, &ch->pull, &ch->cmd, &ch->ld, &ch->cnew, &ch->cdn, &ch->hx, &ch->lg,
+                    &ch->rsc};
+    for (size_t k = 0; k < sizeof b / sizeof *b; k++) { vkc_free(*b[k]); *b[k] = NULL; }
+}
 /* A prompt's scratch back to the driver once the prompt is through (a decode step's is a few
  * MB and is reserved again at its forward): the head's copy takes that room until the next
  * prompt needs it. */
 static void v41c_trim(V41Chain *ch) {
     if (!v41c_head_on() || ch->d) return;
-    VkcBuf **b[] = {&ch->xs, &ch->xn, &ch->mix, &ch->hpa, &ch->hpf, &ch->col, &ch->nrm, &ch->qa, &ch->qr, &ch->q, &ch->kv,
-                    &ch->heads, &ch->grp, &ch->br, &ch->craw, &ch->cscr, &ch->iq, &ch->ihw, &ch->isc, &ch->mask,
-                    &ch->list, &ch->cs, &ch->erows, &ch->ekv, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->h2d, &ch->mh,
-                    &ch->xd, &ch->hpd, &ch->routed, &ch->pull, &ch->cmd, &ch->ld, &ch->cnew, &ch->cdn, &ch->hx, &ch->lg,
-                    &ch->rsc};
-    for (size_t k = 0; k < sizeof b / sizeof *b; k++) { vkc_free(*b[k]); *b[k] = NULL; }
+    v41c_scratch_free(ch);
     g_v41c_head_retry = 1; g_v41c_head_tries = 0;
 }
 /* The head for `rows` normed final rows x (packed) into logits on the device: chain_gemv's
@@ -1070,8 +1120,16 @@ static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
         }
     }
     if (ok && r > 0 && c->index_source[i]) {                        /* the indexer: this layer's selection */
-        int IH = c->index_n_heads, ID = c->index_head_dim, width = (pb + nr) / r, cs = c->candidate_source;
-        int cand = v41c_cand_on(c), mrow = cand && cs < i ? (int)ch->wcap : 0;
+        /* Its scores in passes of whole ranges as the scratch takes them (v41c_idx), each
+         * range's best into its partial list, the lists merged into the row's: no frame and
+         * no buffer grows with the context. The candidate source's block scores pick its
+         * block lists, through which the layers after it score their candidates alone. */
+        int IH = c->index_n_heads, ID = c->index_head_dim, width = (pb + nr) / r, cs = c->candidate_source, K = ch->K;
+        V41Idx x = v41c_idx(c, (size_t)f->start + (size_t)f->n);
+        int src = x.topb > 0 && cs == i, masked = x.topb > 0 && cs < i, nb = (width + x.blk - 1) / x.blk;
+        int vw = masked ? (x.topb < nb ? x.topb : nb) * x.blk : width, G = (vw + x.rg - 1) / x.rg;
+        size_t cap = vkc_bytes(ch->isc) / sizeof(float) / (size_t)nr / (size_t)x.rg;
+        int C = (int)((cap > 0 ? cap : 1) * (size_t)x.rg);
         float wscale = (1.0f / sqrtf((float)ID)) * (1.0f / sqrtf((float)IH));
         ok = vkc_matmul(v41c_w8(&l->idx_wq_b), ch->qr, 0, ch->iq, 0, nr) &&
              v41c_rope(ch, m, ch->iq, nr * IH, IH, ID - rd, IH * ID, ID, tcs, rd, 0) &&
@@ -1079,17 +1137,31 @@ static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
         const int *kl = f->keyl + (size_t)i * f->n + (pb - f->start);
         int same = 1;
         for (int s = 1; s < nr; s++) same &= kl[s] == kl[0];
-        for (int s = 0; ok && s < nr; s += same ? nr : 1) {
-            VkcDsScore sp = {same ? nr : 1, pb + s, r, IH, ID, width, s * IH * ID, IH * ID, s * IH, IH, 0, ID, mrow,
-                             (int)ch->wcap, wscale, s * (int)ch->wcap, s * mrow};
-            ok = vkc_dsv4_score(ch->iq, ch->ihw, ch->ikey[kl[s]], ch->mask, ch->isc, &sp);
+        for (int t0 = 0; ok && t0 < vw; t0 += C) {
+            int cw = vw - t0 < C ? vw - t0 : C;
+            for (int s = 0; ok && s < nr; s += same ? nr : 1) {
+                VkcDsScore sp = {same ? nr : 1, pb + s, r, IH, ID, t0 + cw, s * IH * ID, IH * ID, s * IH, IH, 0, ID,
+                                 masked ? x.topb : 0, C, wscale, s * C, s * x.topb, t0, masked ? x.blk : 0};
+                ok = vkc_dsv4_score(ch->iq, ch->ihw, ch->ikey[kl[s]], ch->blist, ch->isc, &sp);
+            }
+            if (ok && src) {
+                VkcDsBlockMax bp = {nr, pb, r, width, x.blk, t0, cw, 0, C, 0, x.bmr};
+                ok = vkc_dsv4_blockmax(ch->isc, ch->bm, &bp);
+            }
+            VkcDsPart pp = {nr, t0, cw, x.rg, K, 0, C, 0, G * K, 0, x.topb, masked ? x.blk : 0};
+            ok = ok && vkc_dsv4_topk_part(ch->isc, ch->blist, ch->pv, ch->pc, &pp);
         }
-        if (ok && cand && cs == i) {
-            VkcDsCand cp = {nr, pb, r, width, c->candidate_block_size, c->candidate_topk_blocks, (int)ch->wcap, (int)ch->wcap};
-            ok = vkc_dsv4_cand(ch->isc, ch->mask, &cp);
+        if (ok && G > 0) {
+            VkcDsMerge mp = {nr, G, K, 0, G * K, ch->W, LR, ch->Wd};
+            ok = vkc_dsv4_topk_merge(ch->pv, ch->pc, ch->list, &mp);
+        } else if (ok) {                                            /* nothing to score yet: every slot -1 */
+            VkcDsTopk tp = {nr, 0, K, 0, ch->W, LR, ch->Wd, 0, 0};
+            ok = vkc_dsv4_topk(ch->isc, ch->list, &tp);
         }
-        VkcDsTopk tp = {nr, width, ch->K, (int)ch->wcap, ch->W, LR, ch->Wd, 0};
-        ok = ok && vkc_dsv4_topk(ch->isc, ch->list, &tp);
+        if (ok && src) {                                            /* the blocks the layers after it read */
+            VkcDsTopk tp = {nr, nb, x.topb, x.bmr, 0, x.topb, 0, 0, 0};
+            ok = vkc_dsv4_topk(ch->bm, ch->blist, &tp);
+        }
     }
     if (!ok) return 0;
     VkcDsAttn a = {nr, nh, hd, ch->W + (r > 0 ? ch->K : 0), 0, LR, ch->Wd, 0, 0, 0, qrow, 0, qrow, (int)ch->o_sink[i], 0,
@@ -1158,7 +1230,6 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         return 0;
     }
     int CH = v41c_chunk_rows(ch, m, E), rows;
-    { int64_t lim = ((int64_t)32 << 20) / (E > 1 ? E : 1); if (lim < CH) CH = lim < 1 ? 1 : (int)lim; }
     if (ch->ks.on) {   /* a chunk's new compressed rows fit the split's window */
         int mx = ch->rmin == 1 ? ch->ks.chunk : (ch->ks.chunk - 1) * ch->rmin;
         if (CH > mx) CH = mx < 1 ? 1 : mx;
@@ -1251,9 +1322,22 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         if (r > 1) { pn += (size_t)2 * r * hd; if (spec) { f.praw[i] = pn; pn += (size_t)2 * n * hd; } }
     }
     if (!spec && n > 1) v41c_head_room(ch, m, rows, E);
-    ok = ok && pc && v41c_scratch(ch, m, rows, E) && v41c_res(&ch->pull, pn, VKC_DOWN) && (!T || m->main_hidden) &&
-         (!cand_out || v41c_res(&ch->cmd, (size_t)rows * ch->wcap, VKC_DOWN)) &&
-         (list_out < 0 || v41c_res(&ch->ld, (size_t)rows * LR, VKC_DOWN));
+    ok = ok && pc && (!T || m->main_hidden);
+    /* A chunk's scratch the device refuses (the caches grew past what its size was decided
+     * beside, a long context's index keys): all of it given back and a quarter of the rows
+     * tried (half could take the last of the room, the frames' staging needs some), down
+     * to one, before the CPU takes over (a verify stays one chunk). */
+    int fit = 0, asked = rows;
+    while (ok && !fit) {
+        fit = v41c_scratch(ch, m, rows, E) && v41c_res(&ch->pull, pn, VKC_DOWN) &&
+              (!cand_out || v41c_res(&ch->cmd, (size_t)rows * c->candidate_topk_blocks, VKC_DOWN)) &&
+              (list_out < 0 || v41c_res(&ch->ld, (size_t)rows * LR, VKC_DOWN));
+        if (!fit && (rows == 1 || (spec && (rows + 3) / 4 < n) || vkc_lost())) ok = 0;
+        else if (!fit) { v41c_scratch_free(ch); rows = (rows + 3) / 4; }
+    }
+    f.csB = rows * rd;   /* the compress rows follow the chunk's in ch->cs */
+    if (ok && rows < asked)
+        fprintf(stderr, "[VK] %s chain: device memory for %d rows at %d positions refused; chunks of %d\n", nmc, asked, E, rows);
     if (!ok) {
         fprintf(stderr, "[VK] %s chain: device memory for %d rows at %d positions refused; the CPU runs the layers\n", nmc, rows, E);
         free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
@@ -1275,10 +1359,12 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     }
     vkc_gemm_rows(spec ? 0 : -1);                          /* a verify's rows get a decode step's bits */
     int look = n == 1 && !spec && (v41_lookahead() || v41_lookahead_probe());
-    /* a prompt chunk's layer is seconds of device work in one frame: cut by its work */
-    long long slice_was = vkc_slice(!spec && n > 1 ? v41c_slice() : 0);
+    /* a prompt chunk's layer is seconds of device work in one frame, and a decode step's
+     * indexer grows with the context: every forward cut by its work */
+    int prompt = !spec && n > 1;
+    long long slice_was = prompt ? vkc_slice(v41c_slice()) : vkc_slice_step(v41c_slice());
     VkcStats st0; vkc_stats(&st0);
-    vkc_frame_peak(1); vkt_peak_ms(1);
+    if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
     for (int c0 = 0; c0 < n; c0 += rows) {
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
@@ -1386,7 +1472,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = ok && v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
                  v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
                  vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
-                 (!cand_out || i != cs || vkc_copy(ch->cmd, 0, ch->mask, 0, (size_t)nr * ch->wcap)) && vkc_submit(0);   /* A1 */
+                 (!cand_out || i != cs || vkc_copy(ch->cmd, 0, ch->blist, 0, (size_t)nr * c->candidate_topk_blocks)) &&
+                 vkc_submit(0);   /* A1 */
             if (ok && lk > 0) ok = v41c_look_take(ch, m, i, ls);
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
@@ -1399,12 +1486,15 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 int r = c->compress_ratio[i], g0 = pb / r, np = (pb + nr) / r - g0;
                 if (np > 0) memcpy(l->ckv + (size_t)g0 * hd, vkc_ptr(ch->cdn), (size_t)np * hd * sizeof(float));
             }
-            if (cand_out && i == cs) {                     /* the candidate source's mask, for the CPU's readers */
-                const int32_t *mk = (const int32_t *)vkc_ptr(ch->cmd);
-                int wc = (pb + nr) / c->compress_ratio[cs], wh = m->candidate_width;
+            if (cand_out && i == cs) {                     /* the candidate source's blocks, as the CPU's readers' mask */
+                const int32_t *bl = (const int32_t *)vkc_ptr(ch->cmd);
+                int wc = (pb + nr) / c->compress_ratio[cs], wh = m->candidate_width, blk = c->candidate_block_size;
+                int tb = c->candidate_topk_blocks, top = wc < wh ? wc : wh;
                 for (int s = 0; s < nr; s++) {
                     uint8_t *keep = m->candidates + (size_t)(c0 + s) * wh;
-                    for (int j = 0; j < wh; j++) keep[j] = j < wc && mk[(size_t)s * ch->wcap + j] != 0;
+                    memset(keep, 0, (size_t)wh);
+                    for (int k = 0; k < tb; k++)
+                        for (int b = bl[(size_t)s * tb + k], j = b * blk; b >= 0 && j < (b + 1) * blk && j < top; j++) keep[j] = 1;
                 }
             }
             /* A2: the shared expert, while the host computes the routed experts */
@@ -1517,14 +1607,20 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     else { memcpy(h + (size_t)(n - 1) * HD, outs, (size_t)HD * sizeof(float)); memcpy(pre_mix + (size_t)(n - 1) * H, pres, (size_t)H * sizeof(float)); }
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
     vkc_slice(slice_was);
-    if (!spec && n > 1 && vkc_finish()) {   /* every frame's span read: what a driver's job timeout measures */
-        VkcStats st1; vkc_stats(&st1);
-        fprintf(stderr, "[VK] %s chain: a prompt of %d rows in chunks of up to %d: %llu submissions (%llu cut by "
-                        "COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest batch %.1f ms; "
-                        "%.2f s\n", nmc, n, rows, st1.frames - st0.frames, st1.slices - st0.slices, v41c_slice(),
-                vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0);
+    VkcStats st1;
+    if (prompt && vkc_finish()) {   /* every frame's span read: what a driver's job timeout measures */
+        vkc_stats(&st1);
+        fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d: %llu submissions "
+                        "(%llu cut by COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest "
+                        "batch %.1f ms; %.2f s\n", nmc, n, start, E - 1, rows, st1.frames - st0.frames,
+                st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0);
+    } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
+        vkc_stats(&st1);
+        if (!ch->dsteps) ch->dpos0 = start;
+        ch->dsteps++; ch->dpos1 = E; ch->dsec += now_s() - fwd0;
+        ch->dframes += st1.frames - st0.frames; ch->dslices += st1.slices - st0.slices;
     }
-    if (!spec && n > 1) v41c_trim(ch);
+    if (prompt) v41c_trim(ch);
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
@@ -1579,6 +1675,23 @@ static int v41c_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     return r;
 }
 
+/* A turn's decode steps (each forward of one row, or a verify's, since the last call), as
+ * a prompt's line has its frames: the submissions and the longest on the device, which
+ * includes the frames between the steps (the head's, the lookahead's, the shared expert's). */
+static void v41c_turn(void) {
+    for (int d = 0; d < 2; d++) {
+        V41Chain *ch = v41c_of(d);
+        if (!ch || !ch->ok || !ch->dsteps) continue;
+        int was = vkc_device(d);
+        double peak = vkc_finish() ? vkc_frame_peak(1) : 0.0;
+        fprintf(stderr, "[VK] %s chain: a decode turn of %llu steps at positions %d..%d: %llu submissions (%llu cut by "
+                        "COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest batch %.1f ms; "
+                        "%.2f s\n", v41c_name(ch), ch->dsteps, ch->dpos0, ch->dpos1 - 1, ch->dframes, ch->dslices,
+                v41c_slice(), peak, d ? 0.0 : vkt_peak_ms(1), ch->dsec);
+        ch->dsteps = ch->dframes = ch->dslices = 0; ch->dsec = 0;
+        vkc_device(was);
+    }
+}
 static void v41c_report(void) {
     for (int d = 0; d < 2; d++) {
         V41Chain *ch = v41c_of(d);

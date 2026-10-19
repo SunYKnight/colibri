@@ -534,8 +534,18 @@ def main() -> int:
     ap.add_argument("--emit-ref", type=Path, default=None)
     ap.add_argument("--max-new", type=int, default=8)
     ap.add_argument("--prompt-len", type=int, default=12)
+    # a long-context fixture (tests/vulkan_engines.sh, deepseek-long): positions past the
+    # default 256, and an indexer whose top-k and candidate blocks cut a long row short
+    ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--index-topk", type=int, default=None)
+    ap.add_argument("--cand-blocks", type=int, default=None)
+    ap.add_argument("--cand-block-size", type=int, default=None)
     args = ap.parse_args()
     cfg = tiny_config()
+    for key, val in (("max_seq_len", args.max_seq_len), ("index_topk", args.index_topk),
+                     ("candidate_topk_blocks", args.cand_blocks), ("candidate_block_size", args.cand_block_size)):
+        if val is not None:
+            cfg[key] = val
     build(args.out, cfg, args.emit_ref, args.max_new, args.prompt_len)
     total = sum(p.stat().st_size for p in args.out.iterdir() if p.is_file())
     print(f"container -> {args.out}  ({total/1e6:.2f} MB)")

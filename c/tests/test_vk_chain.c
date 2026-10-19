@@ -52,7 +52,9 @@
  *   dsv4     DeepSeek V4.1 / V4 (deepseek_v41.c): the sparse attention with a sink over
  *            window and compressed rows (V4's bf16 roundings too), interleaved RoPE
  *            both ways, the compressor's ring (V4's overlapping form), the indexer's
- *            scores, candidate blocks and top-k slot for slot, the engram gate
+ *            scores, candidate blocks and top-k slot for slot, whole and as the chain
+ *            runs them (in passes of ranges, partial lists merged, frames cut), the
+ *            engram gate
  *   kvs      the KV cache split between the device and the host (vk_kvsplit.h): decode
  *            and prefill steps over a device holding a few blocks, the device's part, the
  *            host's and their merge against the full attention, GQA (a gate, a sink,
@@ -2279,6 +2281,37 @@ static void ds_cand_ref(const float *score, int width, int lens, int block, int 
     }
     free(best);
 }
+/* The chain's selection (deepseek_v41_chain.h, v41c_attention), into the open frame: a
+ * row's scores in passes of C columns (whole ranges of rg), each range's top-k into its
+ * partial list, the lists merged into lb (from slot 2 of rows of lrow, base added); bm:
+ * the candidate blocks' scores from the same passes and their list into bl; masked: the
+ * columns through bl's blocks instead. */
+static int ds_select(VkcBuf *qb, VkcBuf *wb, VkcBuf *kb, VkcBuf *bl, VkcBuf *sc, VkcBuf *pv, VkcBuf *pc, VkcBuf *bm,
+                     VkcBuf *lb, const VkcDsScore *s0, int width, int topk, int block, int topb, int masked, int rg, int C,
+                     int lrow, int base) {
+    int S = s0->S, nb = (width + block - 1) / block, vw = masked ? (topb < nb ? topb : nb) * block : width;
+    int G = (vw + rg - 1) / rg, ok = 1;
+    for (int t0 = 0; ok && t0 < vw; t0 += C) {
+        int cw = vw - t0 < C ? vw - t0 : C;
+        VkcDsScore sp = *s0;
+        sp.width = t0 + cw; sp.sc_row = C; sp.sc_off = 0; sp.c0 = t0;
+        sp.mask_row = masked ? topb : 0; sp.mask_off = 0; sp.blk = masked ? block : 0;
+        ok = vkc_dsv4_score(qb, wb, kb, bl, sc, &sp);
+        if (ok && bm) {
+            VkcDsBlockMax bp = {S, s0->pos_base, s0->ratio, width, block, t0, cw, 0, C, 0, nb};
+            ok = vkc_dsv4_blockmax(sc, bm, &bp);
+        }
+        VkcDsPart pp = {S, t0, cw, rg, topk, 0, C, 0, G * topk, 0, topb, masked ? block : 0};
+        ok = ok && vkc_dsv4_topk_part(sc, bl, pv, pc, &pp);
+    }
+    VkcDsMerge mp = {S, G, topk, 0, G * topk, 2, lrow, base};
+    ok = ok && G > 0 && vkc_dsv4_topk_merge(pv, pc, lb, &mp);
+    if (ok && bm) {
+        VkcDsTopk tp = {S, nb, topb, nb, 0, topb, 0, 0, 0};
+        ok = vkc_dsv4_topk(bm, bl, &tp);
+    }
+    return ok;
+}
 static void test_ds_index(int S, int pos_base, int ratio, int IH, int ID, int topk, int block, int topb, int order) {
     int width = (pos_base + S) / ratio, krow = ID + 3, qrow = IH * ID + 1, wrow = IH + 2, scrow = width + 3, lrow = topk + 5, base = 11;
     if (width < 1) width = 1;
@@ -2311,12 +2344,12 @@ static void test_ds_index(int S, int pos_base, int ratio, int IH, int ID, int to
     VkcBuf *qb = up(q, (size_t)S * qrow + 1), *kb = up(k, (size_t)width * krow + 3), *wb = up(w, (size_t)S * wrow + 2);
     VkcBuf *scb = vkc_buf((size_t)S * scrow * 4, VKC_DEV), *mb = vkc_buf((size_t)S * scrow * 4, VKC_DEV);
     VkcBuf *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV), *lb2 = vkc_buf((size_t)S * lrow * 4, VKC_DEV), *scb2 = vkc_buf((size_t)S * scrow * 4, VKC_DEV);
-    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, 0, scrow, wscale, 0, 0};
-    VkcDsCand cp = {S, pos_base, ratio, width, block, topb, scrow, scrow};
-    VkcDsTopk tp = {S, width, topk, scrow, 2, lrow, base, order};
+    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, 0, scrow, wscale, 0, 0, 0, 0};
+    VkcDsTopk tp = {S, width, topk, scrow, 2, lrow, base, order, 0};
     VkcDsScore sm = sp; sm.mask_row = scrow;
+    vkc_begin(); vkc_write(mb, 0, keep, (size_t)S * scrow * 4); vkc_submit(1);   /* the mask as an int row */
     vkc_begin();
-    int ok = vkc_dsv4_score(qb, wb, kb, NULL, scb, &sp) && vkc_dsv4_cand(scb, mb, &cp) && vkc_dsv4_topk(scb, lb, &tp);
+    int ok = vkc_dsv4_score(qb, wb, kb, NULL, scb, &sp) && vkc_dsv4_topk(scb, lb, &tp);
     if (S > 1)   /* the masked scores one row at a time, at offsets (a speculative step's rows read different keys) */
         for (int s = 0; s < S && ok; s++) {
             VkcDsScore r1 = sm; r1.S = 1; r1.pos_base = pos_base + s; r1.q_off = 1 + s * qrow; r1.w_off = 2 + s * wrow;
@@ -2327,21 +2360,103 @@ static void test_ds_index(int S, int pos_base, int ratio, int IH, int ID, int to
     ok = ok && vkc_dsv4_topk(scb2, lb2, &tp);
     vkc_submit(1);
     float *gs = down(scb, 0, (size_t)S * scrow);
-    int *gm = (int *)down(mb, 0, (size_t)S * scrow), *gl = (int *)down(lb, 0, (size_t)S * lrow), *gl2 = (int *)down(lb2, 0, (size_t)S * lrow);
-    int same_sc = 1, same_m = 1, same_l = 1, same_l2 = 1;
+    int *gl = (int *)down(lb, 0, (size_t)S * lrow), *gl2 = (int *)down(lb2, 0, (size_t)S * lrow);
+    int same_sc = 1, same_l = 1, same_l2 = 1;
     for (int s = 0; s < S; s++) {
-        for (int j = 0; j < width; j++) {
-            same_sc &= gs[s * scrow + j] == ref[s * scrow + j];
-            same_m &= gm[s * scrow + j] == keep[s * scrow + j];
-        }
+        for (int j = 0; j < width; j++) same_sc &= gs[s * scrow + j] == ref[s * scrow + j];
         for (int t = 0; t < topk; t++) { same_l &= gl[s * lrow + 2 + t] == lst[s * lrow + 2 + t]; same_l2 &= gl2[s * lrow + 2 + t] == lstm[s * lrow + 2 + t]; }
     }
-    CHECK(ok && same_sc && same_m && same_l && same_l2, "dsv4 index S %d pos %d ratio %d IH %d ID %d topk %d block %d/%d order %d: "
-          "scores %d mask %d list %d masked list %d", S, pos_base, ratio, IH, ID, topk, block, topb, order, same_sc, same_m, same_l, same_l2);
+    CHECK(ok && same_sc && same_l && same_l2, "dsv4 index S %d pos %d ratio %d IH %d ID %d topk %d block %d/%d order %d: "
+          "scores %d list %d masked list %d", S, pos_base, ratio, IH, ID, topk, block, topb, order, same_sc, same_l, same_l2);
+    /* the chain's selection (order 0): the scores in passes of whole ranges, the ranges' partial lists merged, the
+     * candidate blocks from the same passes, the masked layer through their list; whole, in ranges of two blocks a
+     * pass of one range or of three, and the same cut a workgroup a frame */
+    static const int cfg[4][3] = {{1 << 20, 1, 0}, {2, 1, 0}, {3, 3, 0}, {2, 3, 1}};
+    for (int c = 0; order == 0 && IH <= 256 && c < 4; c++) {   /* mode 10's heads, queries staged or not */
+        int rg = cfg[c][0] * block, C = cfg[c][1] * rg, nb = (width + block - 1) / block;
+        if (rg > width + block) { rg = (width + block) / block * block + block; C = rg; }
+        int G = (width + block + rg - 1) / rg;
+        VkcBuf *sc = vkc_buf((size_t)S * C * 4, VKC_DEV), *pv = vkc_buf((size_t)S * G * topk * 4, VKC_DEV);
+        VkcBuf *pc = vkc_buf((size_t)S * G * topk * 4, VKC_DEV), *bm = vkc_buf((size_t)S * nb * 4, VKC_DEV);
+        VkcBuf *bl = vkc_buf((size_t)S * topb * 4, VKC_DEV), *l1 = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+        VkcBuf *l2 = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+        long long was = vkc_slice(cfg[c][2] ? 1 : 0);
+        VkcStats s0, s1; vkc_stats(&s0);
+        vkc_begin();
+        int k2 = ds_select(qb, wb, kb, bl, sc, pv, pc, bm, l1, &sp, width, topk, block, topb, 0, rg, C, lrow, base) &&
+                 ds_select(qb, wb, kb, bl, sc, pv, pc, NULL, l2, &sp, width, topk, block, topb, 1, rg, C, lrow, base);
+        vkc_submit(1);
+        vkc_stats(&s1);
+        vkc_slice(was);
+        int *g1 = (int *)down(l1, 0, (size_t)S * lrow), *g2 = (int *)down(l2, 0, (size_t)S * lrow);
+        int *gb = (int *)down(bl, 0, (size_t)S * topb);
+        int l_ok = 1, l2_ok = 1, m_ok = 1;
+        for (int s = 0; s < S; s++) {
+            for (int t = 0; t < topk; t++) { l_ok &= g1[s * lrow + 2 + t] == lst[s * lrow + 2 + t]; l2_ok &= g2[s * lrow + 2 + t] == lstm[s * lrow + 2 + t]; }
+            for (int j = 0; j < width; j++) {
+                int in = 0;
+                for (int t = 0; t < topb; t++) in |= gb[s * topb + t] == j / block;
+                m_ok &= in == keep[s * scrow + j];
+            }
+        }
+        CHECK(k2 && l_ok && l2_ok && m_ok && (!cfg[c][2] || s1.slices > s0.slices),
+              "dsv4 select S %d pos %d ratio %d topk %d block %d/%d ranges of %d, passes of %d%s: list %d masked list %d "
+              "blocks %d", S, pos_base, ratio, topk, block, topb, rg, C, cfg[c][2] ? ", cut" : "", l_ok, l2_ok, m_ok);
+        printf("  dsv4 select S %d width %d topk %d blocks %d/%d, ranges of %d in passes of %d%s: the CPU's lists %s, "
+               "%llu submissions\n", S, width, topk, block, topb, rg, C, cfg[c][2] ? ", cut" : "",
+               l_ok && l2_ok && m_ok ? "yes" : "NO", s1.frames - s0.frames);
+        vkc_free(sc); vkc_free(pv); vkc_free(pc); vkc_free(bm); vkc_free(bl); vkc_free(l1); vkc_free(l2);
+        free(g1); free(g2); free(gb);
+    }
     vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(scb); vkc_free(mb); vkc_free(lb); vkc_free(lb2); vkc_free(scb2);
-    free(q); free(k); free(w); free(ref); free(refm); free(keep); free(lst); free(lstm); free(gs); free(gm); free(gl); free(gl2);
+    free(q); free(k); free(w); free(ref); free(refm); free(keep); free(lst); free(lstm); free(gs); free(gl); free(gl2);
 }
 
+/* chain_dsv4 mode 10 (vkc_dsv4_score) whole, in frames cut a workgroup at a time (a row
+ * past the budget goes by its workgroups) and in three passes of columns (c0): the same
+ * bits over whole score rows (columns past width untouched), with and without the mask */
+static void test_ds_score_spread(int S, int pos_base, int ratio, int IH, int ID, int width, int masked) {
+    int krow = ID + 3, qrow = IH * ID + 1, wrow = IH + 2, scrow = width + 5;
+    size_t nq = (size_t)S * qrow + 1, nk = (size_t)width * krow + 3, nw = (size_t)S * wrow + 2, ns = (size_t)S * scrow;
+    float *q = fvec(nq, 1.f), *k = fvec(nk, 1.f), *w = fvec(nw, 1.f), *fill = malloc(ns * 4);
+    int *mask = malloc(ns * 4);
+    for (size_t i = 0; i < ns; i++) { fill[i] = 7.f; mask[i] = rnd() % 3 != 0; }
+    VkcBuf *qb = up(q, nq), *kb = up(k, nk), *wb = up(w, nw), *mb = vkc_buf(ns * 4, VKC_DEV);
+    vkc_begin(); vkc_write(mb, 0, mask, ns * 4); vkc_submit(1);
+    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, masked ? scrow : 0, scrow, 0.125f,
+                     0, 0, 0, 0};
+    float *got[3];
+    unsigned long long spread[3];
+    int ok = 1, P = width / 3 + 1;
+    for (int r = 0; r < 3; r++) {   /* whole, cut, in passes */
+        VkcBuf *sb = up(fill, ns);
+        long long was = r == 1 ? vkc_slice(1) : 0;
+        VkcStats s0, s1; vkc_stats(&s0);
+        ok &= vkc_begin();
+        for (int c0 = 0; c0 < width; c0 += r == 2 ? P : width) {
+            VkcDsScore a = sp;
+            if (r == 2) { a.c0 = c0; a.width = c0 + P < width ? c0 + P : width; a.sc_off = c0; }
+            ok &= vkc_dsv4_score(qb, wb, kb, masked ? mb : NULL, sb, &a);
+        }
+        ok &= vkc_submit(1);
+        vkc_stats(&s1);
+        if (r == 1) vkc_slice(was);
+        spread[r] = s1.ds_score - s0.ds_score;
+        got[r] = down(sb, 0, ns);
+        vkc_free(sb);
+    }
+    int finite = 0;
+    for (size_t i = 0; i < ns; i++) finite += isfinite(got[0][i]) && got[0][i] != 7.f;
+    int same = !memcmp(got[0], got[1], ns * 4), same1 = !memcmp(got[0], got[2], ns * 4);
+    CHECK(ok && same && same1 && finite > 0 && spread[0] == 1 && spread[1] > (unsigned long long)S && spread[2] == 3,
+          "dsv4 score spread S %d pos %d ratio %d IH %d ID %d width %d mask %d: cut %d, in passes %d "
+          "(%d scored; %llu/%llu/%llu dispatches)", S, pos_base, ratio, IH, ID, width, masked, same, same1, finite,
+          spread[0], spread[1], spread[2]);
+    printf("  dsv4 score spread S %d IH %d ID %d width %d mask %d: %d scores, cut and in passes the same bits %s\n", S, IH,
+           ID, width, masked, finite, same && same1 ? "yes" : "NO");
+    vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(mb);
+    free(q); free(k); free(w); free(fill); free(mask); free(got[0]); free(got[1]); free(got[2]);
+}
 /* deepseek_v41.c's engram_run gate, in place on the streams */
 static void test_ds_engram(int S, int H, int D) {
     int kvrow = (H + 1) * D + 2, xrow = H * D + 3;
@@ -3632,7 +3747,7 @@ static void bench_dsa(void) {
     const char *ve = getenv("COLI_VK_BENCH_V4");
     if (ve && atoi(ve) > 0) {
         int ratio = atoi(ve), W = T / ratio;
-        VkcDsScore sp = {1, T - 1, ratio, IH, ID, W, 0, IH * ID, 0, IH, 0, ID, 0, W, 0.5f, 0, 0};
+        VkcDsScore sp = {1, T - 1, ratio, IH, ID, W, 0, IH * ID, 0, IH, 0, ID, 0, W, 0.5f, 0, 0, 0, 0};
         double b4 = 1e9; int ok4 = 1;
         for (int r = 0; r < 4 && ok4; r++) {
             ok4 = vkc_begin() && vkc_dsv4_score(qb, wb, kb, NULL, scb, &sp);
@@ -3641,7 +3756,7 @@ static void bench_dsa(void) {
         }
         if (ok4) printf("bench dsv4 score IH %d ID %d, one row over %d columns: %.0f us\n", IH, ID, W, b4 * 1e6);
         VkcBuf *lb4 = vkc_buf((size_t)(topk + 1) * 4, VKC_DEV);
-        VkcDsTopk tp = {1, W, topk, W, 0, topk, 0, 0};   /* S, width, topk, sc_row, l_off, l_row, base, order */
+        VkcDsTopk tp = {1, W, topk, W, 0, topk, 0, 0, 0};   /* S, width, topk, sc_row, l_off, l_row, base, order, sc_off */
         double bt = 1e9;
         for (int r = 0; r < 4 && ok4 && lb4; r++) {
             ok4 = vkc_begin() && vkc_dsv4_score(qb, wb, kb, NULL, scb, &sp) && vkc_dsv4_topk(scb, lb4, &tp);
@@ -4808,12 +4923,20 @@ int main(int argc, char **argv) {
         test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
         test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
         test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
-        /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks), with and without the
-         * one-pass form; V4.1 Flash's indexer at decode */
+        /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks); V4.1 Flash's indexer
+         * at decode; a long row past its candidate blocks' list (many ranges, many passes) */
         test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);
-        setenv("COLI_VK_DSV41_CAND_ALL", "0", 1);
-        test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0);
-        unsetenv("COLI_VK_DSV41_CAND_ALL");
+        test_ds_index(2, 5000, 1, 4, 32, 16, 4, 64, 0); test_ds_index(3, 3000, 2, 8, 32, 12, 2, 40, 0);
+        /* S pos ratio IH ID width mask: rows past their reach, whole workgroups past it, widths off the
+         * workgroups' keys; DeepSeek V4's 64 x 128 with its queries read from memory */
+        static const int sh[4][2] = {{32, 128}, {64, 64}, {8, 32}, {64, 128}};
+        for (int c = 0; c < 4; c++)
+            for (int m = 0; m < 2; m++) {
+                test_ds_score_spread(1, 1196, 2, sh[c][0], sh[c][1], 613, m);
+                test_ds_score_spread(2, 360, 1, sh[c][0], sh[c][1], 389, m);
+                test_ds_score_spread(5, 1800, 4, sh[c][0], sh[c][1], 1001, m);
+                test_ds_score_spread(70, 470, 1, sh[c][0], sh[c][1], 517, m);
+            }
         rng = seed;
         printf("dsv4 done\n");
         int in;

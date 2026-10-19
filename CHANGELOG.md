@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: no dense-chain submission grows with the context. A prompt's
+  indexer scores took a workgroup a row (`chain_dsv4.comp` mode 3), so once a
+  frame's budget held fewer rows than the GPU has compute units, the frame took
+  as long as one row's scores: the longest submission of an 8192-row prompt went
+  from 181 ms at 0-8k positions to 335 ms at 24-32k on a Radeon RX 6900 XT, on
+  course for amdgpu's 2 s job timeout near 250k. Every row's scores now spread
+  over the keys (mode 10: the grid's form, its queries staged once for a
+  workgroup's keys, at any width), a row past the budget by its workgroups; the
+  top-k keeps each range of 32768 columns' best in a partial list and merges them
+  (modes 11, 12; `COLI_VK_DSV41_TOPK_RANGE`), so the scores pass through a
+  scratch of whole ranges instead of a row each; the candidate blocks come from
+  their best scores (mode 13) and the top-k, as a list the later layers score
+  through (they needed at most 4096 blocks: past 32768 positions the chain gave
+  the device up as lost and the CPU ran the rest). Prompt chunks no longer
+  shrink to 32M / context rows (1049 at 32k, 32 at 1M); uploads, decode steps and
+  selections count against `COLI_VK_CHAIN_SLICE` too, and each turn's decode
+  steps get a `[VK] deepseek_v41 chain: a decode turn of ...` line with their
+  longest submission. Same tokens and logits as before (the lists are the same
+  integers). `COLI_VK_DSV41_CAND_ALL` and modes 3 and 4 are gone.
 - deepseek_v41: the head's device copy is checked after its upload (the free
   device memory it took, its first GEMV's speed) and made again when it landed
   outside VRAM (`COLI_VK_DSV41_HEAD_RETRY`): after a 2358-token prompt it ran at
