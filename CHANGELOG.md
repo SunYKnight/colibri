@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: before a prompt the head's device copy stays only when the
+  prompt's scratch and the tier's streaming slots fit beside it. The slots are
+  lent to residents after a prompt (or not made before the first), so their 1.35
+  GiB looked free; the head kept on it overcommitted VRAM, and one tier batch of
+  the second 8192-row prompt of a long one took 460-510 ms on a Radeon RX 6900 XT
+  (20 ms elsewhere). The prompt line says when the head stayed.
 - deepseek_v41: no dense-chain submission grows with the context. A prompt's
   indexer scores took a workgroup a row (`chain_dsv4.comp` mode 3), so once a
   frame's budget held fewer rows than the GPU has compute units, the frame took

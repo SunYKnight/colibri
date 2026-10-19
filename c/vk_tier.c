@@ -1102,6 +1102,9 @@ void vkt_stream_lend(void) {
     T.st_lent = T.st_n; T.st_n = 0; T.lends++;
     T.dmax[0] += T.st_lent; T.max_resident += T.st_lent;
 }
+size_t vkt_stream_room(void) {
+    return T.on && T.st_ok && !T.st ? (size_t)T.st_slots * T.exp_bytes : 0;
+}
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
     if (T.st) return T.st_n >= 2;

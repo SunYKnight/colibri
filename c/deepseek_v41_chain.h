@@ -898,17 +898,22 @@ static int v41c_head_retries(void) {
     return v;
 }
 /* A prompt chunk's scratch (rows at ctx) that the free device memory does not hold beside
- * the head's copy: the copy goes, and the weight pool's spare block with it. */
-static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
+ * the head's copy: the copy goes, and the weight pool's spare block with it. The tier's
+ * streaming slots count too: lent to residents after the last prompt (or not made yet),
+ * their room looks free here, and the prompt's first streaming step makes them again; a
+ * head kept on that room overcommitted VRAM, and a tier batch of the second 8192-row
+ * prompt of a long one took 460-510 ms on a Radeon RX 6900 XT against 20 elsewhere. */
+static int v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {   /* 1: the copy stays */
     VkEntry *e = m->head.w ? vk_find(m->head.w, 11, m->head.O, m->head.I) : NULL;
-    if (!v41c_head_on() || ch->d || !e || !e->t) return;
+    if (!v41c_head_on() || ch->d || !e || !e->t) return 0;
     g_v41c_count = 0; v41c_scratch(ch, m, rows, ctx); long long need = g_v41c_count;
     g_v41c_count = -1;
-    double used = 0, bud = 0;
-    if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + (double)((size_t)512 << 20)) return;
+    double used = 0, bud = 0, slots = (double)vkt_stream_room();
+    if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + slots + (double)((size_t)512 << 20)) return 1;
     coli_vk_tensor_free(e->t); e->t = NULL;
     coli_vk_weights_trim();
     g_v41c_head_parks++;
+    return 0;
 }
 /* Every buffer of a forward's scratch back to the driver (vkc_free waits for the frames
  * that read them); the next forward reserves its own again. */
@@ -1321,7 +1326,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         pn += (size_t)(E / r - start / r) * ((ch->ks.on ? 0 : hd) + c->index_head_dim);   /* split: the rows came back per chunk */
         if (r > 1) { pn += (size_t)2 * r * hd; if (spec) { f.praw[i] = pn; pn += (size_t)2 * n * hd; } }
     }
-    if (!spec && n > 1) v41c_head_room(ch, m, rows, E);
+    int head_kept = !spec && n > 1 && v41c_head_room(ch, m, rows, E);
     ok = ok && pc && (!T || m->main_hidden);
     /* A chunk's scratch the device refuses (the caches grew past what its size was decided
      * beside, a long context's index keys): all of it given back and a quarter of the rows
@@ -1612,8 +1617,9 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         vkc_stats(&st1);
         fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d: %llu submissions "
                         "(%llu cut by COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest "
-                        "batch %.1f ms; %.2f s\n", nmc, n, start, E - 1, rows, st1.frames - st0.frames,
-                st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0);
+                        "batch %.1f ms; %.2f s%s\n", nmc, n, start, E - 1, rows, st1.frames - st0.frames,
+                st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0,
+                head_kept ? "; the head's copy kept beside it" : "");
     } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
         vkc_stats(&st1);
         if (!ch->dsteps) ch->dpos0 = start;
