@@ -2003,20 +2003,25 @@ static int dsv4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd
     KC.kind = kind;
     return record(D4.pipe, bd, nb, &pc, sizeof pc, gx, gy, 1);
 }
-/* chain_dsattn's heads per workgroup for H heads of hd, and the list entries per tile
- * (*T), or 0: chain_dsv4's kernel. 8 heads (fewer when H is smaller) whatever S is, so
- * the sums run in one order for any rows: slices, chunks and the split cache's rows
- * give the same bits. COLI_VK_DSV41_ATTN=upstream keeps chain_dsv4's;
- * COLI_VK_DSV41_ATTN_HG (2 to 32, a power of two) sets the heads (tests). */
-static int dsattn_pick(int H, int hd, int *T) {
+/* chain_dsattn's heads per workgroup for a step of S rows of H heads of hd, and the list
+ * entries per tile (*T), or 0: chain_dsv4's kernel. 8 heads (fewer when H is smaller);
+ * below COLI_VK_DSV41_ATTN_HG_ROWS rows (default 8; 0: never) the fewest a tile takes,
+ * 2 with 16 rows of hd in shared memory: a decode step's 64 heads fill 32 workgroups,
+ * not 8. Decided by the step's rows, never a slice's, so slices, chunks of a size and
+ * the split cache's rows give the same bits, and a verify's rows a decode step's.
+ * COLI_VK_DSV41_ATTN=upstream keeps chain_dsv4's; COLI_VK_DSV41_ATTN_HG (2 to 32, a
+ * power of two) sets the heads (tests). */
+static int dsattn_pick(int S, int H, int hd, int *T) {
     const char *e = getenv("COLI_VK_DSV41_ATTN"), *g = getenv("COLI_VK_DSV41_ATTN_HG");
+    const char *r = getenv("COLI_VK_DSV41_ATTN_HG_ROWS");
     if (!D4.apipe || (e && !strcmp(e, "upstream")) || hd % 32 || hd > 512) return 0;
-    int hg = 8;
+    int t = 16, hd4 = hd / 4;
+    while (t > 1 && t * (hd4 + 1) > D4.ksz) t /= 2;
+    int hg = S < (r && *r ? atoi(r) : 8) ? 2 : 8;
+    while (hg < 8 && 32 / hg > t) hg *= 2;
     while (hg > 2 && hg / 2 >= H) hg /= 2;
     if (g && *g) hg = atoi(g);
     if (hg < 2 || hg > 32 || (hg & (hg - 1))) return 0;
-    int t = 16, hd4 = hd / 4;
-    while (t > 1 && t * (hd4 + 1) > D4.ksz) t /= 2;
     if (32 / hg > t || (hg < 32 && hg * hd4 > D4.ksz)) return 0;   /* a cluster an entry; the heads' join */
     *T = t;
     return hg;
@@ -2037,7 +2042,7 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
         return 0;
     if (p->cnt == 0) return 0;
     int T = 0, hg = !(p->flags & 1) && al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
-                    ? dsattn_pick(p->H, p->hd, &T) : 0;
+                    ? dsattn_pick(p->S, p->H, p->hd, &T) : 0;
     /* the scores and the value sum; chain_dsattn reads the listed rows whole, as a GEMM */
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
@@ -2072,33 +2077,49 @@ int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf 
                      B(ring, 1)};
     return dsv4_rec(PK_DSA, 2, p, sizeof *p, bd, 8, 1, 1);
 }
+/* the rows up to which the indexer's scores spread over the keys (mode 10) */
+static int score_rows(void) {
+    const char *e = getenv("COLI_VK_DSV41_SCORE_ROWS");
+    return e && *e ? atoi(e) : 64;
+}
 int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) {
     /* queries above 4096 floats: mode 9, the same sums with the queries read from memory */
     int wide = p->IH > 64 || p->IH * p->ID > 4096;
     if (p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 4096 || p->ID < 1 || p->ratio < 1 ||
         p->width < 0 || p->sc_row < p->width || (p->mask_row > 0 && !mask)) return 0;
     if (p->width == 0) return open_frame() && !KC.lost;
+    /* few rows: mode 10, a workgroup a row's two passes of 256 / IH keys (more within the grid's limit) */
+    int spread = !wide && p->S <= score_rows(), kpw = 2 * (256 / (wide ? 64 : p->IH));
+    while ((p->width + kpw - 1) / kpw > 65535) kpw *= 2;
+    uint32_t gx = (uint32_t)((p->width + kpw - 1) / kpw);
     /* a row scores the keys its position reaches, at most the last row's */
     int reach = (p->pos_base + p->S) / p->ratio;
     double per = (double)(reach < p->width ? reach : p->width) * p->IH * p->ID * VKC_W_LIST;
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
         if (n < 1) return 0;
-        VkcDsScore a = *p;
-        a.S = n; a.pos_base += r0; a.q_off += r0 * p->q_row; a.w_off += r0 * p->w_row; a.sc_off += r0 * p->sc_row;
-        if (p->mask_row > 0) a.mask_off += r0 * p->mask_row;
+        struct { VkcDsScore a; int kpw; } x = {*p, kpw};
+        VkcDsScore *a = &x.a;
+        a->S = n; a->pos_base += r0; a->q_off += r0 * p->q_row; a->w_off += r0 * p->w_row; a->sc_off += r0 * p->sc_row;
+        if (p->mask_row > 0) a->mask_off += r0 * p->mask_row;
         VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(p->mask_row > 0 ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
-        if (!dsv4_rec(PK_DSA, wide ? 9 : 3, &a, sizeof a, bd, 6, (uint32_t)n, 1)) return 0;
+        if (spread) {
+            if (!dsv4_rec(PK_DSA, 10, &x, sizeof x, bd, 6, gx, (uint32_t)n)) return 0;
+            KC.st.ds_score++;
+        } else if (!dsv4_rec(PK_DSA, wide ? 9 : 3, a, sizeof *a, bd, 6, (uint32_t)n, 1)) return 0;
         slice_used(per * n);
         r0 += n;
     }
     return 1;
 }
+/* COLI_VK_DSV41_CAND_ALL=0: the picks even when they would keep every block */
 int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p) {
     if (p->S < 1 || p->S > 65535 || p->block < 1 || p->ratio < 1 || p->width < 0 ||
         (p->width + p->block - 1) / p->block > 4096 || p->mask_row < p->width) return 0;
+    const char *e = getenv("COLI_VK_DSV41_CAND_ALL");
+    struct { VkcDsCand c; int all; } x = {*p, !(e && *e == '0')};
     VkcBind bd[7] = {B(sc, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(mask, 1)};
-    return dsv4_rec(PK_DSA, 4, p, sizeof *p, bd, 7, (uint32_t)p->S, 1);
+    return dsv4_rec(PK_DSA, 4, &x, sizeof x, bd, 7, (uint32_t)p->S, 1);
 }
 int vkc_dsv4_topk(VkcBuf *sc, VkcBuf *list, const VkcDsTopk *p) {
     if (p->S < 1 || p->S > 65535 || p->topk < 0 || p->width < 0 || (p->order && p->topk > 4096)) return 0;
@@ -2227,7 +2248,8 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
         ((p->flags & VKC_KVS_V4) && !(p->flags & VKC_KVS_DSFIN))) return 0;
     KC.kind = PK_ATTN;
     int T = 0, hg = (p->flags & VKC_KVS_DSFIN) && !(p->flags & VKC_KVS_V4) &&
-                    al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off) ? dsattn_pick(p->H, p->hd, &T) : 0;
+                    al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
+                    ? dsattn_pick(p->rows > 0 ? p->rows : p->S, p->H, p->hd, &T) : 0;
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);

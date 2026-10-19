@@ -1557,7 +1557,9 @@ static void test_ds_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int 
 
 /* chain_dsattn.comp (q, rows and out on quads): against the scalar kernel at every heads
  * per workgroup it takes (COLI_VK_DSV41_ATTN_HG), against chain_dsv4's
- * (COLI_VK_DSV41_ATTN=upstream), and a prompt cut in one-row frames gives its bits */
+ * (COLI_VK_DSV41_ATTN=upstream), and a prompt cut in one-row frames gives its bits; the
+ * default is 2 heads' bits below 8 rows, 8 heads' (fewer for fewer heads) from 8 rows
+ * and with COLI_VK_DSV41_ATTN_HG_ROWS=0 */
 static float *ds_attn_run(VkcBuf *qb, VkcBuf *wb, VkcBuf *cb, VkcBuf *lb, VkcBuf *sb, VkcBuf *ob, const VkcDsAttn *p,
                           size_t n, unsigned long long *coal) {
     VkcStats s0, s1; vkc_stats(&s0);
@@ -1599,6 +1601,10 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     double eu = 0;
     for (int s = 0; s < S; s++) { double r = relerr(upr + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > eu) eu = r; }
     const char *hgs[] = {"", "2", "4", "8", "16", "32"};
+    float *outs[6];
+    unsigned long long coals[6];
+    int h8 = 8;
+    while (h8 > 2 && h8 / 2 >= H) h8 /= 2;
     for (int k = 0; k < 6; k++) {
         if (*hgs[k]) setenv("COLI_VK_DSV41_ATTN_HG", hgs[k], 1);
         float *got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
@@ -1623,8 +1629,24 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
         printf("  dsattn S %d H %d hd %d cnt %d hg %s: rel err %.2e against the scalar kernel, %.2e against chain_dsv4's "
                "(%.2e); %s\n", S, H, hd, cnt, *hgs[k] ? hgs[k] : "default", e, ev, eu, coal ? "coalesced" : "chain_dsv4's");
         unsetenv("COLI_VK_DSV41_ATTN_HG");
-        free(got);
+        outs[k] = got; coals[k] = coal;
     }
+    /* below 8 rows the fewest heads the device's tile takes (2 with 16 rows of hd) */
+    int want = S < 8 ? 0 : h8;
+    for (int k = 1; k < 4; k++) if (!want && coals[k]) want = atoi(hgs[k]);
+    for (int k = 1; k < 6; k++)
+        if (atoi(hgs[k]) == want)
+            CHECK(!memcmp(outs[0], outs[k], no * 4), "dsattn S %d H %d: the default is not hg %s's bits", S, H, hgs[k]);
+    printf("  dsattn S %d H %d hd %d: the default is hg %d's bits\n", S, H, hd, want);
+    setenv("COLI_VK_DSV41_ATTN_HG_ROWS", "0", 1);
+    float *eight = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    unsetenv("COLI_VK_DSV41_ATTN_HG_ROWS");
+    for (int k = 1; k < 6; k++)
+        if (atoi(hgs[k]) == h8)
+            CHECK(!memcmp(eight, outs[k], no * 4), "dsattn S %d H %d: COLI_VK_DSV41_ATTN_HG_ROWS=0 is not hg %s's bits",
+                  S, H, hgs[k]);
+    free(eight);
+    for (int k = 0; k < 6; k++) free(outs[k]);
     vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
@@ -1802,6 +1824,49 @@ static void test_ds_index(int S, int pos_base, int ratio, int IH, int ID, int to
           "scores %d mask %d list %d masked list %d", S, pos_base, ratio, IH, ID, topk, block, topb, order, same_sc, same_m, same_l, same_l2);
     vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(scb); vkc_free(mb); vkc_free(lb); vkc_free(lb2); vkc_free(scb2);
     free(q); free(k); free(w); free(ref); free(refm); free(keep); free(lst); free(lstm); free(gs); free(gm); free(gl); free(gl2);
+}
+
+/* chain_dsv4 mode 10 (vkc_dsv4_score's rows spread over the keys) against mode 3
+ * (COLI_VK_DSV41_SCORE_ROWS=0) bit for bit over whole score rows (columns past width
+ * untouched), with and without the mask, the op whole and in one-row frames */
+static void test_ds_score_spread(int S, int pos_base, int ratio, int IH, int ID, int width, int masked) {
+    int krow = ID + 3, qrow = IH * ID + 1, wrow = IH + 2, scrow = width + 5;
+    size_t nq = (size_t)S * qrow + 1, nk = (size_t)width * krow + 3, nw = (size_t)S * wrow + 2, ns = (size_t)S * scrow;
+    float *q = fvec(nq, 1.f), *k = fvec(nk, 1.f), *w = fvec(nw, 1.f), *fill = malloc(ns * 4);
+    int *mask = malloc(ns * 4);
+    for (size_t i = 0; i < ns; i++) { fill[i] = 7.f; mask[i] = rnd() % 3 != 0; }
+    VkcBuf *qb = up(q, nq), *kb = up(k, nk), *wb = up(w, nw), *mb = vkc_buf(ns * 4, VKC_DEV);
+    vkc_begin(); vkc_write(mb, 0, mask, ns * 4); vkc_submit(1);
+    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, masked ? scrow : 0, scrow, 0.125f,
+                     0, 0};
+    const char *rows[3] = {"0", "100000", "100000"};
+    float *got[3];
+    unsigned long long spread[3];
+    int ok = 1;
+    for (int r = 0; r < 3; r++) {   /* mode 3, mode 10, mode 10 a row a frame */
+        VkcBuf *sb = up(fill, ns);
+        setenv("COLI_VK_DSV41_SCORE_ROWS", rows[r], 1);
+        long long was = r == 2 ? vkc_slice(1) : 0;
+        VkcStats s0, s1; vkc_stats(&s0);
+        ok &= vkc_begin() && vkc_dsv4_score(qb, wb, kb, masked ? mb : NULL, sb, &sp) && vkc_submit(1);
+        vkc_stats(&s1);
+        if (r == 2) vkc_slice(was);
+        unsetenv("COLI_VK_DSV41_SCORE_ROWS");
+        spread[r] = s1.ds_score - s0.ds_score;
+        got[r] = down(sb, 0, ns);
+        vkc_free(sb);
+    }
+    int finite = 0;
+    for (size_t i = 0; i < ns; i++) finite += isfinite(got[0][i]) && got[0][i] != 7.f;
+    int same = !memcmp(got[0], got[1], ns * 4), same1 = !memcmp(got[0], got[2], ns * 4);
+    CHECK(ok && same && same1 && finite > 0 && spread[0] == 0 && spread[1] == 1 && spread[2] == (unsigned long long)S,
+          "dsv4 score spread S %d pos %d ratio %d IH %d ID %d width %d mask %d: mode 3's bits %d, in frames %d "
+          "(%d scored; %llu/%llu/%llu spread)", S, pos_base, ratio, IH, ID, width, masked, same, same1, finite,
+          spread[0], spread[1], spread[2]);
+    printf("  dsv4 score spread S %d IH %d ID %d width %d mask %d: %d scores, mode 3's bits %s\n", S, IH, ID, width,
+           masked, finite, same && same1 ? "yes" : "NO");
+    vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(mb);
+    free(q); free(k); free(w); free(fill); free(mask); free(got[0]); free(got[1]); free(got[2]);
 }
 
 /* deepseek_v41.c's engram_run gate, in place on the streams */
@@ -2502,6 +2567,9 @@ static void test_kvs(void) {
     test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* chain_dsattn: decode, the tiny model's heads */
     test_kvs_ds(3, 64, 512, 16, 200, 300, 0, 16, 64, 1); /* V4.1 Flash's 64 heads of 512 */
     test_kvs_ds(2, 3, 128, 8, 90, 2900, 0, 8, 32, 1);    /* a long list, heads past a workgroup's */
+    unsigned seed = rng;   /* the tests after this keep their data */
+    test_kvs_ds(9, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* staged a row at a time: the step's heads per workgroup */
+    rng = seed;
     unsetenv("COLI_VK_KV_PIN");
     test_kvs_steps();
     /* Cross 64K with only 512 device positions, starting from a canonical RAM
@@ -2869,6 +2937,30 @@ int main(int argc, char **argv) {
         test_ds_index(2, 900, 1, 3, 64, 100, 4, 8, 0); test_ds_index(4, 300, 4, 16, 64, 16, 1, 3, 1); test_ds_index(3, 1, 2, 2, 16, 4, 2, 1, 0);
         test_ds_engram(1, 4, 128); test_ds_engram(3, 2, 300);
         test_ds_index(3, 37, 4, 64, 128, 16, 2, 2, 1); test_ds_index(2, 60, 4, 96, 64, 8, 2, 2, 0);   /* DeepSeek V4's 64 x 128, past the staging */
+        unsigned seed = rng;   /* the tests after these keep their data */
+        test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
+        test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
+        test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks), with and without the
+         * one-pass form; V4.1 Flash's indexer at decode; mode 3 against the CPU */
+        test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);
+        setenv("COLI_VK_DSV41_CAND_ALL", "0", 1);
+        test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0);
+        unsetenv("COLI_VK_DSV41_CAND_ALL");
+        setenv("COLI_VK_DSV41_SCORE_ROWS", "0", 1);
+        test_ds_index(5, 40, 2, 4, 32, 4, 2, 2, 0);
+        unsetenv("COLI_VK_DSV41_SCORE_ROWS");
+        /* S pos ratio IH ID width mask: rows past their reach, whole workgroups past it, widths off the
+         * workgroups' keys */
+        static const int sh[3][2] = {{32, 128}, {64, 64}, {8, 32}};
+        for (int c = 0; c < 3; c++)
+            for (int m = 0; m < 2; m++) {
+                test_ds_score_spread(1, 1196, 2, sh[c][0], sh[c][1], 613, m);
+                test_ds_score_spread(2, 360, 1, sh[c][0], sh[c][1], 389, m);
+                test_ds_score_spread(5, 1800, 4, sh[c][0], sh[c][1], 1001, m);
+                test_ds_score_spread(70, 470, 1, sh[c][0], sh[c][1], 517, m);
+            }
+        rng = seed;
         printf("dsv4 done\n");
         int in;
         for (in = 0; in < 2; in++) {

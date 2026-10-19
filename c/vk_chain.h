@@ -418,7 +418,8 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     Without flags 1, hd a multiple of 32 up to 512 and offsets and
  *                     strides multiples of 4: chain_dsattn.comp (heads share each
  *                     listed row through shared memory; online softmax, so the sums
- *                     run in another order) unless COLI_VK_DSV41_ATTN=upstream.
+ *                     run in another order) unless COLI_VK_DSV41_ATTN=upstream; its
+ *                     heads per workgroup follow S (dsattn_pick in vk_chain.c).
  *   vkc_dsv4_rope     RoPE on interleaved pairs in place, the first rd floats of each
  *                     segment, (cos, sin) pairs from a host table; inverse negates the sine
  *                     (the attention output's un-rotation). flags 1: round to bf16.
@@ -436,9 +437,13 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     key[j]; every other j < width scores -inf; into sc[sc_off + s*sc_row
  *                     + j]. IH <= 4096; IH <= 64 and IH*ID <= 4096 stage the queries in
  *                     shared memory, larger ones read them from memory (the same sums).
+ *                     Up to COLI_VK_DSV41_SCORE_ROWS rows (default 64, 0 none) a row's
+ *                     keys spread over workgroups (the same sums, decode's parallelism).
  *   vkc_dsv4_cand     the candidate blocks: per row, each block's best score, the block of
  *                     column lens - 1 pinned, then the best min(topb, blocks) blocks (the
- *                     lower on a tie), mask 1 on their columns. At most 4096 blocks.
+ *                     lower on a tie), mask 1 on their columns. At most 4096 blocks. When
+ *                     no more blocks than that are above -inf, all of them in one pass
+ *                     (the same mask) unless COLI_VK_DSV41_CAND_ALL=0.
  *   vkc_dsv4_topk     per row the min(topk, finite scores) largest, ties to the lower
  *                     column, as base + j into the list, ascending (order 0) or by rank
  *                     (order 1); -1 in the rest of the topk slots. topk <= 4096 for order 1.
@@ -635,11 +640,12 @@ int vkc_kvs_rel(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *out, VkcBuf *r, VkcBu
  * attention at o_off + s*o_row + h*hd with vkc_dsv4_attn's bits; else the part (its max
  * over the sink too). VKC_KVS_V4: the weights and the output rounded to bf16 as
  * DeepSeek V4. hd <= 1024. DSFIN without V4 takes chain_dsattn.comp where
- * vkc_dsv4_attn would (the same bits). */
+ * vkc_dsv4_attn would (the same bits); rows > 0: the step's rows when this call takes
+ * a part of them (they pick chain_dsattn's heads per workgroup), 0: S. */
 #define VKC_KVS_V4    1
 #define VKC_KVS_DSFIN 8
 typedef struct { int S, H, hd, cnt, l_off, l_row, nwin, w_off, c_off, q_off, q_row, sink_off, flags; float scale;
-                 int B, ns, bt_off, nblk, o_off, o_row, st_off; } VkcKvsDs;
+                 int B, ns, bt_off, nblk, o_off, o_row, st_off, rows; } VkcKvsDs;
 int vkc_kvs_ds(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *out, VkcBuf *prm, VkcBuf *list, VkcBuf *tab, const VkcKvsDs *p);
 /* Complete sparse attention with selected cold rows staged from canonical RAM.
  * List entries -2-j address cold row j; -1 still means skipped. This keeps the
@@ -738,6 +744,7 @@ typedef struct {
     unsigned long long attn_slices;    /* extra submissions that cut a long attention (COLI_VK_ATTN_SLICE) */
     unsigned long long tile_gemms;     /* prompt matmuls through chain_gemm.comp (matrix units) */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
+    unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
     unsigned long long frames_timed;   /* frames whose span the timestamps measured */

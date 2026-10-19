@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: a decode step's indexer scores spread each row's keys over
+  workgroups (`chain_dsv4.comp` mode 10, mode 3's bits; one workgroup a row had
+  the `dsa` profile at 175 ms a token at 2400 positions on a Radeon RX 6900 XT),
+  the candidate blocks are all kept in one pass when the picks would keep them
+  all (the same mask), and a step below 8 rows takes `chain_dsattn.comp` at 2
+  heads a workgroup, 32 workgroups for 64 heads instead of 8.
+  `COLI_VK_DSV41_SCORE_ROWS=0`, `COLI_VK_DSV41_CAND_ALL=0` and
+  `COLI_VK_DSV41_ATTN_HG_ROWS=0` keep the old forms.
 - deepseek_v41: with the dense chain the head runs on the device during decode
   (`COLI_VK_DSV41_HEAD`): after a 2358-token prompt its upload found the room
   taken by the prompt's chunk scratch and it stayed on the CPU for the run, 0.1 s
