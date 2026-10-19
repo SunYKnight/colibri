@@ -3129,7 +3129,9 @@ experts came from the host pool (`135 streamed (135 of them copied from the host
 | `COLI_VK_ATTN_SLICE` | `4294967296` | Rows x positions x heads x head dim past which an attention is cut over several submissions; `0` never. The matrix units' attention (`chain_attn_flash.comp`) counts a unit as a sixteenth: it runs one 8.5 to 13 times faster than `chain_attnb`. |
 | `COLI_VK_CHAIN_SLICE` | `34359738368` (2^35) | deepseek_v41: the weighted multiply-adds one submission of a prompt chunk takes (above); `0` never cuts. |
 | `COLI_VK_DSV41_ATTN` | coalesced | deepseek_v41: `upstream` keeps `chain_dsv4.comp`'s sparse attention instead of `chain_dsattn.comp`'s (above). |
-| `COLI_VK_DSV41_ATTN_HG` | `8` | `chain_dsattn.comp`'s heads per workgroup (2 to 32, a power of two). |
+| `COLI_VK_DSV41_ATTN_HG` | `8`; `2` below `COLI_VK_DSV41_ATTN_HG_ROWS` rows | `chain_dsattn.comp`'s heads per workgroup (2 to 32, a power of two). |
+| `COLI_VK_DSV41_ATTN_HG_ROWS` | `8` | deepseek_v41: a step of fewer rows (decode, a verify) takes the fewest heads per workgroup the tile allows, 32 workgroups for 64 heads; `0` keeps 8. |
+| `COLI_VK_DSV41_CAND_ALL` | on | deepseek_v41: `0` picks the candidate blocks one by one even when every block above -inf is kept. |
 | `COLI_VK_DSV41_WOA` | tiled | deepseek_v41: `upstream` keeps `wo_a` on `chain_hgemv.comp`'s GEMV per row instead of `chain_hgemm.comp`. |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |
 | `COLI_VK_TIER_STREAM_SLOTS` | `64` | Staging slots (experts) for streaming, out of the tier's budget. |

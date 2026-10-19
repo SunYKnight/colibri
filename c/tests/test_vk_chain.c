@@ -2069,7 +2069,9 @@ static void test_ds_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int 
 
 /* chain_dsattn.comp (q, rows and out on quads): against the scalar kernel at every heads
  * per workgroup it takes (COLI_VK_DSV41_ATTN_HG), against chain_dsv4's
- * (COLI_VK_DSV41_ATTN=upstream), and a prompt cut in one-row frames gives its bits */
+ * (COLI_VK_DSV41_ATTN=upstream), and a prompt cut in one-row frames gives its bits; the
+ * default is 2 heads' bits below 8 rows, 8 heads' (fewer for fewer heads) from 8 rows
+ * and with COLI_VK_DSV41_ATTN_HG_ROWS=0 */
 static float *ds_attn_run(VkcBuf *qb, VkcBuf *wb, VkcBuf *cb, VkcBuf *lb, VkcBuf *sb, VkcBuf *ob, const VkcDsAttn *p,
                           size_t n, unsigned long long *coal) {
     VkcStats s0, s1; vkc_stats(&s0);
@@ -2111,6 +2113,10 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     double eu = 0;
     for (int s = 0; s < S; s++) { double r = relerr(upr + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > eu) eu = r; }
     const char *hgs[] = {"", "2", "4", "8", "16", "32"};
+    float *outs[6];
+    unsigned long long coals[6];
+    int h8 = 8;
+    while (h8 > 2 && h8 / 2 >= H) h8 /= 2;
     for (int k = 0; k < 6; k++) {
         if (*hgs[k]) setenv("COLI_VK_DSV41_ATTN_HG", hgs[k], 1);
         float *got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
@@ -2135,8 +2141,24 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
         printf("  dsattn S %d H %d hd %d cnt %d hg %s: rel err %.2e against the scalar kernel, %.2e against chain_dsv4's "
                "(%.2e); %s\n", S, H, hd, cnt, *hgs[k] ? hgs[k] : "default", e, ev, eu, coal ? "coalesced" : "chain_dsv4's");
         unsetenv("COLI_VK_DSV41_ATTN_HG");
-        free(got);
+        outs[k] = got; coals[k] = coal;
     }
+    /* below 8 rows the fewest heads the device's tile takes (2 with 16 rows of hd) */
+    int want = S < 8 ? 0 : h8;
+    for (int k = 1; k < 4; k++) if (!want && coals[k]) want = atoi(hgs[k]);
+    for (int k = 1; k < 6; k++)
+        if (atoi(hgs[k]) == want)
+            CHECK(!memcmp(outs[0], outs[k], no * 4), "dsattn S %d H %d: the default is not hg %s's bits", S, H, hgs[k]);
+    printf("  dsattn S %d H %d hd %d: the default is hg %d's bits\n", S, H, hd, want);
+    setenv("COLI_VK_DSV41_ATTN_HG_ROWS", "0", 1);
+    float *eight = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    unsetenv("COLI_VK_DSV41_ATTN_HG_ROWS");
+    for (int k = 1; k < 6; k++)
+        if (atoi(hgs[k]) == h8)
+            CHECK(!memcmp(eight, outs[k], no * 4), "dsattn S %d H %d: COLI_VK_DSV41_ATTN_HG_ROWS=0 is not hg %s's bits",
+                  S, H, hgs[k]);
+    free(eight);
+    for (int k = 0; k < 6; k++) free(outs[k]);
     vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
@@ -3014,6 +3036,9 @@ static void test_kvs(void) {
     test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* chain_dsattn: decode, the tiny model's heads */
     test_kvs_ds(3, 64, 512, 16, 200, 300, 0, 16, 64, 1); /* V4.1 Flash's 64 heads of 512 */
     test_kvs_ds(2, 3, 128, 8, 90, 2900, 0, 8, 32, 1);    /* a long list, heads past a workgroup's */
+    unsigned seed = rng;   /* the tests after this keep their data */
+    test_kvs_ds(9, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* staged a row at a time: the step's heads per workgroup */
+    rng = seed;
     unsetenv("COLI_VK_KV_PIN");
     test_kvs_steps();
     /* Cross 64K with only 512 device positions, starting from a canonical RAM
@@ -4607,6 +4632,17 @@ int main(int argc, char **argv) {
             test_ds_index(3, 500, 2, 16, 64, 32, 2, 3, 0);
             rng = rng_was;
         }
+        unsigned seed = rng;   /* the tests after these keep their data */
+        test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
+        test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
+        test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks), with and without the
+         * one-pass form; V4.1 Flash's indexer at decode */
+        test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);
+        setenv("COLI_VK_DSV41_CAND_ALL", "0", 1);
+        test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0);
+        unsetenv("COLI_VK_DSV41_CAND_ALL");
+        rng = seed;
         printf("dsv4 done\n");
         int in;
         for (in = 0; in < 2; in++) {

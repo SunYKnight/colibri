@@ -1203,7 +1203,7 @@ static int vkc_kv_ds_stage(VkcKvDs *a) {
                       a->q_off + s * a->q_row, a->q_row, a->sink_off,
                       VKC_KVS_DSFIN | VKC_KVS_DSCOLD | (a->v4 ? VKC_KVS_V4 : 0), a->scale,
                       ks->B, ks->ns, (int)((size_t)a->li * ks->tab_stride), t->nblk,
-                      a->o_off + s * a->o_row, a->o_row, 0};
+                      a->o_off + s * a->o_row, a->o_row, 0, a->S};
         ok = vkc_kvs_ds_cold(a->q, a->win, a->cmp, ks->cold_rows, a->out,
                              a->prm, ks->cold_list, ks->tab, &p);
         ks->staged_rows += n;
@@ -1220,7 +1220,8 @@ static int vkc_kv_ds(VkcKvDs *a) {
     ks->steps++;
     if (!vkc_kv_cold_upto(ks, a->li, a->n_cmp)) {
         VkcKvsDs p = {a->S, a->H, a->hd, a->cnt, a->l_off, a->l_row, a->nwin, a->w_off, 0, a->q_off, a->q_row, a->sink_off,
-                      VKC_KVS_DSFIN | (a->v4 ? VKC_KVS_V4 : 0), a->scale, ks->B, ks->ns, bt, nb, a->o_off, a->o_row, 0};
+                      VKC_KVS_DSFIN | (a->v4 ? VKC_KVS_V4 : 0), a->scale, ks->B, ks->ns, bt, nb, a->o_off, a->o_row, 0,
+                      0};
         return vkc_kvs_ds(a->q, a->win, a->cmp, a->out, a->prm, a->list, ks->tab, &p);
     }
     return vkc_kv_ds_stage(a);

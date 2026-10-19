@@ -36,7 +36,9 @@
 //   s: the best score of each block of `block` columns of the row's first `width`, the
 //   block holding column lens - 1 pinned (+inf), then min(topb, blocks) times the best
 //   block above -inf (the lower block on a tie), each kept whole: mask[s*mask_row + j] =
-//   1 for its columns, 0 elsewhere. Limit: 4096 blocks.
+//   1 for its columns, 0 elsewhere. Limit: 4096 blocks. v[9] != 0: when no more than
+//   min(topb, blocks) blocks are above -inf, every one of them is kept in one pass (the
+//   picks would take them all: the same mask).
 // mode 5, the top-k: one workgroup per row s: keep = min(topk, the scores above -inf);
 //   the keep largest, ties to the lower column (the CPU's selection), written as base + j
 //   to list[l_off + s*l_row + k], k < keep, in ascending column order (order 0) or by
@@ -296,14 +298,23 @@ void candidates() {
         for (int i = b * blk; i < (b + 1) * blk && i < width; i++) { float v = b0[sb + i]; if (v > top) top = v; }
         sm[b] = top;
     }
-    for (int i = tid; i < width; i += 256) i6[mb + i] = 0;
-    memoryBarrierBuffer();
     barrier();
     // C's (lens - 1) / block, which truncates toward zero
     int last = lens >= 1 ? (lens - 1) / blk : (blk == 1 ? -1 : 0);
     if (tid == 0 && last >= 0 && last < blocks) sm[last] = POS_INF;
     barrier();
     int wanted = min(topb, blocks);
+    if (p.v[9] != 0) {
+        uint nv = 0u;
+        for (int b = tid; b < blocks; b += 256) if (sm[b] > NEG_INF) nv++;
+        if (int(wsum(nv, tid)) <= wanted) {
+            for (int i = tid; i < width; i += 256) i6[mb + i] = sm[i / blk] > NEG_INF ? 1 : 0;
+            return;
+        }
+    }
+    for (int i = tid; i < width; i += 256) i6[mb + i] = 0;
+    memoryBarrierBuffer();
+    barrier();
     for (int pick = 0; pick < wanted; pick++) {
         // the best block above -inf, the lower one on a tie
         float bv = NEG_INF; int bi = -1;
