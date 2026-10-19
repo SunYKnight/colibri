@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: with the dense chain the head runs on the device during decode
+  (`COLI_VK_DSV41_HEAD`): after a 2358-token prompt its upload found the room
+  taken by the prompt's chunk scratch and it stayed on the CPU for the run, 0.1 s
+  of every token. A prompt's scratch now goes back after the prompt and the head
+  makes way before the next one. The router runs in each layer's device frame
+  (`COLI_VK_DSV41_ROUTER`) instead of a submission of its own per layer, the
+  pre-attention lookahead (`V41_LOOKAHEAD`) runs under the chain too, in a frame
+  of its own ahead of the attention's, and `V41_STATS` adds `[v41] decode:` and
+  `[v41] VRAM tier in decode:` lines.
 - deepseek_v41: the chain's sparse attention reads each listed kv row once per 8
   heads with whole-row loads through shared memory (`chain_dsattn.comp`, online
   softmax), and `wo_a` of a prompt runs tiled, each weight decoded once per 64

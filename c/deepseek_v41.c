@@ -3840,6 +3840,9 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
     free(uniq);
 }
 
+/* A decode step's routed experts (a one-row block of the backbone) and those the tier took:
+ * the turn line's share is the prompt's; decode is where the tier's size shows. */
+static uint64_t g_vkt_dec_routes, g_vkt_dec_dev;
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
  * history row and no EMAP mark, as on the CPU path) */
 static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, int layer, int topk, const float *xc,
@@ -3850,6 +3853,10 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
+    if (backbone && rows == 1) {
+        g_vkt_dec_routes += (uint64_t)draws;
+        for (int d = 0; d < draws; d++) g_vkt_dec_dev += taken[d];
+    }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
@@ -4197,8 +4204,10 @@ static float *lookahead_scratch(int dim) {
  * slots genuinely cannot all be live at once. */
 /* with_shared 0: the routed experts only (the dense chain runs the shared expert on the
  * device and adds it there, in the same place of the sum). */
+/* gate: the router's scores of the n rows when the caller has them (the dense chain's frame
+ * computed them on the device), else NULL. */
 static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int layer,
-                       int E, int topk, const float *x, int n, float *out, int with_shared) {
+                       int E, int topk, const float *x, int n, float *out, int with_shared, const float *gate) {
     Cfg *c = &m->c;
     int dim = c->dim;
     if (topk > MOE_TOPK_MAX) {
@@ -4210,7 +4219,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int *chosen = xmalloc((size_t)n * topk * sizeof(int), "routing");
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, x, dim, n);
+        if (gate) memcpy(scores, gate, (size_t)n * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, x, dim, n);
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < n; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
@@ -4235,7 +4245,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
-        { double pg = prof_t(rows); mvb_rows(scores, E, &l->gate_w, xc, dim, rows); prof_add(P_GATE, pg); }
+        if (gate) memcpy(scores, gate + (size_t)r0 * E, (size_t)rows * E * sizeof(float));
+        else { double pg = prof_t(rows); mvb_rows(scores, E, &l->gate_w, xc, dim, rows); prof_add(P_GATE, pg); }
         /* 384 exp/log per position ran on one thread: ~9 s of a 29k-token prefill. Rows are independent. */
         if (rows > 1) {
             #pragma omp parallel for schedule(static)
@@ -4337,7 +4348,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
     moe_run_at(m, &m->L[layer], &m->cache[layer], "layers", layer,
-               m->c.n_routed, m->c.n_activated, x, n, out, 1);
+               m->c.n_routed, m->c.n_activated, x, n, out, 1, NULL);
 }
 
 /* --------------------------------------------------------------- engram ---- */
@@ -5021,7 +5032,7 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
             rms_into(branch_in + (size_t)i * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
         }
         moe_run_at(m, l, &sp->cache[stage], "mtp", stage, c->spec_routed, c->spec_activated,
-                   branch_in, block, branch_out, 1);
+                   branch_in, block, branch_out, 1, NULL);
         for (int i = 0; i < block; i++)
             coli_hc_post(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
                          residual + (size_t)i * hc * dim, post + (size_t)i * hc,
@@ -5458,7 +5469,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         return;
     }
     /* the last block's FFN mix collapses the stream one final time */
-    for (int t = rows_out ? 0 : n - 1; t < n; t++) {
+    int t0 = rows_out ? 0 : n - 1;
+    for (int t = t0; t < n; t++) {
         const float *mix = pre_mix + (size_t)t * hc;
         for (int i = 0; i < dim; i++) {
             float sum = 0.0f;
@@ -5467,12 +5479,18 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             collapsed[i] = sum;
         }
         if (t == n - 1) trace("final", -1, collapsed, dim);
-        rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
-        /* Timed apart: the 129,280 x 5120 bf16 head reads 1.32 GB every token. */
-        double head0 = now_s();
-        mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
-        g_t_head += now_s() - head0;
+        rms_into(branch_in + (size_t)(t - t0) * dim, collapsed, m->norm.w, dim, c->norm_eps);
     }
+    /* Timed apart: the 129,280 x 5120 bf16 head reads 1.32 GB every token. */
+    double head0 = now_s();
+#ifdef COLI_VULKAN
+    int head_done = v41c_head(m, branch_in, n - t0, logits);
+#else
+    int head_done = 0;
+#endif
+    for (int t = t0; !head_done && t < n; t++)
+        mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in + (size_t)(t - t0) * dim);
+    g_t_head += now_s() - head0;
     trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
     {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
         static FILE *dump; static int dump_init;
@@ -6910,6 +6928,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         uint64_t prefill_bytes = m->expert_bytes - ebytes0;
         double prefill_disk = m->t_disk - disk0;
         double prefill_expert = m->t_expert - expert0, prefill_wall = now_s() - turn_started;
+        double prefill_attn = m->t_attn - attn0, prefill_engram = m->t_engram - engram0, prefill_head = g_t_head;
+        uint64_t prefill_miss = m->miss - miss0, prefill_fwd = m->forwards;
+#ifdef COLI_VULKAN
+        uint64_t dec_routes0 = g_vkt_dec_routes, dec_dev0 = g_vkt_dec_dev;
+#endif
 
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
         char piece[512];
@@ -7053,6 +7076,24 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             fprintf(stderr, "[v41] time: %.2fs wall | disk %.2f | expert matmul %.2f | "
                             "attention %.2f | head %.2f | engram %.2f | other %.2f\n",
                     turn_wall, t_dk, t_ex, t_at, t_hd, t_en, turn_wall - t_dk - t_ex - t_at - t_hd - t_en);
+            /* The steps after the prompt alone (each sum less what it held when the prompt ended): the
+             * turn's line is mostly the prompt's on a long one. Under the dense chain `attention` is
+             * the wait for a layer's device frame, its projections and mHC included. */
+            uint64_t dec_fwd = m->forwards - prefill_fwd;
+            double d_wall = turn_wall - prefill_wall, d_dk = t_dk - prefill_disk, d_ex = t_ex - prefill_expert;
+            double d_at = t_at - prefill_attn, d_hd = t_hd - prefill_head, d_en = t_en - prefill_engram;
+            if (dec_fwd)
+                fprintf(stderr, "[v41] decode: %llu forwards in %.2fs (%.1f ms each) | disk %.2f | expert matmul %.2f | "
+                                "attention %.2f | head %.2f | engram %.2f | other %.2f | %llu misses, %.1f MB\n",
+                        (unsigned long long)dec_fwd, d_wall, 1e3 * d_wall / (double)dec_fwd, d_dk, d_ex, d_at, d_hd, d_en,
+                        d_wall - d_dk - d_ex - d_at - d_hd - d_en, (unsigned long long)(m->miss - miss0 - prefill_miss),
+                        (double)(turn_bytes - prefill_bytes) / 1e6);
+#ifdef COLI_VULKAN
+            if (g_vkt_dec_routes > dec_routes0)
+                fprintf(stderr, "[v41] VRAM tier in decode: %llu of %llu routes (%.1f%%)\n",
+                        (unsigned long long)(g_vkt_dec_dev - dec_dev0), (unsigned long long)(g_vkt_dec_routes - dec_routes0),
+                        100.0 * (double)(g_vkt_dec_dev - dec_dev0) / (double)(g_vkt_dec_routes - dec_routes0));
+#endif
             if (v41_prof()) {
                 fprintf(stderr, "[v41] decode profile:");
                 for (int r = 0; r < P_N; r++) { fprintf(stderr, " %s %.2f |", g_prof_name[r], g_prof[r]); g_prof[r] = 0; }

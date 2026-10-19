@@ -3406,6 +3406,17 @@ family_deepseek_chain() {
   CHAINMODE=2 v41_gate "chain deepseek_v41 prompts only, DSpark spec=2" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=2 -- 8 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 tier off" SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 beside the per-matrix trunk" SNAP=dsv41_long COLI_VK_DENSE=1 -- 8 dsv41_long/ref.json
+  # the head and the router through the chain (COLI_VK_DENSE=1 puts them on the device): a
+  # verify's rows and the decode steps; the per-matrix head and the host's router
+  # (COLI_VK_DSV41_HEAD=0, COLI_VK_DSV41_ROUTER=0); a device lost at the head's own frame,
+  # the run's last; decode without the lookahead's frame (V41_LOOKAHEAD=0)
+  v41_gate "chain deepseek_v41 the head on the device, DSpark spec=5" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 \
+    COLI_VK_DENSE=1 -- 8 dsv41_tiny/ref.json
+  grep -q "the head on the device for [1-9]" vk.log || { cat vk.log; fail "the head never ran on the device"; }
+  v41_gate "chain deepseek_v41 the per-matrix head and router" SNAP=dsv41_long COLI_VK_DENSE=1 COLI_VK_DSV41_HEAD=0 \
+    COLI_VK_DSV41_ROUTER=0 -- 8 dsv41_long/ref.json
+  FAULT_BACK=1 v41_gate "chain deepseek_v41 device lost at the head" SNAP=dsv41_long COLI_VK_DENSE=1 -- 8 dsv41_long/ref.json
+  v41_gate "chain deepseek_v41 no lookahead" SNAP=dsv41_long V41_LOOKAHEAD=0 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 tiled GEMM from 2 rows" SNAP=dsv41_long COLI_VK_GEMM_MIN_S=2 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 the per-row GEMV" SNAP=dsv41_tiny COLI_VK_CHAIN_GEMV=0 -- 8 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 V41_INDEX_OWNER=1" SNAP=dsv41_long V41_INDEX_OWNER=1 -- 8 dsv41_long/ref.json
@@ -3435,6 +3446,14 @@ family_deepseek_chain() {
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1
   COLI_VK_CHAIN=2 $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 COLI_VK_CHAIN_ROWS=3
+  # the turn's decode lines (V41_STATS) and the lookahead's count under the chain; on a
+  # device capped below a prompt's scratch beside the head, the head given up for each
+  # prompt and back for its decode steps, the turns' tokens still the CPU's
+  CHAIN_SERVE_EXPECT='(?s)\[v41\] decode: .*\[v41\] VRAM tier in decode: .*\[v41\] lookahead: ' \
+    $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 V41_STATS=1
+  CHAIN_SERVE_EXPECT='the head on the device for [1-9][0-9]* forwards \([1-9][0-9]* uploads; given up [1-9]' \
+    $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 COLI_VK_DENSE=1 COLI_VK_DEVICE_CAP_MB=40 \
+    COLI_VK_TIER_RESERVE_GB=0.001
   $PY tests/vulkan_chain_v41_image.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 COLI_USAGE=$PWD/chain.usage \
     $PY -m unittest tests.test_dsv41_prefix_serve tests.test_dsv41_dspark_serve

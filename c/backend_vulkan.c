@@ -4043,6 +4043,15 @@ void coli_vk_tensor_free(ColiVkTensor *t) {
     }
     tensor_release(t);
 }
+/* vka_free keeps one empty block as a spare for the next upload: a large matrix freed to
+ * give its room to other buffers must not stay held there. */
+void coli_vk_weights_trim(void) {
+    VkWPool *P = &g_wpool;
+    pthread_mutex_lock(&P->mx);
+    for (int k = 0; k < P->p.nb; k++)
+        if (P->p.b[k].present && !P->p.b[k].live) pool_release_block(P, k);
+    pthread_mutex_unlock(&P->mx);
+}
 
 static VkWPool *pool_of(int which) {
     return which == 1 ? &g_tpool : which == 2 ? &g_wpool2 : which == 3 ? &g_tpool2 : which == 4 ? &g_xpool :

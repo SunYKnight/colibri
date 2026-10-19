@@ -183,6 +183,7 @@ int  coli_vk_attention_absorb_project(ColiVkTensor **kvb, const void *w, const f
  * reuses it). Safe from any thread; a free while async work is in flight on the
  * tensor's device takes effect when that work has been joined. */
 void   coli_vk_tensor_free(ColiVkTensor *t);
+void   coli_vk_weights_trim(void);   /* the weight pool's empty blocks back to the driver */
 size_t coli_vk_tensor_bytes(const ColiVkTensor *t);
 
 /* ---- weight memory -----------------------------------------------------------

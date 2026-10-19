@@ -97,6 +97,9 @@ typedef struct {
     int lo, d;                                 /* its layers start at lo, on device d (vkc_device) */
     int n;                                     /* the layers on the device: lo..lo+n-1 (a partial chain) */
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate mask and the index list, down */
+    VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
+    VkcBuf *lac, *lan, *lsc;                   /* the lookahead's collapse, norm and gate scores (v41c_look) */
+    VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
 } V41Chain;
 
 static V41Chain *g_v41c;
@@ -807,7 +810,8 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
              v41c_res(&ch->ekv, r * (size_t)D * (H + 1), VKC_DEV) && v41c_res(&ch->gs, r * c->moe_inter, VKC_DEV) &&
              v41c_res(&ch->us, r * c->moe_inter, VKC_DEV) && v41c_res(&ch->hs, r * c->moe_inter, VKC_DEV) &&
              v41c_res(&ch->ds, r * D, VKC_DEV) && v41c_res(&ch->h2d, r * D, VKC_DOWN) && v41c_res(&ch->mh, r * T * D, VKC_DOWN) &&
-             v41c_res(&ch->xd, r * HD, VKC_DOWN) && v41c_res(&ch->hpd, r * hr, VKC_DOWN) && v41c_res(&ch->routed, r * D, VKC_UP);
+             v41c_res(&ch->xd, r * HD, VKC_DOWN) && v41c_res(&ch->hpd, r * hr, VKC_DOWN) && v41c_res(&ch->routed, r * D, VKC_UP) &&
+             v41c_res(&ch->rsc, r * c->n_routed, VKC_DOWN);
     if (ok && ch->ks.on) {     /* the split: a chunk's new compressed rows, the two parts of an attention */
         size_t nc = r / (size_t)ch->rmin + 2;
         if (g_v41c_count >= 0)
@@ -820,6 +824,84 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
         if (!hrt) return 0;
         ch->host_routed = hrt; ch->rows = rows;
     }
+    return 1;
+}
+
+/* ---- the head on the device -------------------------------------------------------------
+ * The head is vocab x dim in bf16 (1.32 GB on V4.1 Flash) and every decode step reads all
+ * of it: on the host that is 0.1 s a token. Its device copy is vk_mul's entry. A prompt's
+ * chunk rows were sized from the free device memory before the head went up there, so the
+ * copy goes before a prompt whose scratch would not fit beside it (v41c_head_room), and a
+ * prompt's scratch goes once the prompt is through (v41c_trim): the copy comes back for the
+ * decode steps after it, and the next prompt keeps the room its chunk rows were sized for.
+ * COLI_VK_DSV41_HEAD=0: the per-matrix path as before (vk_mul, up at the first multiply
+ * when there is room, else the CPU for good). */
+static int v41c_head_on(void) {   /* the head goes where the per-matrix path would put it */
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_VK_DSV41_HEAD"); v = !(e && *e == '0'); }
+    return v && coli_vk_dense() && !g_v41_partial;
+}
+static int g_v41c_head_retry;                 /* room may have come back: try the upload again */
+static unsigned long long g_v41c_head_parks, g_v41c_head_ups, g_v41c_heads;
+/* A prompt chunk's scratch (rows at ctx) that the free device memory does not hold beside
+ * the head's copy: the copy goes, and the weight pool's spare block with it. */
+static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
+    VkEntry *e = m->head.w ? vk_find(m->head.w, 11, m->head.O, m->head.I) : NULL;
+    if (!v41c_head_on() || ch->d || !e || !e->t) return;
+    size_t wcap = ch->wcap;
+    g_v41c_count = 0; v41c_scratch(ch, m, rows, ctx); long long need = g_v41c_count;
+    g_v41c_count = -1; ch->wcap = wcap;
+    double used = 0, bud = 0;
+    if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + (double)((size_t)512 << 20)) return;
+    coli_vk_tensor_free(e->t); e->t = NULL;
+    coli_vk_weights_trim();
+    g_v41c_head_parks++;
+}
+/* A prompt's scratch back to the driver once the prompt is through (a decode step's is a few
+ * MB and is reserved again at its forward): the head's copy takes that room until the next
+ * prompt needs it. */
+static void v41c_trim(V41Chain *ch) {
+    if (!v41c_head_on() || ch->d) return;
+    VkcBuf **b[] = {&ch->xs, &ch->xn, &ch->mix, &ch->hpa, &ch->hpf, &ch->col, &ch->nrm, &ch->qa, &ch->qr, &ch->q, &ch->kv,
+                    &ch->heads, &ch->grp, &ch->br, &ch->craw, &ch->cscr, &ch->iq, &ch->ihw, &ch->isc, &ch->mask,
+                    &ch->list, &ch->cs, &ch->erows, &ch->ekv, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->h2d, &ch->mh,
+                    &ch->xd, &ch->hpd, &ch->routed, &ch->pull, &ch->cmd, &ch->ld, &ch->cnew, &ch->cdn, &ch->hx, &ch->lg,
+                    &ch->rsc};
+    for (size_t k = 0; k < sizeof b / sizeof *b; k++) { vkc_free(*b[k]); *b[k] = NULL; }
+    g_v41c_head_retry = 1;
+}
+/* The head for `rows` normed final rows x (packed) into logits on the device: chain_gemv's
+ * bf16 rows, a GEMV whatever the rows (a verify's rows get a decode step's bits). 0: not
+ * taken, the caller multiplies them as before. */
+static int v41c_head(Model *m, const float *x, int rows, float *logits) {
+    V41Chain *ch = g_v41c;
+    if (!v41c_head_on() || !g_vk_chain || !ch || !ch->ok || ch->failed || rows < 1 || rows > 16 || vkc_lost() ||
+        !m->head.w || g_trace) return 0;
+    const Cfg *c = &m->c;
+    VkEntry *e = vk_entry(m->head.w, 11, m->head.O, m->head.I);
+    if (!e) return 0;
+    if (!e->t) {
+        if (e->refused && !g_v41c_head_retry) return 0;
+        g_v41c_head_retry = 0;
+        v41_dho_host(m->head.w);
+        e->refused = !coli_vk_tensor_ensure(&e->t, m->head.w, NULL, 11, m->head.I, m->head.O, 0);
+        if (e->refused) return 0;
+        g_v41c_head_ups++;
+    }
+    if (!vkc_reserve(&ch->hx, (size_t)rows * c->dim * sizeof(float), VKC_DEV) ||
+        !vkc_reserve(&ch->lg, (size_t)rows * c->vocab * sizeof(float), VKC_DOWN)) return 0;
+    vkc_gemm_rows(0);
+    int ok = vkc_begin() && vkc_write(ch->hx, 0, x, (size_t)rows * c->dim * sizeof(float)) &&
+             vkc_matmul(e->t, ch->hx, 0, ch->lg, 0, rows) && vkc_submit(1);
+    vkc_gemm_rows(-1);
+    if (!ok) {   /* the CPU multiplies them; a lost device ends the chain at the next forward */
+        if (vkc_lost()) fprintf(stderr, "[VK] deepseek_v41 chain: the device was lost at the head; the CPU runs it, "
+                                        "and every layer from the next forward on\n");
+        else vkc_finish();
+        return 0;
+    }
+    memcpy(logits, vkc_ptr(ch->lg), (size_t)rows * c->vocab * sizeof(float));
+    g_v41c_heads++;
     return 1;
 }
 
@@ -843,6 +925,48 @@ static int v41c_post(V41Chain *ch, Model *m, VkcBuf *hp, int n) {
     VkcMhc po = {n, H, D, c->hc_iters, 0, HD, 0, D, 0, hr, 0, HD, 0, 0, c->norm_eps, c->hc_eps, 0.f};
     if (!vkc_mhc(VKC_MHC_POST, ch->xs, ch->br, hp, NULL, ch->xn, &po)) return 0;
     VkcBuf *t = ch->xs; ch->xs = ch->xn; ch->xn = t;
+    return 1;
+}
+/* The router in the layer's frame, its scores down beside the FFN input: moe_run_at reads
+ * them instead of running its own GEMV, a device round trip a layer with COLI_VK_DENSE.
+ * Where the per-matrix path would put the router on the device (COLI_VK_DENSE, a whole
+ * chain); COLI_VK_DSV41_ROUTER=0: the host's as before. */
+static ColiVkTensor *v41c_router(Model *m, int i) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_DSV41_ROUTER"); on = !(e && *e == '0'); }
+    return on && coli_vk_dense() && !g_v41_partial ? v41c_wb(&m->L[i].gate_w) : NULL;
+}
+/* The lookahead of a decode step (V41_LOOKAHEAD, forward_full's pre-attention guess): the
+ * router over the streams before the attention, collapsed with the attention site's own
+ * pre and normed as the FFN site will, in a frame of its own that ends here (*serial) and
+ * a new frame opened for the attention. The host reads the guess while the attention's
+ * frame runs and streams its experts from disk meanwhile (v41c_look_take). 1 taken, 0 not
+ * (no device copy of the router, no room: the frame goes on as before), -1 failed. */
+static int v41c_look(V41Chain *ch, Model *m, int i, unsigned long long *serial) {
+    Cfg *c = &m->c;
+    int H = c->hc_mult, D = c->dim, HD = H * D, nm = (2 + H) * H, hr = 2 * H + H * H;
+    ColiVkTensor *g = v41c_wb(&m->L[i].gate_w);
+    if (!g || !v41c_res(&ch->lac, D, VKC_DEV) || !v41c_res(&ch->lan, D, VKC_DEV) ||
+        !v41c_res(&ch->lsc, c->n_routed, VKC_DOWN)) return 0;
+    VkcMhc co = {1, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, 0, 0, c->norm_eps, c->hc_eps, 0.f};
+    if (!vkc_mhc(VKC_MHC_COLLAPSE, ch->xs, NULL, ch->hpa, NULL, ch->lac, &co) ||
+        !v41c_norm(ch, ch->lac, 0, D, ch->o_fn[i], ch->lan, 0, D, 1, D, c->norm_eps) ||
+        !vkc_matmul(g, ch->lan, 0, ch->lsc, 0, 1)) return -1;
+    if (!vkc_submit(0)) return -1;
+    *serial = vkc_serial();
+    return vkc_begin() ? 1 : -1;
+}
+/* The guess once its frame is through: layer i's experts as moe_gate picks them, the first
+ * V41_LOOKAHEAD_K of them read ahead (V41_LOOKAHEAD_PROBE alone only counts the hits). */
+static int v41c_look_take(V41Chain *ch, Model *m, int i, unsigned long long serial) {
+    Cfg *c = &m->c;
+    if (!vkc_wait_serial(serial)) return 0;
+    float *scores = xmalloc((size_t)c->n_routed * sizeof(float), "lookahead scores"), w[MOE_TOPK_MAX];
+    memcpy(scores, vkc_ptr(ch->lsc), (size_t)c->n_routed * sizeof(float));
+    moe_gate(m, &m->L[i], c->n_routed, c->n_activated, scores, g_lookahead[i], w);
+    free(scores);
+    g_lookahead_valid[i] = 1;
+    if (v41_lookahead()) expert_prefetch(m, i, g_lookahead[i], v41_lookahead_k(c->n_activated));
     return 1;
 }
 /* RoPE on interleaved pairs from this chunk's tables (ch->cs): nseg segments, per_row a row */
@@ -1090,6 +1214,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         pn += (size_t)(E / r - start / r) * ((ch->ks.on ? 0 : hd) + c->index_head_dim);   /* split: the rows came back per chunk */
         if (r > 1) { pn += (size_t)2 * r * hd; if (spec) { f.praw[i] = pn; pn += (size_t)2 * n * hd; } }
     }
+    if (!spec && n > 1) v41c_head_room(ch, m, rows, E);
     ok = ok && pc && v41c_scratch(ch, m, rows, E) && v41c_res(&ch->pull, pn, VKC_DOWN) && (!T || m->main_hidden) &&
          (!cand_out || v41c_res(&ch->cmd, (size_t)rows * ch->wcap, VKC_DOWN)) &&
          (list_out < 0 || v41c_res(&ch->ld, (size_t)rows * LR, VKC_DOWN));
@@ -1113,6 +1238,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         m->shared_topk_rows = n; m->shared_topk_width = list_w;
     }
     vkc_gemm_rows(spec ? 0 : -1);                          /* a verify's rows get a decode step's bits */
+    int look = n == 1 && !spec && (v41_lookahead() || v41_lookahead_probe());
     /* a prompt chunk's layer is seconds of device work in one frame: cut by its work */
     long long slice_was = vkc_slice(!spec && n > 1 ? v41c_slice() : 0);
     VkcStats st0; vkc_stats(&st0);
@@ -1216,11 +1342,16 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 ok = vkc_mhc(VKC_MHC_MEAN, ch->xs, NULL, NULL, NULL, ch->mh, &mean);
             }
             double ta = now_s(), pt = prof_t(nr);
-            ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
-                 v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
+            unsigned long long ls = 0;
+            int lk = 0;
+            ColiVkTensor *rt = v41c_router(m, i);
+            ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr);
+            if (ok && look && i < V41_MAX_LAYERS) { lk = v41c_look(ch, m, i, &ls); ok = lk >= 0; }   /* A1a */
+            ok = ok && v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
                  v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
-                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) &&
+                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
                  (!cand_out || i != cs || vkc_copy(ch->cmd, 0, ch->mask, 0, (size_t)nr * ch->wcap)) && vkc_submit(0);   /* A1 */
+            if (ok && lk > 0) ok = v41c_look_take(ch, m, i, ls);
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
             if (ok) vkt_stream_prefetch(i, nr);
@@ -1245,7 +1376,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             double t1 = now_s();
             pt = prof_t(nr);
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
-                       ch->host_routed, 0);
+                       ch->host_routed, 0, rt ? (const float *)vkc_ptr(ch->rsc) : NULL);
             prof_add(P_MOE, pt);
             memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
@@ -1357,6 +1488,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                         "%.2f s\n", nmc, n, rows, st1.frames - st0.frames, st1.slices - st0.slices, v41c_slice(),
                 vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0);
     }
+    if (!spec && n > 1) v41c_trim(ch);
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
@@ -1423,6 +1555,9 @@ static void v41c_report(void) {
                         "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
                 st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms);
+        if (!d && (g_v41c_heads || g_v41c_head_parks))
+            fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
+                            "for a prompt's scratch)\n", v41c_name(ch), g_v41c_heads, g_v41c_head_ups, g_v41c_head_parks);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);
