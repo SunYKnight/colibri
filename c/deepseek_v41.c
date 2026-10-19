@@ -6280,6 +6280,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                    m->t_engram - engram0, (unsigned long long)(m->forwards - forwards0));
 #ifdef COLI_VULKAN
         if (vkt_ready()) { vkt_report("turn", turn_hits, turn_miss); vk_tier_save(); }
+        v41c_turn();     /* the dense chain's decode steps this turn: their longest submission */
         v41c_report();   /* the dense chain's line, when it ran */
 #endif
         serve_hits(m);
@@ -6679,6 +6680,7 @@ int main(int argc, char **argv) {
     }
     vk_report();
 #ifdef COLI_VULKAN
+    v41c_turn();
     vkt_report("run", m.hits, m.miss);
     vk_tier_save();
 #endif
