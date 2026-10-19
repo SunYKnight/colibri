@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the head's device copy is checked after its upload (the free
+  device memory it took, its first GEMV's speed) and made again when it landed
+  outside VRAM (`COLI_VK_DSV41_HEAD_RETRY`): after a 2358-token prompt it ran at
+  92 ms a token, PCIe speed, against 3 ms after a 250-token one. Between prompts
+  the tier's 64 staging slots go and their room holds more resident experts for
+  decode (`COLI_VK_TIER_LEND`); the next prompt takes it back.
 - deepseek_v41: a decode step's indexer scores spread each row's keys over
   workgroups (`chain_dsv4.comp` mode 10, mode 3's bits; one workgroup a row had
   the `dsa` profile at 175 ms a token at 2400 positions on a Radeon RX 6900 XT),
