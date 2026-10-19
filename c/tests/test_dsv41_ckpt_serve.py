@@ -1,0 +1,112 @@
+"""Prefix checkpoints on DeepSeek V4.1 (V41_PREFIX_CACHE): a restored prefix answers as a cold prefill.
+
+A checkpoint copies the whole state at a prompt boundary -- the window rings and their position maps, the
+compressed rows and index keys, the compressor's partial group, the engram history and which layer last
+published its index keys -- and a later prompt that starts with the same ids prefills only its tail from there.
+That tail is a resumed PREFILL, which is exact on this engine, so every reply here must equal the reply of an
+engine that read the whole prompt cold, byte for byte. Three ways to the same restore: the end of the previous
+prompt (turn end), the common prefix of two cold prompts, and the gateway's byte-offset hint on the first one.
+
+Runs against the tiny random-init fixture (tools/make_dsv41_tiny.py), whose tokenizer has one id per byte.
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prefix_serve_harness import ServeEngine  # noqa: E402
+
+HERE = Path(__file__).resolve().parent.parent
+ENGINE = HERE / ("deepseek_v41.exe" if sys.platform == "win32" else "deepseek_v41")
+FIXTURE = Path(os.environ.get("DSV41_TINY", HERE / "dsv41_tiny"))
+
+SYSTEM = bytes((i * 7 + 3) % 80 + 40 for i in range(100))   # 100 ASCII ids, above V41_CKPT_MIN=64
+
+
+def spawn(**env):
+    base = {"SNAP": str(FIXTURE), "SERVE": "1", "CTX": "512", "OMP_NUM_THREADS": "2",
+            "V41_DSPARK": "0", "COLI_KV_PREFIX": "0", "V41_CKPT_MIN": "64", "V41_PREFIX_LOG": "1"}
+    base.update(env)
+    return ServeEngine(ENGINE, ["8"], base, log_prefix=False)
+
+
+def finish(engine):
+    """ServeEngine.close, and the pipes with it."""
+    log = engine.close()
+    engine.p.stdout.close()
+    engine.p.stderr.close()
+    return log
+
+
+def ask_hinted(engine, rid, prompt, prefix_bytes, max_tok):
+    """ServeEngine.ask with the gateway's prefix hint: no extension payload (0), then the boundary in bytes."""
+    header = f"SUBMIT {rid} 0 {len(prompt)} {max_tok} 0 1 0 {prefix_bytes}\n".encode()
+    engine.p.stdin.write(header + prompt + b"\n")
+    engine.p.stdin.flush()
+    chunks = []
+    while True:
+        text = engine.p.stdout.readline().decode("latin-1").rstrip("\n")
+        kind = text.split(" ", 1)[0]
+        if kind == "DATA":
+            chunks.append(engine.p.stdout.read(int(text.split()[2])))
+            engine.p.stdout.readline()
+        elif kind == "DONE":
+            return b"".join(chunks)
+        elif kind == "ERROR" or not text:
+            raise RuntimeError(f"engine error: {text}")
+
+
+def cold(prompt, max_tok=6):
+    engine = spawn(V41_PREFIX_CACHE="0")
+    try:
+        return engine.ask("cold", prompt, max_tok=max_tok)
+    finally:
+        finish(engine)
+
+
+@unittest.skipUnless(ENGINE.exists() and (FIXTURE / "model.safetensors").exists(),
+                     "built V4.1 engine and tiny fixture required")
+class Dsv41CheckpointServeTest(unittest.TestCase):
+    def test_turn_end_restore_matches_a_cold_prefill(self):
+        first = SYSTEM + b" question one"
+        engine = spawn()
+        reply = engine.ask("1", first, max_tok=6)
+        second = first + reply + b" question two"
+        warm = engine.ask("2", second, max_tok=6)
+        log = finish(engine)
+        self.assertIn(f"[PREFIX] restored {len(first)} of {len(second)} prompt tokens (turn end)", log)
+        self.assertEqual(warm, cold(second))
+
+    def test_common_prefix_of_two_cold_prompts_is_restored(self):
+        prompts = [SYSTEM + tail for tail in (b" alpha beta gamma", b" delta epsilon", b" zeta eta theta")]
+        engine = spawn(V41_CKPT_ROLL="0")
+        warm = [engine.ask(str(i), p, max_tok=6) for i, p in enumerate(prompts)]
+        log = finish(engine)
+        self.assertIn(f"[PREFIX] stored {len(SYSTEM) + 1} tokens", log)   # the shared " " is in the prefix
+        self.assertIn(f"[PREFIX] restored {len(SYSTEM) + 1} of {len(prompts[2])} prompt tokens", log)
+        for p, got in zip(prompts, warm):
+            self.assertEqual(got, cold(p))
+
+    def test_gateway_hint_captures_on_the_first_prompt(self):
+        prompts = [SYSTEM + b"|first tail here", SYSTEM + b"|second, longer tail"]
+        engine = spawn(V41_CKPT_ROLL="0")
+        warm = [ask_hinted(engine, str(i), p, len(SYSTEM), 6) for i, p in enumerate(prompts)]
+        log = finish(engine)
+        self.assertIn(f"[PREFIX] stored {len(SYSTEM)} tokens", log)
+        self.assertIn(f"[PREFIX] restored {len(SYSTEM)} of {len(prompts[1])} prompt tokens", log)
+        for p, got in zip(prompts, warm):
+            self.assertEqual(got, cold(p))
+
+    def test_off_switch_never_restores(self):
+        first = SYSTEM + b" question one"
+        engine = spawn(V41_PREFIX_CACHE="0")
+        reply = engine.ask("1", first, max_tok=6)
+        engine.ask("2", first + reply + b" more", max_tok=6)
+        log = finish(engine)
+        self.assertNotIn("[PREFIX] restored", log)
+        self.assertNotIn("[PREFIX] stored", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1267,17 +1267,22 @@ static void engram_hash(const Engram *e, int table, int pos, int64_t *out) {
     }
 }
 
-/* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
- * no n-gram spans it -- model.py passes ~image_mask as the engram's token_mask for the
- * same reason. */
-static void engram_push(Engram *e, const int *ids, int n, const uint8_t *image) {
-    if (e->history_len + n > e->history_cap) {
+/* The history grows lazily; a checkpoint restored into a process that has not run a forward yet still needs it. */
+static void engram_reserve(Engram *e, int need) {
+    if (need > e->history_cap) {
         int cap = e->history_cap ? e->history_cap : 1024;
-        while (cap < e->history_len + n) cap *= 2;
+        while (cap < need) cap *= 2;
         e->history = realloc(e->history, (size_t)cap * sizeof(int32_t));
         if (!e->history) { fprintf(stderr, "OOM growing the engram history\n"); exit(1); }
         e->history_cap = cap;
     }
+}
+
+/* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
+ * no n-gram spans it -- model.py passes ~image_mask as the engram's token_mask for the
+ * same reason. */
+static void engram_push(Engram *e, const int *ids, int n, const uint8_t *image) {
+    engram_reserve(e, e->history_len + n);
     for (int i = 0; i < n; i++) {
         int id = ids[i];
         int32_t compressed = ENGRAM_DEAD;
@@ -5670,6 +5675,10 @@ static const ColiServeWireProfile v41_wire = {
     .max_tokens = 1 << 20,
     .require_exact_lf = 1,
     .require_finite_sampling = 1,
+    /* The codec reads the prefix hint (field 9) only if field 8 is allowed; with no extension payload it must be 0. */
+    .allow_extension_bytes = 1,
+    .max_extension_bytes = 0,
+    .allow_prefix_hint = 1,
 };
 
 typedef struct { float p; int id; } SampleProb;
@@ -5972,6 +5981,202 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     return budget < room ? budget : room;
 }
 
+/* System-prefix checkpoint: clients re-render their replies, so strict-prefix reuse misses the unchanged prefix.
+ * Everything a position depends on is copied, because a partial restore gives wrong answers, not slow ones.
+ * V41_PREFIX_CACHE=0 disables; V41_CKPT_MIN: smallest boundary kept (default 512); V41_PREFIX_LOG=1 logs hits.
+ * One conversation's state per process: with KV_SLOTS > 1 the checkpoints stay off. */
+typedef struct {
+    int valid, len, published_layer;
+    int *ids;
+    float **window, **ckv, **ikey, **cstate_kv, **cstate_score;
+    int **window_pos;
+    int32_t *engram_history;
+    int engram_len, engram_cap;
+} V41Ckpt;
+
+static V41Ckpt g_ckpt;
+/* The state at the end of the last prompt: a client appends to its conversation, so the next prompt usually starts
+ * with the whole previous one and only the reply and the new message need a prefill. */
+static V41Ckpt g_roll;
+static int *g_ckpt_cold = NULL;      /* the previous cold prompt: its LCP is the boundary */
+static int g_ckpt_cold_len = 0;
+
+static int v41_prefix_cache(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_PREFIX_CACHE"); on = e ? (atoi(e) != 0) : 1; }
+    return on && g_v41_mux_slots == 1;
+}
+
+static int v41_prefix_log(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_PREFIX_LOG") ? 1 : 0;
+    return on;
+}
+
+/* V41_CKPT_ROLL (default 1): also keep the state at the end of the last prompt (g_roll). */
+static int v41_ckpt_roll(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_CKPT_ROLL") ? atoi(getenv("V41_CKPT_ROLL")) != 0 : 1;
+    return on && v41_prefix_cache();
+}
+
+static int v41_ckpt_min(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_CKPT_MIN");
+        n = e ? atoi(e) : 512;
+        if (n < 64) n = 64;
+    }
+    return n;
+}
+
+/* Allocates once from the config so stores are memcpys; returns 0 when unaffordable, which disables the feature. */
+static int v41_ckpt_alloc(Model *m, V41Ckpt *k) {
+    Cfg *c = &m->c;
+    if (k->window) return 1;
+    int n = c->n_layers, hd = c->head_dim;
+    k->ids = calloc((size_t)c->max_positions, sizeof(int));
+    k->engram_history = calloc((size_t)c->max_positions, sizeof(int32_t));
+    k->engram_cap = c->max_positions;
+    k->window = calloc((size_t)n, sizeof(float *));
+    k->window_pos = calloc((size_t)n, sizeof(int *));
+    k->ckv = calloc((size_t)n, sizeof(float *));
+    k->ikey = calloc((size_t)n, sizeof(float *));
+    k->cstate_kv = calloc((size_t)n, sizeof(float *));
+    k->cstate_score = calloc((size_t)n, sizeof(float *));
+    if (!k->ids || !k->engram_history || !k->window || !k->window_pos ||
+        !k->ckv || !k->ikey || !k->cstate_kv || !k->cstate_score) return 0;
+    for (int i = 0; i < n; i++) {
+        int ratio = c->compress_ratio[i];
+        k->window[i] = calloc((size_t)c->window * hd, sizeof(float));
+        k->window_pos[i] = calloc((size_t)c->window, sizeof(int));
+        if (!k->window[i] || !k->window_pos[i]) return 0;
+        if (!c->kv_source[i]) continue;
+        int slots = c->max_positions / (ratio > 0 ? ratio : 1);
+        k->ckv[i] = calloc((size_t)slots * hd, sizeof(float));
+        k->ikey[i] = calloc((size_t)slots * c->index_head_dim, sizeof(float));
+        if (!k->ckv[i] || !k->ikey[i]) return 0;
+        if (ratio <= 1) continue;
+        k->cstate_kv[i] = calloc((size_t)ratio * hd, sizeof(float));
+        k->cstate_score[i] = calloc((size_t)ratio * hd, sizeof(float));
+        if (!k->cstate_kv[i] || !k->cstate_score[i]) return 0;
+    }
+    return 1;
+}
+
+static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
+    Cfg *c = &m->c;
+    if (!v41_prefix_cache() || len <= 0 || len > c->max_positions) return;
+    if (!v41_ckpt_alloc(m, k)) return;
+    int hd = c->head_dim;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *l = &m->L[i];
+        memcpy(k->window[i], l->window, (size_t)c->window * hd * sizeof(float));
+        memcpy(k->window_pos[i], l->window_pos, (size_t)c->window * sizeof(int));
+        if (!c->kv_source[i]) continue;
+        int ratio = c->compress_ratio[i];
+        size_t rows = kv_rows(c, ratio, len);
+        memcpy(k->ckv[i], l->ckv, rows * hd * sizeof(float));
+        memcpy(k->ikey[i], l->ikey, rows * c->index_head_dim * sizeof(float));
+        if (ratio <= 1) continue;
+        memcpy(k->cstate_kv[i], l->cstate_kv, (size_t)ratio * hd * sizeof(float));
+        memcpy(k->cstate_score[i], l->cstate_score, (size_t)ratio * hd * sizeof(float));
+    }
+    memcpy(k->ids, ids, (size_t)len * sizeof(int));
+    k->engram_len = m->engram.history_len;
+    if (k->engram_len > k->engram_cap) k->engram_len = k->engram_cap;
+    if (m->engram.history && k->engram_len > 0)
+        memcpy(k->engram_history, m->engram.history,
+               (size_t)k->engram_len * sizeof(int32_t));
+    /* Keep the layer index, not the pointer into its ikey; -1 means nothing published. */
+    k->published_layer = m->published_index_k ? m->published_index_layer : -1;
+    k->len = len;
+    k->valid = 1;
+    if (v41_prefix_log()) fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len, k == &g_roll ? " (turn end)" : "");
+}
+
+/* Restore the snapshot if the prompt starts with it; returns the positions to skip, 0 to prefill from scratch. */
+static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
+    Cfg *c = &m->c;
+    if (!v41_prefix_cache() || !k->valid || k->len <= 0) return 0;
+    if (k->len >= n) return 0;                 /* nothing left to feed */
+    if (memcmp(k->ids, ids, (size_t)k->len * sizeof(int)) != 0) return 0;
+    int hd = c->head_dim;
+    /* rows the live state wrote past the snapshot are zeroed, as model_reset leaves them */
+    int hw = m->kv_hw;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *l = &m->L[i];
+        memcpy(l->window, k->window[i], (size_t)c->window * hd * sizeof(float));
+        memcpy(l->window_pos, k->window_pos[i], (size_t)c->window * sizeof(int));
+        if (!c->kv_source[i]) continue;
+        int ratio = c->compress_ratio[i];
+        size_t rows = kv_rows(c, ratio, k->len), live = kv_rows(c, ratio, hw);
+        memcpy(l->ckv, k->ckv[i], rows * hd * sizeof(float));
+        memcpy(l->ikey, k->ikey[i], rows * c->index_head_dim * sizeof(float));
+        if (live > rows) {
+            memset(l->ckv + rows * hd, 0, (live - rows) * hd * sizeof(float));
+            memset(l->ikey + rows * c->index_head_dim, 0, (live - rows) * c->index_head_dim * sizeof(float));
+        }
+        if (ratio <= 1) continue;
+        memcpy(l->cstate_kv, k->cstate_kv[i], (size_t)ratio * hd * sizeof(float));
+        memcpy(l->cstate_score, k->cstate_score[i], (size_t)ratio * hd * sizeof(float));
+    }
+    if (k->engram_len > 0 && m->engram.active) {
+        engram_reserve(&m->engram, k->engram_len);
+        memcpy(m->engram.history, k->engram_history, (size_t)k->engram_len * sizeof(int32_t));
+    }
+    m->engram.history_len = k->engram_len;
+    m->published_index_k = k->published_layer >= 0
+                         ? m->L[k->published_layer].ikey : NULL;
+    m->published_index_layer = k->published_layer >= 0 ? k->published_layer : 0;
+    /* Clear the per-step index list, or layers before the first index source read rows of other positions. */
+    m->shared_topk_rows = m->shared_topk_width = 0;
+    m->pos = k->len;
+    m->kv_hw = k->len;
+#ifdef COLI_VULKAN
+    v41c_reset(m);   /* the device's mirrors describe the state this replaced */
+#endif
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp, ids, 0, k->len);
+    return k->len;
+}
+
+/* Boundary = longest common prefix with the previous cold prompt, where the fixed template ends; 0 if not worth it. */
+static int v41_ckpt_plan(Model *m, const int *ids, int n) {
+    if (!v41_prefix_cache()) return 0;
+    int at = 0;
+    if (g_ckpt_cold) {
+        int limit = g_ckpt_cold_len < n ? g_ckpt_cold_len : n;
+        while (at < limit && g_ckpt_cold[at] == ids[at]) at++;
+    }
+    if (!g_ckpt_cold) g_ckpt_cold = calloc((size_t)m->c.max_positions, sizeof(int));
+    if (g_ckpt_cold) {
+        memcpy(g_ckpt_cold, ids, (size_t)n * sizeof(int));
+        g_ckpt_cold_len = n;
+    }
+    if (at < v41_ckpt_min() || at >= n - 8) return 0;
+    if (g_ckpt.valid && g_ckpt.len == at &&
+        !memcmp(g_ckpt.ids, ids, (size_t)at * sizeof(int))) return 0;   /* already held */
+    return at;
+}
+
+/* Gateway hint lets the first cold prompt capture; the byte offset counts only if it tokenizes to an id prefix. */
+static int v41_ckpt_hint(Model *m, Tok *tokenizer, const char *payload, int prefix_bytes,
+                         const int *ids, int n) {
+    if (!v41_prefix_cache() || prefix_bytes <= 0 || n <= 0) return 0;
+    int cap = n + 16;
+    int *probe = calloc((size_t)cap, sizeof(int));
+    if (!probe) return 0;
+    int pn = tok_encode(tokenizer, payload, prefix_bytes, probe, cap);
+    int at = 0;
+    if (pn >= v41_ckpt_min() && pn < n - 8 && pn <= m->c.max_positions &&
+        !memcmp(probe, ids, (size_t)pn * sizeof(int))) at = pn;
+    free(probe);
+    if (at && g_ckpt.valid && g_ckpt.len == at &&
+        !memcmp(g_ckpt.ids, ids, (size_t)at * sizeof(int))) return 0;
+    return at;
+}
+
 /* When a request was accepted, and the counters then: DONE, PROF and the turn's
  * stderr report its share. */
 typedef struct {
@@ -6130,7 +6335,8 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         int ps = coli_pin_best(&g_pins, ids, n_prompt);
         while (ps >= 0) {
             ColiPin *k = &g_pins.slot[ps];
-            if (kv_prefix_holds(&m->kvp, k->ids, k->len)) {
+            /* Exact-length pins only: the window ring has overwritten the keys a rewind would read. */
+            if (k->len == m->kvp.len && kv_prefix_holds(&m->kvp, k->ids, k->len)) {
                 kv_prefix_clear(&m->kvp);
                 kv_prefix_record(&m->kvp, k->ids, 0, k->len);
                 reuse = k->len;
@@ -6154,11 +6360,28 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
                     kv_prefix_on() ? "" : " (off: set COLI_KV_PREFIX=1)");
         fflush(stderr);
     }
+    /* Pins restore nothing; when a client re-renders its reply only the checkpoints can skip a prefix: the
+     * previous prompt's end when this prompt extends it, else the system prefix. */
+    if (!reuse && n_prompt >= 1 && !(*pending_image)) {
+        int rolled = v41_ckpt_roll() ? v41_ckpt_restore(m, &g_roll, ids, n_prompt) : 0;
+        reuse = rolled ? rolled : v41_ckpt_restore(m, &g_ckpt, ids, n_prompt);
+        if (reuse && v41_prefix_log())
+            fprintf(stderr, "[PREFIX] restored %d of %d prompt tokens%s\n", reuse, n_prompt,
+                    rolled ? " (turn end)" : "");
+    }
+    int ckpt_at = 0;
     if (!reuse && getenv("COLI_PREFIX_LOG")) { g_v41_log_tok = tokenizer; kv_prefix_miss_log(&m->kvp, ids, n_prompt, v41_decode_one); }
     if (!reuse) {
         /* a short request keeps the conversation (v41_unpark): only the rows it reaches start over */
         int parked = lone && !(*pending_image) ? v41_park(m, n_prompt, cmd->max_tokens) : 0;
         model_reset_rows(m, parked ? parked : -1);
+        if (n_prompt >= 1 && !(*pending_image)) {
+            /* plan() also records this prompt, so it always runs; the hint covers a first turn. */
+            ckpt_at = v41_ckpt_plan(m, ids, n_prompt);
+            if (!ckpt_at)
+                ckpt_at = v41_ckpt_hint(m, tokenizer, (const char *)cmd->payload, cmd->prefix_bytes,
+                                        ids, n_prompt);
+        }
     }
     coli_serve_write_accept(stdout, cmd->id, n_prompt);
     float *aligned = NULL;
@@ -6191,12 +6414,24 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         }
     }
     free((*pending_image)); (*pending_image) = NULL;
+    /* a served prompt's STOP or CANCEL between two layers (prompt_break.h), for a lone conversation */
+    ColiPromptBreak brk = { .poll = v41_prompt_poll, .id = cmd->id };
+    /* A capture prefills up to the boundary, copies the state there, then feeds the tail. */
+    if (ckpt_at > reuse && image_at < 0) {
+        if (lone) g_coli_prompt_break = &brk;
+        forward_chunked(m, ids + reuse, ckpt_at - reuse, logits);
+        g_coli_prompt_break = NULL;
+        if (!brk.control) {
+            v41_ckpt_store(m, &g_ckpt, ids, ckpt_at);
+            reuse = ckpt_at;
+        }
+    }
     /* `reuse` is the ABSOLUTE position of the first fresh token: every cache
      * here is position-indexed, so this has to be the real offset. */
     int nfresh = n_prompt - reuse;
     float *all = NULL;
     int echoed = 0;   /* il prefill l'ha gia fatto il ramo della lettura */
-    if (cmd->logprobs > 0 && nfresh > 0 && !(*pending_image)) {
+    if (!brk.control && cmd->logprobs > 0 && nfresh > 0 && !(*pending_image)) {
         all = (float *)malloc((size_t)nfresh * (size_t)c->vocab * sizeof(float));
         if (all) {
             /* un prefill normale (spec_batch=0) che tiene tutte le righe */
@@ -6216,12 +6451,13 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
             echoed = 1;
         }
     }
-    ColiPromptBreak brk = { .poll = v41_prompt_poll, .id = cmd->id };
-    if (!echoed) {
+    if (!echoed && !brk.control) {
         if (lone) g_coli_prompt_break = &brk;
-        if (!aligned && image_at < 0)
+        if (!aligned && image_at < 0) {
             forward_chunked(m, ids + reuse, n_prompt - reuse, logits);
-        else
+            if (!brk.control && v41_ckpt_roll() && n_prompt >= v41_ckpt_min())
+                v41_ckpt_store(m, &g_roll, ids, n_prompt);
+        } else
             forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
                                image_at, image_h, image_w, image_mask);
         g_coli_prompt_break = NULL;

@@ -7440,6 +7440,12 @@ class Engine:
                       default=0)
             if cut > 0:
                 prefix_field = f" {len(xpayload)} {len(prompt[:cut].encode('utf-8'))}"
+        elif ARCH == "deepseek_v41":
+            # Tool schemas sit in the system turn, so on an agent client this stable boundary is most of the prompt.
+            cut = min((i for i in (prompt.find(DSV41_USER), prompt.find(DSV41_ASSISTANT))
+                       if i > 0), default=0)
+            if cut > 0:
+                prefix_field = f" {len(xpayload)} {len(prompt[:cut].encode('utf-8'))}"
         # Chiavi di estensione (decode_batch.h): logprobs=k accende la lettura
         # del prefill, pin=1 fotografa lo stato a fine prompt. Una richiesta
         # che non le manda produce un header identico a prima, byte per byte.
