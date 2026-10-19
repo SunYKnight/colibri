@@ -3,6 +3,16 @@
 All notable changes to colibrì are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+- deepseek_v41: a prompt's dense-chain frames are cut by their work
+  (`COLI_VK_CHAIN_SLICE`, 2^35 weighted multiply-adds) and the tier's streaming
+  sub-batches too (`COLI_VK_TIER_SLICE`): a 2358-row prompt reset a Radeon RX
+  6900 XT (amdgpu's job timeout is 2 s). The logits are the uncut chain's bit for
+  bit; each prompt logs its submissions and the longest frame on the device.
+- deepseek_v41: the CPU attention reads each kv row once per run of heads
+  (bit-identical), and `V41_PROF=1` prints a decode profile per turn.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE

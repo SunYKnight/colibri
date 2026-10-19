@@ -97,6 +97,21 @@ int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);
+/* Prompt frames cut by their work. While an engine sets a budget (vkc_slice, weighted
+ * multiply-adds; 0, the default, never cuts), vkc_matmul, vkc_mla_hgemv, vkc_dsv4_attn,
+ * vkc_dsv4_score and vkc_kvs_ds count the work they record into the open frame and, when
+ * the next rows would pass the budget, submit the frame (not waited for) and record those
+ * rows in a new one, whose first barrier orders it after the last: no single submission
+ * of a big prompt chunk runs for seconds (amdgpu resets a job after its lockup_timeout,
+ * 2 s by default on current kernels, for every queue; Windows' TDR after 2 s). A multiply-
+ * add counts 1 in a tiled GEMM, 4 in a GEMV (every weight decoded again for each row) and 8
+ * in chain_dsv4's attention and indexer scores (each lane reads a listed row of its own). A
+ * sliced op keeps the kernel its whole row count chose: no row's arithmetic changes.
+ * Returns the previous budget. */
+long long vkc_slice(long long budget);
+/* The longest frame's span on the device in ms (timestamps at its start and end), since the
+ * last call with reset; 0 when the queue has no timestamps. */
+double vkc_frame_peak(int reset);
 
 /* chain_norm.comp */
 typedef struct { int nseg, D, per_row, x_off, x_row, x_seg, y_off, y_row, y_seg, w_off, w_mod, flags; float eps, post; } VkcNorm;
@@ -146,8 +161,8 @@ long long vkc_attn_slice_budget(void);   /* COLI_VK_ATTN_SLICE below: rows x pos
 /* The attention ops (vkc_attn, vkc_attn_w, vkc_mla_core, vkc_relattn) whose rows x positions
  * x heads x head dim pass COLI_VK_ATTN_SLICE (2^32; 0 = never) record their rows in slices,
  * each ending its frame (submitted, not waited for) and the next in a new one: no single
- * submission of a big prompt chunk runs for seconds (a driver resets a job past its
- * timeout: amdgpu 10 s, Windows 2 s). The rows' arithmetic does not change. */
+ * submission of a big prompt chunk runs for seconds (a driver resets a job past its timeout:
+ * amdgpu 2 s by default on current kernels, Windows 2 s). The rows' arithmetic does not change. */
 /* chain_dnconv.comp */
 typedef struct { int S, CD, CK, in_off, in_row, out_off, out_row, snap_row, order, w_off, ring_off, snap_off; } VkcDnConv;
 int  vkc_dnconv(VkcBuf *in, VkcBuf *w, VkcBuf *ring, VkcBuf *out, VkcBuf *snap, const VkcDnConv *p);
@@ -711,6 +726,9 @@ typedef struct {
     unsigned long long attn_flash;     /* attention calls through chain_attn_flash (matrix units) */
     unsigned long long attn_slices;    /* extra submissions that cut a long attention (COLI_VK_ATTN_SLICE) */
     unsigned long long tile_gemms;     /* prompt matmuls through chain_gemm.comp (matrix units) */
+    unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
+    unsigned long long frames_timed;   /* frames whose span the timestamps measured */
+    double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */
