@@ -740,27 +740,45 @@ static int v41c_setup_dev(Model *m, int d) {
     return 1;
 }
 static int v41c_setup(Model *m) { return v41c_setup_dev(m, 0); }
+/* The device memory kept spare beside the chain's plans (the frames' staging, the driver's
+ * own): 512 MiB, a quarter of a smaller budget (a capped test device). */
+static size_t v41c_spare(void) {
+    double used = 0, bud = 0;
+    size_t s = (size_t)512 << 20;
+    if (coli_vk_mem_budget(&used, &bud) && bud * 1e9 / 4 < (double)s) s = (size_t)(bud * 1e9 / 4);
+    return s;
+}
 
 /* The compressed rows of the kv_source layers, whole or split: planned when the whole
  * mirrors would grow (and at the first forward); once split, the split stays. ctx: the
- * positions the forward reaches. 0 = the device refused the split's rows. */
+ * positions the forward reaches. The whole mirrors fit when they do beside what else
+ * grows with them on the device: the index keys (always whole), a prompt chunk's
+ * scratch (its first size), the tier's streaming slots not made yet, and v41c_spare (the
+ * head's copy stays where it is: decode keeps it). Without that, the mirrors doubled at
+ * 65536 positions into memory the next chunk's scratch took, and the driver moved
+ * buffers out of VRAM: submissions of 20-30 ms took 200-570 ms on a Radeon RX 6900 XT.
+ * 0 = the device refused the split's rows. */
 static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
     Cfg *c = &m->c;
     if (!ch->nsl || ch->ks.on) return 1;
     int L = c->n_layers, hd = c->head_dim, tcap = 1, grow = !ch->planned;
-    size_t need = 0, held = 0;
+    size_t need = 0, held = 0, keys = 0;
     for (int i = 0; i < L; i++) {
         if (ch->sli[i] < 0) continue;
         int r = c->compress_ratio[i], host = c->max_positions / r, want = ctx / r > 0 ? ctx / r : 1, cap = ch->ccap[i];
         if (host > tcap) tcap = host;
         if (cap < want) { cap = 64; while (cap < want) cap *= 2; if (cap > host) cap = host; grow = 1; }
-        need += (size_t)cap * hd * sizeof(float); held += (size_t)ch->ccap[i] * hd * sizeof(float);
+        keys += (size_t)cap * c->index_head_dim * sizeof(float);
+        need += (size_t)cap * hd * sizeof(float);
+        held += (size_t)ch->ccap[i] * ((size_t)hd + (size_t)c->index_head_dim) * sizeof(float);
     }
     if (!grow) return 1;
     ch->planned = 1;
     /* a window of half the slots, the rest pinned by the indexer's picks; the forward's
      * chunks shrink to what the window takes (v41c_forward) */
-    if (vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need) != 2) return 1;
+    size_t beside = keys + (size_t)ch->rows0 * ch->row0 + vkt_stream_room() + v41c_spare();
+    long long net = (long long)held - (long long)beside;
+    if (vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, net, need) != 2) return 1;
     for (int i = 0; i < L; i++) {
         if (ch->sli[i] < 0) continue;
         vkc_free(ch->ckv[i]);
@@ -897,6 +915,11 @@ static int v41c_head_retries(void) {
     if (v < 0) { const char *e = getenv("COLI_VK_DSV41_HEAD_RETRY"); v = e && *e ? atoi(e) : 4; if (v < 0) v = 0; }
     return v;
 }
+/* the head's device copy, its bytes (0: none) */
+static size_t v41c_head_bytes(Model *m) {
+    VkEntry *e = m->head.w ? vk_find(m->head.w, 11, m->head.O, m->head.I) : NULL;
+    return v41c_head_on() && e && e->t ? (size_t)m->head.O * m->head.I * 2 : 0;
+}
 /* A prompt chunk's scratch (rows at ctx) that the free device memory does not hold beside
  * the head's copy: the copy goes, and the weight pool's spare block with it. The tier's
  * streaming slots count too: lent to residents after the last prompt (or not made yet),
@@ -934,6 +957,43 @@ static void v41c_trim(V41Chain *ch) {
     v41c_scratch_free(ch);
     g_v41c_head_retry = 1; g_v41c_head_tries = 0;
 }
+/* A prompt chunk's rows (at most `rows`) whose scratch the free device memory holds now,
+ * beside the tier's streaming slots not made yet and v41c_spare, the old scratch given back
+ * first. A driver hands out memory past its budget from system memory, read over PCIe,
+ * so a refusal does not come: the caches that grow with the context (the index keys and
+ * compressed rows, doubled at each power of two) come out of the chunk's rows instead. */
+static int v41c_rows_free(V41Chain *ch, Model *m, int rows, int ctx) {
+    double used = 0, bud = 0;
+    v41c_scratch_free(ch);
+    if (!coli_vk_mem_budget(&used, &bud)) return rows;
+    g_v41c_count = 0; v41c_scratch(ch, m, 1, ctx); long long b1 = g_v41c_count;
+    g_v41c_count = 0; v41c_scratch(ch, m, 2, ctx); long long b2 = g_v41c_count;
+    g_v41c_count = -1;
+    double per = (double)(b2 - b1), base = (double)(b1 - (b2 - b1));
+    double room = (bud - used) * 1e9 - (double)vkt_stream_room() - (double)v41c_spare() - base;
+    double fit = per > 0 ? room / per : rows;
+    return fit >= rows ? rows : fit < 1 ? 1 : (int)fit;
+}
+/* What the device holds after a prompt, as the driver counts it against its budget, and the
+ * chain's share: the KV mirrors (window rings, compressed rows, index keys, the compressor's
+ * groups), the prompt's scratch and the head's copy. */
+static void v41c_mem_report(V41Chain *ch, Model *m, int E) {
+    const Cfg *c = &m->c;
+    double used = 0, bud = 0, G = 1073741824.0;
+    size_t rows = 0, keys = 0, other = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        rows += vkc_bytes(ch->ckv[i]); keys += vkc_bytes(ch->ikey[i]);
+        other += vkc_bytes(ch->win[i]) + vkc_bytes(ch->ring[i]);
+    }
+    VkcStats st; vkc_stats(&st);
+    size_t kv = rows + keys + other, held = st.dev_bytes;
+    fprintf(stderr, "[VK] %s chain: device memory at %d positions: ", v41c_name(ch), E);
+    if (coli_vk_mem_budget(&used, &bud)) fprintf(stderr, "%.2f of the driver's %.2f GiB in use; ", used * 1e9 / G, bud * 1e9 / G);
+    fprintf(stderr, "the chain's buffers %.2f GiB (KV mirrors %.2f: compressed rows %.2f%s, index keys %.2f, rings %.2f; "
+                    "scratch and frames %.2f), the head %.2f GiB, the tier's slots to make %.2f GiB\n",
+            held / G, kv / G, rows / G, ch->ks.on ? " (split)" : "", keys / G, other / G,
+            (held > kv ? held - kv : 0) / G, v41c_head_bytes(m) / G, vkt_stream_room() / G);
+}
 /* The head for `rows` normed final rows x (packed) into logits on the device: chain_gemv's
  * bf16 rows, a GEMV whatever the rows (a verify's rows get a decode step's bits). 0: not
  * taken, the caller multiplies them as before. */
@@ -951,6 +1011,12 @@ static int v41c_head(Model *m, const float *x, int rows, float *logits) {
         double hb0 = (double)m->head.O * m->head.I * 2, u0 = 0, b0 = 0, u1 = 0, b1 = 0;
         int have = hb0 >= 256e6 && !coli_vk_device_shares_ram() && g_v41c_head_tries < v41c_head_retries() &&
                    coli_vk_mem_budget(&u0, &b0);
+        /* only into free memory beside the tier's streaming slots (lent to residents now, made
+         * again at the next prompt) and 256 MiB: past the driver's budget the copy, or what it
+         * displaced, would be read over PCIe; the CPU keeps the head until the next prompt */
+        double fu = 0, fb = 0;
+        if (hb0 >= 256e6 && !coli_vk_device_shares_ram() && coli_vk_mem_budget(&fu, &fb) &&
+            (fb - fu) * 1e9 < hb0 + (double)vkt_stream_room() + (double)((size_t)256 << 20)) { e->refused = 1; return 0; }
         e->refused = !coli_vk_tensor_ensure(&e->t, m->head.w, NULL, 11, m->head.I, m->head.O, 0);
         if (e->refused) return 0;
         g_v41c_head_ups++;
@@ -1328,11 +1394,12 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     }
     int head_kept = !spec && n > 1 && v41c_head_room(ch, m, rows, E);
     ok = ok && pc && (!T || m->main_hidden);
-    /* A chunk's scratch the device refuses (the caches grew past what its size was decided
-     * beside, a long context's index keys): all of it given back and a quarter of the rows
-     * tried (half could take the last of the room, the frames' staging needs some), down
-     * to one, before the CPU takes over (a verify stays one chunk). */
+    /* The chunk's rows the free device memory holds now (v41c_rows_free); a scratch the
+     * device still refuses: all of it given back and a quarter of the rows tried (half
+     * could take the last of the room, the frames' staging needs some), down to one,
+     * before the CPU takes over (a verify stays one chunk). */
     int fit = 0, asked = rows;
+    if (ok && !spec && n > 1) rows = v41c_rows_free(ch, m, rows, E);
     while (ok && !fit) {
         fit = v41c_scratch(ch, m, rows, E) && v41c_res(&ch->pull, pn, VKC_DOWN) &&
               (!cand_out || v41c_res(&ch->cmd, (size_t)rows * c->candidate_topk_blocks, VKC_DOWN)) &&
@@ -1342,7 +1409,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     }
     f.csB = rows * rd;   /* the compress rows follow the chunk's in ch->cs */
     if (ok && rows < asked)
-        fprintf(stderr, "[VK] %s chain: device memory for %d rows at %d positions refused; chunks of %d\n", nmc, asked, E, rows);
+        fprintf(stderr, "[VK] %s chain: the free device memory holds chunks of %d rows at %d positions, not %d\n", nmc, rows,
+                E, asked);
     if (!ok) {
         fprintf(stderr, "[VK] %s chain: device memory for %d rows at %d positions refused; the CPU runs the layers\n", nmc, rows, E);
         free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
@@ -1620,6 +1688,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                         "batch %.1f ms; %.2f s%s\n", nmc, n, start, E - 1, rows, st1.frames - st0.frames,
                 st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0,
                 head_kept ? "; the head's copy kept beside it" : "");
+        v41c_mem_report(ch, m, E);
     } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
         vkc_stats(&st1);
         if (!ch->dsteps) ch->dpos0 = start;

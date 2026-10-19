@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the chain keeps its device memory inside the driver's budget as
+  the context grows. The compressed rows and index keys double at each power of
+  two of positions; from 65536 on a Radeon RX 6900 XT they took memory the next
+  prompt chunk's scratch also took, the driver moved buffers to system memory,
+  and the longest submissions went from 28 to 540-570 ms (the tier's to 200-410).
+  The KV split now decides beside the index keys, a chunk's scratch, the tier's
+  streaming slots and a spare 512 MiB; each prompt's chunk rows come from the
+  free memory then; the head goes up only into free memory. Each prompt prints
+  `[VK] deepseek_v41 chain: device memory at N positions: ...` (the driver's use
+  and budget, the KV mirrors, the scratch, the head, the slots to make).
 - deepseek_v41: before a prompt the head's device copy stays only when the
   prompt's scratch and the tier's streaming slots fit beside it. The slots are
   lent to residents after a prompt (or not made before the first), so their 1.35
