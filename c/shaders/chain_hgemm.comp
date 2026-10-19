@@ -1,0 +1,114 @@
+#version 450
+// chain_hgemv.comp mode 0 for prompt rows, tiled (vk_chain.c: vkc_mla_hgemv with
+// VkcHgemv.tile; DeepSeek V4.1's grouped wo_a): y[s][h][o] = W[row o] . x[s][h][0..I),
+// row o = h*hstride + hoff + o, o < n (has_gate: times sigmoid(g[g_off + s*g_row +
+// h*n + o])). chain_hgemv runs a GEMV per row s, so every weight is fetched and decoded
+// once per row; here a workgroup owns 64 outputs x 64 rows of one head (z) and walks i
+// in steps of 32: the weights of the step decode once into shared memory (per-row and
+// group scales folded in) and meet the 64 rows staged beside them, as qmatmul_gemm.comp
+// does. Each thread sums 4 x 4 outputs, i in order. Formats as chain_hgemv's.
+// x[s][h][.] at x_off + s*x_row + h*x_seg, y[s][h][.] at y_off + s*y_row + h*y_seg;
+// x's offsets, strides and I multiples of 4.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) readonly buffer Sc { float sc[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer G { float g[]; };
+
+layout(push_constant) uniform P {
+    int mode, fmt, I, rowWords, gs;
+    int S, H, n, hstride, hoff;
+    int x_off, x_row, x_seg, y_off, y_row, y_seg;
+    int g_off, g_row, has_gate;
+} p;
+
+const int BM = 64, BN = 64, BK = 32, KQ = BK / 4 + 1;   // a quad of padding per row
+shared vec4 wsh[BM * KQ];
+shared vec4 xsh[BN * KQ];
+
+float i8(uint word, int lane) { return float(bitfieldExtract(int(word), lane * 8, 8)); }
+float i4(uint word, int lane) { return float(bitfieldExtract(word, lane * 4, 4)) - 8.0; }
+float mx4(uint word, int lane) {
+    uint nb = bitfieldExtract(word, lane * 4, 4);
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[nb & 7u];
+    return (nb & 8u) != 0u ? -v : v;
+}
+float e4m3(uint word, int lane) {
+    uint b = bitfieldExtract(word, lane * 8, 8);
+    if ((b & 0x7fu) == 0x7fu) return uintBitsToFloat(0x7fc00000u);
+    uint e = (b >> 3) & 0xfu, m = b & 7u;
+    float v = e == 0u ? float(m) * 0.001953125 : ldexp(1.0 + float(m) * 0.125, int(e) - 7);
+    return (b & 0x80u) != 0u ? -v : v;
+}
+// W[row][i], dequantized (chain_hgemv.comp's wv)
+float wv(int row, int i) {
+    uint rb = uint(row) * uint(p.rowWords);
+    int f = p.fmt;
+    if (f == 10) return uintBitsToFloat(w[rb + uint(i)]);
+    if (f == 11) { uint pk = w[rb + uint(i >> 1)]; return uintBitsToFloat((i & 1) != 0 ? (pk & 0xffff0000u) : (pk << 16)); }
+    if (f == 1) return i8(w[rb + uint(i >> 2)], i & 3) * sc[row];
+    if (f == 2) return i4(w[rb + uint(i >> 3)], i & 7) * sc[row];
+    int ng = (p.I + p.gs - 1) / max(p.gs, 1);
+    if (f == 4) return i4(w[rb + uint(i >> 3)], i & 7) * sc[row * ng + i / p.gs];
+    if (f == 7) return mx4(w[rb + uint(i >> 3)], i & 7) * sc[row * ng + i / p.gs];
+    if (f == 12) return e4m3(w[rb + uint(i >> 2)], i & 3) * sc[row * ng + i / p.gs];
+    if (f == 13) return i8(w[rb + uint(i >> 2)], i & 3) * sc[row * ng + i / p.gs];
+    int gi = i >> 6, j = i & 63, ng64 = (p.I + 63) >> 6;
+    uint blo = w[rb + uint(gi * 6 + (j >> 4))], bhi = w[rb + uint(gi * 6 + 4 + (j >> 5))];
+    uint u = ((blo >> uint((j & 15) * 2)) & 3u) | (((bhi >> uint(j & 31)) & 1u) << 2);
+    return float(int(u) - 4) * sc[row * ng64 + gi];
+}
+// W[row][i .. i+3], i a multiple of 4 below I: the byte formats from one word
+vec4 wq(int row, int i) {
+    int f = p.fmt;
+    if ((f == 1 || f == 12) && i + 3 < p.I) {
+        uint word = w[uint(row) * uint(p.rowWords) + uint(i >> 2)];
+        if (f == 1) return vec4(i8(word, 0), i8(word, 1), i8(word, 2), i8(word, 3)) * sc[row];
+        int ng = (p.I + p.gs - 1) / p.gs;
+        if (i / p.gs == (i + 3) / p.gs)   // one group's scale
+            return vec4(e4m3(word, 0), e4m3(word, 1), e4m3(word, 2), e4m3(word, 3)) * sc[row * ng + i / p.gs];
+    }
+    return vec4(wv(row, i), i + 1 < p.I ? wv(row, i + 1) : 0.0, i + 2 < p.I ? wv(row, i + 2) : 0.0,
+                i + 3 < p.I ? wv(row, i + 3) : 0.0);
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x), tm = tid & 15, tn = tid >> 4;
+    int o0 = int(gl_WorkGroupID.x) * BM, s0 = int(gl_WorkGroupID.y) * BN, h = int(gl_WorkGroupID.z);
+    int rbase = h * p.hstride + p.hoff, xb = p.x_off + h * p.x_seg;
+    float acc[4][4];
+    [[unroll]] for (int a = 0; a < 4; a++) [[unroll]] for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
+    for (int k0 = 0; k0 < p.I; k0 += BK) {
+        [[unroll]] for (int u = 0; u < 2; u++) {   // 64 rows x 8 quads of each tile
+            int qd = tid + 256 * u, r = qd >> 3, kq = qd & 7, i = k0 + 4 * kq;
+            int o = o0 + r, s = s0 + r;
+            wsh[r * KQ + kq] = o < p.n && i < p.I ? wq(rbase + o, i) : vec4(0.0);
+            xsh[r * KQ + kq] = s < p.S && i < p.I ? x4[(xb + s * p.x_row + i) >> 2] : vec4(0.0);
+        }
+        barrier();
+        [[unroll]] for (int kq = 0; kq < BK / 4; kq++) {
+            vec4 wa[4], xv[4];
+            [[unroll]] for (int a = 0; a < 4; a++) wa[a] = wsh[(tm + 16 * a) * KQ + kq];
+            [[unroll]] for (int b = 0; b < 4; b++) xv[b] = xsh[(tn + 16 * b) * KQ + kq];
+            [[unroll]] for (int a = 0; a < 4; a++) [[unroll]] for (int b = 0; b < 4; b++) acc[a][b] += dot(wa[a], xv[b]);
+        }
+        barrier();
+    }
+    [[unroll]] for (int b = 0; b < 4; b++) {
+        int s = s0 + tn + 16 * b;
+        if (s < p.S) {
+            [[unroll]] for (int a = 0; a < 4; a++) {
+                int o = o0 + tm + 16 * a;
+                if (o < p.n) {
+                    float t = acc[a][b];
+                    if (p.has_gate != 0) t *= 1.0 / (1.0 + exp(-g[p.g_off + s * p.g_row + h * p.n + o]));
+                    y[p.y_off + s * p.y_row + h * p.y_seg + o] = t;
+                }
+            }
+        }
+    }
+}

@@ -946,7 +946,7 @@ static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
     } else ok = vkc_dsv4_attn(ch->q, ch->win[i], r > 0 ? ch->ckv[c->index_owner[i]] : NULL, ch->list, ch->prm, ch->heads, &a);
     return ok &&
            v41c_rope(ch, m, ch->heads, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 1) &&
-           vkc_mla_hgemv(v41c_w8h(&l->wo_a), ch->heads, ch->grp, NULL, &g) &&
+           vkc_mla_hgemm(v41c_w8h(&l->wo_a), ch->heads, ch->grp, NULL, &g) &&
            vkc_matmul(v41c_w8(&l->wo_b), ch->grp, 0, ch->br, 0, nr);
 }
 
@@ -1419,9 +1419,10 @@ static void v41c_report(void) {
         VkcStats st; vkc_stats(&st);
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                         "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device, "
-                        "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms\n",
+                        "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
+                        "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);

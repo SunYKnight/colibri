@@ -2255,7 +2255,8 @@ static int mla_rowop(int mode, VkcBuf *x, VkcBuf *aux, VkcBuf *y, const VkcMlaRo
 int vkc_mla_rope(VkcBuf *x, VkcBuf *cs, VkcBuf *y, const VkcMlaRow *p) { KC.kind = PK_ROPE; return mla_rowop(1, x, cs, y, p); }
 int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p) { KC.kind = PK_NORM; return mla_rowop(2, x, prm, y, p); }
 
-int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+static VkPipeline hgemm_pipe(void);   /* chain_hgemm.comp, loaded with chain_dsv4's (below) */
+static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p, int tile) {
     KC.kind = PK_MLAW;
     ColiVkTensorInfo ti;
     if (!KC.mla_ok || !open_frame() || KC.lost || !vkc_tensor_info(t, &ti) || p->S < 1 || p->S > 65535 ||
@@ -2267,9 +2268,15 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
     struct { int mode, fmt, I, rowWords, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
              g_off, g_row, has_gate; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n, p->hstride, p->hoff,
              p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
+    /* the tiled form, decided for the whole op: its slices keep it, so no row's sums
+     * change; never for a verify's rows (vkc_gemm_rows(0)), which get a decode step's bits */
+    const char *woa = getenv("COLI_VK_DSV41_WOA");
+    VkPipeline hp = tile && !p->trans && p->S >= 8 && KC.gemm_rows != 0 && !(woa && !strcmp(woa, "upstream")) &&
+                    ti.I % 4 == 0 && p->x_off % 4 == 0 && p->x_row % 4 == 0 && p->x_seg % 4 == 0 ? hgemm_pipe()
+                                                                                                  : VK_NULL_HANDLE;
     int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;   /* mode 0: a subgroup a row, grid-stride */
     if (wg > 4096) wg = 4096;
-    double per = (double)p->H * p->n * ti.I * VKC_W_GEMV;
+    double per = (double)p->H * p->n * ti.I * (hp ? VKC_W_GEMM : VKC_W_GEMV);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
         if (n < 1) return 0;
@@ -2277,12 +2284,23 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
         pc.x_off = p->x_off + r0 * p->x_row; pc.y_off = p->y_off + r0 * p->y_row; pc.g_off = p->g_off + r0 * p->g_row;
         VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1),
                          B(pc.has_gate ? gate : NULL, 0)};
-        if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg, (uint32_t)n, 1))
+        if (hp) {   /* 64 outputs x 64 rows of a head per workgroup */
+            if (!record(hp, bd, 5, &pc, sizeof pc, (uint32_t)((p->n + 63) / 64), (uint32_t)((n + 63) / 64), (uint32_t)p->H))
+                return 0;
+            KC.st.hgemms++;
+        } else if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg,
+                           (uint32_t)n, 1))
             return 0;
         slice_used(per * n);
         r0 += n;
     }
     return 1;
+}
+int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+    return hgemv_run(t, x, y, gate, p, 0);
+}
+int vkc_mla_hgemm(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+    return hgemv_run(t, x, y, gate, p, 1);
 }
 
 #define VKC_DSA_GRID 32   /* positions (pools, columns) from which the indexers score on a grid */
@@ -3710,26 +3728,51 @@ void vkc_shutdown(void) {
 }
 
 /* ---- DeepSeek V4.1 Flash and DeepSeek V4 attention (chain_dsv4.comp) ------------------
- * Its own optional pipeline: without the shader only these ops decline. */
-static struct { VkShaderModule mod; VkPipeline pipe; } g_d4[2];
+ * Its own optional pipeline: without the shader only these ops decline. With it, two
+ * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
+ * memory) and chain_hgemm.comp (vkc_mla_hgemv's tiled form). */
+static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, hpipe; int ksz; } g_d4[2];
 #define D4 (g_d4[g_kd])
-static void dsv4_init(void) {
+/* a shader next to qmatmul.spv, or none without a message: the optional ones */
+static VkShaderModule opt_module(const char *file) {
     char path[1200];
     size_t pre = dir_prefix(KC.core.spv_path);
-    const char *file = "chain_dsv4.spv";
-    if (pre + strlen(file) + 1 >= sizeof path) return;
+    if (pre + strlen(file) + 1 >= sizeof path) return VK_NULL_HANDLE;
     memcpy(path, KC.core.spv_path, pre); strcpy(path + pre, file);
     FILE *f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) return VK_NULL_HANDLE;
     fclose(f);
-    if ((D4.mod = load_module(KC.core.spv_path, file))) D4.pipe = make_pipe(D4.mod, NULL);
+    return load_module(KC.core.spv_path, file);
+}
+static void dsv4_init(void) {
+    if (!(D4.mod = opt_module("chain_dsv4.spv")) || !(D4.pipe = make_pipe(D4.mod, NULL))) return;
+    /* chain_dsattn's clusters of 8 lanes need whole ones in a subgroup and a clustered add */
+    VkPhysicalDeviceSubgroupProperties sgp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp};
+    vkGetPhysicalDeviceProperties2((VkPhysicalDevice)KC.core.phys, &p2);
+    int sg = KC.core.pin_sg > 0 ? KC.core.pin_sg : (int)sgp.subgroupSize;
+    int ksz = (int)((p2.properties.limits.maxComputeSharedMemorySize - 1024) / 16);   /* its small arrays: 1 KiB */
+    if (ksz > 2064) ksz = 2064;                                                       /* 16 rows of 512 floats */
+    if ((sgp.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) && (sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        sg >= 8 && ksz >= 256 && (D4.amod = opt_module("chain_dsattn.spv"))) {
+        int32_t v = ksz;
+        VkSpecializationMapEntry me = {0, 0, 4};
+        VkSpecializationInfo si = {1, &me, 4, &v};
+        if ((D4.apipe = make_pipe(D4.amod, &si))) D4.ksz = ksz;
+    }
+    if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
 }
 static void dsv4_shutdown(void) {
-    if (D4.pipe) vkDestroyPipeline(KC.dev, D4.pipe, NULL);
-    if (D4.mod) vkDestroyShaderModule(KC.dev, D4.mod, NULL);
+    VkPipeline pp[3] = {D4.pipe, D4.apipe, D4.hpipe};
+    VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
+    for (int i = 0; i < 3; i++) {
+        if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
+        if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
+    }
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
+static VkPipeline hgemm_pipe(void) { return D4.hpipe; }
 
 /* the shader reads one block of 32 words: the mode, then the op's fields */
 typedef struct { int mode; int w[31]; } Dsv4PC;
@@ -3740,18 +3783,56 @@ static int dsv4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd
     KC.kind = kind;
     return record(D4.pipe, bd, nb, &pc, sizeof pc, gx, gy, 1);
 }
+/* chain_dsattn's heads per workgroup for H heads of hd, and the list entries per tile
+ * (*T), or 0: chain_dsv4's kernel. 8 heads (fewer when H is smaller) whatever S is, so
+ * the sums run in one order for any rows: slices, chunks and the split cache's rows
+ * give the same bits. COLI_VK_DSV41_ATTN=upstream keeps chain_dsv4's;
+ * COLI_VK_DSV41_ATTN_HG (2 to 32, a power of two) sets the heads (tests). */
+static int dsattn_pick(int H, int hd, int *T) {
+    const char *e = getenv("COLI_VK_DSV41_ATTN"), *g = getenv("COLI_VK_DSV41_ATTN_HG");
+    if (!D4.apipe || (e && !strcmp(e, "upstream")) || hd % 32 || hd > 512) return 0;
+    int hg = 8;
+    while (hg > 2 && hg / 2 >= H) hg /= 2;
+    if (g && *g) hg = atoi(g);
+    if (hg < 2 || hg > 32 || (hg & (hg - 1))) return 0;
+    int t = 16, hd4 = hd / 4;
+    while (t > 1 && t * (hd4 + 1) > D4.ksz) t /= 2;
+    if (32 / hg > t || (hg < 32 && hg * hd4 > D4.ksz)) return 0;   /* a cluster an entry; the heads' join */
+    *T = t;
+    return hg;
+}
+static int al4(int a, int b, int c, int d, int e, int f) { return !((a | b | c | d | e | f) & 3); }
+/* One chain_dsattn dispatch of S rows: the mode, then its fields in the shader's order */
+static int dsattn_rec(int mode, const VkcDsAttn *a, int hg, int T, int flags, int B, int bt_off, int nblk, VkcBind *bd) {
+    int v[22] = {mode, a->S, a->H, a->hd, a->cnt, a->l_off, a->l_row, a->nwin, a->w_off, a->c_off, a->q_off, a->q_row,
+                 a->o_off, a->o_row, a->sink_off, 0, hg, T, flags, B, bt_off, nblk};
+    memcpy(&v[15], &a->scale, sizeof(float));
+    KC.kind = PK_ATTN;
+    int ok = record(D4.apipe, bd, 8, v, sizeof v, (uint32_t)((a->H + hg - 1) / hg), (uint32_t)a->S, 1);
+    KC.st.ds_attn += ok;
+    return ok;
+}
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->cnt > 3072)
         return 0;
     if (p->cnt == 0) return 0;
-    double per = 2.0 * p->H * p->cnt * p->hd * VKC_W_LIST;   /* the scores and the value sum */
+    int T = 0, hg = !(p->flags & 1) && al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
+                    ? dsattn_pick(p->H, p->hd, &T) : 0;
+    /* the scores and the value sum; chain_dsattn reads the listed rows whole, as a GEMM */
+    double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
         if (n < 1) return 0;
         VkcDsAttn a = *p;
         a.S = n; a.l_off += r0 * p->l_row; a.q_off += r0 * p->q_row; a.o_off += r0 * p->o_row;
-        VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
-        if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
+        if (hg) {
+            VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1), B(NULL, 0),
+                             B(NULL, 0)};
+            if (!dsattn_rec(0, &a, hg, T, 0, 1, 0, 0, bd)) return 0;
+        } else {
+            VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
+            if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
+        }
         slice_used(per * n);
         r0 += n;
     }
@@ -3929,15 +4010,26 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
         ((p->flags & VKC_KVS_DSCOLD) && (!cold || !(p->flags & VKC_KVS_DSFIN))) ||
         ((p->flags & VKC_KVS_V4) && !(p->flags & VKC_KVS_DSFIN))) return 0;
     KC.kind = PK_ATTN;
-    double per = 2.0 * p->H * p->cnt * p->hd * VKC_W_LIST;
+    int T = 0, hg = (p->flags & VKC_KVS_DSFIN) && !(p->flags & VKC_KVS_V4) &&
+                    al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off) ? dsattn_pick(p->H, p->hd, &T) : 0;
+    double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
         if (n < 1) return 0;
-        struct { int mode; VkcKvsDs b; } pc = {4, *p};
-        pc.b.S = n; pc.b.l_off += r0 * p->l_row; pc.b.q_off += r0 * p->q_row; pc.b.o_off += r0 * p->o_row;
-        pc.b.st_off += r0 * p->H * 2;
-        VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(out, 1), B(prm, 0), B(list, 0), B(cold, 0), B(tab, 0)};
-        if (!record(pipe, bd, 8, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)n, 1)) return 0;
+        if (hg) {   /* vkc_dsv4_attn's kernel and order: its bits */
+            VkcDsAttn a = {n, p->H, p->hd, p->cnt, p->l_off + r0 * p->l_row, p->l_row, p->nwin, p->w_off, p->c_off,
+                           p->q_off + r0 * p->q_row, p->q_row, p->o_off + r0 * p->o_row, p->o_row, p->sink_off, 0, p->scale};
+            VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1),
+                             B(p->flags & VKC_KVS_DSCOLD ? cold : NULL, 0), B(tab, 0)};
+            if (!dsattn_rec(1, &a, hg, T, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd)) return 0;
+        } else {
+            struct { int mode; VkcKvsDs b; } pc = {4, *p};
+            pc.b.S = n; pc.b.l_off += r0 * p->l_row; pc.b.q_off += r0 * p->q_row; pc.b.o_off += r0 * p->o_row;
+            pc.b.st_off += r0 * p->H * 2;
+            VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(out, 1), B(prm, 0), B(list, 0), B(cold, 0),
+                             B(tab, 0)};
+            if (!record(pipe, bd, 8, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)n, 1)) return 0;
+        }
         slice_used(per * n);
         r0 += n;
     }
