@@ -384,6 +384,22 @@ static double now_s(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+/* V41_PROF=1: seconds per decode region (one position per step), printed with the turn's stats. "device
+ * layers" is the dense chain's attention frames at decode, waited for on the host. */
+enum { P_PROJ, P_COMP, P_IKEY, P_INDEX, P_ATTEND, P_OUT, P_ENGRAM, P_HC, P_LOOK, P_GATE, P_SHARED, P_MOE, P_DEV,
+       P_N };
+static const char *g_prof_name[P_N] = { "q/kv proj", "compressor", "index keys", "indexer", "attend", "out proj",
+                                        "engram", "hc", "lookahead", "router", "shared", "moe total",
+                                        "device layers" };
+static double g_prof[P_N];
+static int v41_prof(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_PROF") != NULL;
+    return on;
+}
+static inline double prof_t(int n) { return n == 1 && v41_prof() ? now_s() : 0.0; }
+static inline void prof_add(int region, double t0) { if (t0 > 0.0) g_prof[region] += now_s() - t0; }
+
 static void *xmalloc(size_t bytes, const char *what) {
     void *p = malloc(bytes ? bytes : 1);
     if (!p) { fprintf(stderr, "OOM allocating %s (%zu bytes)\n", what, bytes); exit(1); }
@@ -3345,12 +3361,14 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     /* One pass of each matrix for the whole block of positions, rather than one
      * pass per position: wq_b alone is 42 MB, and during prefill this is the
      * difference between reading it once and reading it once per prompt token. */
+    double pt = prof_t(n);
     mv8_rows(scratch, c->q_lora, &l->wq_a, x, dim, n);
     for (int t = 0; t < n; t++)
         rms_into(qr + (size_t)t * c->q_lora, scratch + (size_t)t * c->q_lora,
                  l->q_norm.w, c->q_lora, c->norm_eps);
     mv8_rows(q, nh * hd, &l->wq_b, qr, c->q_lora, n);
     mv8_rows(kv_raw, hd, &l->wkv, x, dim, n);
+    prof_add(P_PROJ, pt);
     for (int t = 0; t < n; t++) {
         for (int h = 0; h < nh; h++)
             rope_apply(q + (size_t)t * nh * hd + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 0);
@@ -3409,7 +3427,10 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             int room = n / (ratio ? ratio : 1) + 1;
             latent = xmalloc((size_t)room * hd * sizeof(float), "latents");
             latent_row = xmalloc((size_t)room * sizeof(int), "latent rows");
+            pt = prof_t(n);
             produced = compressor_run(m, layer, x, n, start_pos, latent, latent_row);
+            prof_add(P_COMP, pt);
+            pt = prof_t(n);
             if (produced) {
                 /* index keys first, from the un-rotated latent. A latent rotates at the
                  * FIRST position of the group it pools, which is its row times the
@@ -3428,8 +3449,10 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
                 m->published_index_k = l->ikey;
                 m->published_index_layer = layer;
             }
+            prof_add(P_IKEY, pt);
         }
         if (c->index_source[layer]) {
+            pt = prof_t(n);
             if (compress_len > 0 && index_topk > 0)
                 /* The offset is how many ROWS the window half occupies in the row space, not
                  * how many index columns it takes: during prefill the window half is
@@ -3440,6 +3463,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             else
                 for (int t = 0; t < n; t++)
                     for (int k = window_width; k < total_idx; k++) idx[(size_t)t * total_idx + k] = -1;
+            prof_add(P_INDEX, pt);
             /* publish for the layers between here and the next index source */
             if (m->shared_topk_rows != n || m->shared_topk_width != index_topk) {
                 free(m->shared_topk);
@@ -3497,19 +3521,34 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         }
         const int *row = idx + (size_t)t * total_idx;
         float *row_heads = heads + (size_t)(t % hblock) * nh * hd;
-        #pragma omp parallel for schedule(static)
-        for (int h = 0; h < nh; h++)
-            coli_sparse_attend_split(row_heads + (size_t)h * hd, q + (size_t)t * nh * hd + (size_t)h * hd,
-                                     window_kv, window_rows, comp_kv, row, total_idx, hd, l->attn_sink.w[h],
-                                     attn_scale, head_score + (size_t)h * total_idx);
+        pt = prof_t(n);
+        /* each thread takes a run of heads and reads every kv row once for all of them (MQA) */
+        #pragma omp parallel
+        {
+#ifdef _OPENMP
+            int nt = omp_get_num_threads(), id = omp_get_thread_num();
+#else
+            int nt = 1, id = 0;
+#endif
+            int h0 = (int)((int64_t)nh * id / nt), h1 = (int)((int64_t)nh * (id + 1) / nt);
+            if (h0 < h1)
+                coli_sparse_attend_heads(row_heads, q + (size_t)t * nh * hd, window_kv, window_rows, comp_kv,
+                                         row, total_idx, hd, l->attn_sink.w, attn_scale,
+                                         head_score + (size_t)h0 * total_idx, h0, h1);
+        }
         for (int h = 0; h < nh; h++)
             rope_apply(row_heads + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 1);
         /* The projection reads the heads and writes `out`; it touches no cached
          * state, so it waits until the block is full and then runs once for it. */
         if (t % hblock == hblock - 1 || t == n - 1) {
             int first = t - (t % hblock);
+            prof_add(P_ATTEND, pt);
+            pt = prof_t(n);
             attn_project_out_rows(m, l, heads, t - first + 1, out + (size_t)first * dim);
+            prof_add(P_OUT, pt);
+            pt = 0;
         }
+        prof_add(P_ATTEND, pt);
     }
     m->t_attn += now_s() - started;
     free(head_score); free(kv_raw);
@@ -3814,7 +3853,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
-    if (with_shared) shared_ffn_down(m, l, xc, rows, shared);
+    { double ps = prof_t(rows); if (with_shared) shared_ffn_down(m, l, xc, rows, shared); prof_add(P_SHARED, ps); }
     if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
@@ -4196,7 +4235,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
+        { double pg = prof_t(rows); mvb_rows(scores, E, &l->gate_w, xc, dim, rows); prof_add(P_GATE, pg); }
         /* 384 exp/log per position ran on one thread: ~9 s of a 29k-token prefill. Rows are independent. */
         if (rows > 1) {
             #pragma omp parallel for schedule(static)
@@ -4245,7 +4284,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
                 }
                 free(down);
             }
-            if (with_shared) shared_ffn_rows(m, l, xc, rows, outc);
+            { double ps = prof_t(rows); if (with_shared) shared_ffn_rows(m, l, xc, rows, outc); prof_add(P_SHARED, ps); }
             continue;
         }
 
@@ -4289,7 +4328,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         } else {
             moe_sum_row(outc, contrib, topk, dim);
         }
-        if (with_shared) shared_ffn_rows(m, l, xc, rows, outc);
+        { double ps = prof_t(rows); if (with_shared) shared_ffn_rows(m, l, xc, rows, outc); prof_add(P_SHARED, ps); }
         free(contrib);
         free(next); free(count); free(tail); free(head); free(uniq);
     }
@@ -5287,7 +5326,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
          * before this one wrote into (the window rings, the compressor, the index keys) */
         if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
+        double pt = prof_t(n);
         if (l->engram_index >= 0) engram_run(m, layer, h, n, start_pos);
+        prof_add(P_ENGRAM, pt);
         for (int k = 0; k < targets; k++) {
             if (c->spec_targets[k] != layer) continue;
             for (int t = 0; t < n; t++) {
@@ -5303,6 +5344,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 
         trace("stream", layer, (ahead ? residual : h) + (size_t)trace_row * hc * dim, hc * dim);
         if (!ahead) {
+            pt = prof_t(n);
             if (n > 1) {
                 /* the stream moves to `residual` by swapping buffers; a block's rows are GBs, copying them was not
                  * free */
@@ -5312,10 +5354,12 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             }
             hc_collapse_rows(m, &l->hc_attn_fn, l->hc_attn_t, &l->hc_attn_scale, &l->hc_attn_base,
                              n > 1 ? residual : h, pre_mix, &l->attn_norm, pre, post, comb, branch_in, n);
+            prof_add(P_HC, pt);
         }
         ahead = 0;
         /* Route collapse(h, pre) before attention to guess the experts early; the guess never alters the output. */
         if (n == 1 && (v41_lookahead_probe() || v41_lookahead()) && layer < V41_MAX_LAYERS) {
+            pt = prof_t(n);
             float *probe = lookahead_scratch(dim);
             const float *mix = pre;
             for (int i = 0; i < dim; i++) {
@@ -5333,6 +5377,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             /* Stream the guessed experts while attention runs. */
             if (v41_lookahead())
                 expert_prefetch(m, layer, g_lookahead[layer], v41_lookahead_k(c->n_activated));
+            prof_add(P_LOOK, pt);
         }
         trace("attn_in", layer, branch_in + (size_t)trace_row * dim, dim);
         trace("attn_pre", layer, pre + (size_t)trace_row * hc, hc);
@@ -5357,16 +5402,20 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             }
             float *swap = residual; residual = h; h = swap;
         } else {
+            pt = prof_t(n);
             hc_post_rows(h, branch_out, residual, post, comb, hc, dim, n);
             /* the attention's own `pre` collapses the FFN input */
             memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
             memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
             hc_collapse_rows(m, &l->hc_ffn_fn, l->hc_ffn_t, &l->hc_ffn_scale, &l->hc_ffn_base, h, pre_mix,
                              &l->ffn_norm, pre, post, comb, branch_in, n);
+            prof_add(P_HC, pt);
         }
         /* Every position's FFN input is ready before any expert is read, which is
          * what lets the block share both the reads and the matmuls. */
+        pt = prof_t(n);
         moe_run(m, layer, branch_in, n, branch_out);
+        prof_add(P_MOE, pt);
         if (trace_row >= 0 && trace_row < n) {
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
@@ -5390,8 +5439,10 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             float *swap = residual; residual = h; h = swap;
             ahead = 1;
         } else {
+            pt = prof_t(n);
             hc_post_rows(h, branch_out, residual, post, comb, hc, dim, n);
             memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
+            prof_add(P_HC, pt);
             if (tail_here)   /* v41_prefill_tail: the prompt's tail from here on */
                 v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
         }
@@ -7002,6 +7053,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             fprintf(stderr, "[v41] time: %.2fs wall | disk %.2f | expert matmul %.2f | "
                             "attention %.2f | head %.2f | engram %.2f | other %.2f\n",
                     turn_wall, t_dk, t_ex, t_at, t_hd, t_en, turn_wall - t_dk - t_ex - t_at - t_hd - t_en);
+            if (v41_prof()) {
+                fprintf(stderr, "[v41] decode profile:");
+                for (int r = 0; r < P_N; r++) { fprintf(stderr, " %s %.2f |", g_prof_name[r], g_prof[r]); g_prof[r] = 0; }
+                fprintf(stderr, "\n");
+            }
             /* Routing concentration decides how much an expert tier of a given size can carry. */
             if (g_heat) expert_concentration(m);
         }

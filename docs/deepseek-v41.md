@@ -447,6 +447,7 @@ and costs the contention. Anything that tries again has to start from that.
 |---|---|---|
 | `COLI_KV_PREFIX` | **off on this engine** | `1` reuses the previous turn's state when the new prompt begins with what that state was built from, instead of re-reading the transcript. Off by default here and on nowhere else: see "Reusing a turn" below for what it costs. |
 | `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. Off by default because `coli chat` shows the engine's stderr next to the answer. |
+| `V41_PROF` | unset | set: with `V41_STATS`, a `[v41] decode profile:` line per turn, the seconds of each decode region (the q/kv projections, compressor, index keys, indexer, attention, output projection, engram, hyper-connections, lookahead, router, shared expert, the MoE in total, and with the dense chain its device frames). Prompt rows are not counted. |
 | `V41_READ_DEPTH` | 8 | expert tensors read at once when a step misses the cache (see above). `1` restores the serial read the engine used to do, for an A/B. |
 | `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated read-only copies of the checkpoint on other drives; expert reads split across the primary and every replica (see above). `SNAP_MIRROR` is the legacy alias. |
 | `COLI_MODEL_DIRS` | unset | `;`/`,`-separated directories holding **distinct** shards of the same container, so it can be split across drives with no second copy (see above). |

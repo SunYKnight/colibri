@@ -79,6 +79,35 @@ static int all_holes(void) {
     return 1;
 }
 
+/* The multi-head kernel against one coli_sparse_attend_split call per head: the same
+ * operations in the same order, so the outputs must be equal bit for bit. kv rows below
+ * rows0 come from the window half, the rest from the compressed half. */
+static int heads_case(int hd, int count, int rows0, int rows1, int H, int h0, int h1, int holes, const char *what) {
+    float *q = malloc((size_t)H * hd * sizeof(float)), *sinks = malloc((size_t)H * sizeof(float));
+    float *kv0 = malloc((size_t)rows0 * hd * sizeof(float)), *kv1 = malloc((size_t)rows1 * hd * sizeof(float));
+    int *idx = malloc((size_t)count * sizeof(int));
+    float *score = malloc((size_t)H * count * sizeof(float));
+    float *out_a = calloc((size_t)H * hd, sizeof(float)), *out_b = calloc((size_t)H * hd, sizeof(float));
+    if (!q || !sinks || !kv0 || !kv1 || !idx || !score || !out_a || !out_b) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (int i = 0; i < H * hd; i++) q[i] = next_float();
+    for (int h = 0; h < H; h++) sinks[h] = next_float();
+    for (int i = 0; i < rows0 * hd; i++) kv0[i] = next_float();
+    for (int i = 0; i < rows1 * hd; i++) kv1[i] = next_float();
+    for (int j = 0; j < count; j++) {
+        next_float();
+        idx[j] = (holes && (j % holes) == 0) ? -1 : (int)(seed % (uint64_t)(rows0 + rows1));
+    }
+    float scale = 1.0f / sqrtf((float)hd);
+    for (int h = h0; h < h1; h++)
+        coli_sparse_attend_split(out_a + (size_t)h * hd, q + (size_t)h * hd, kv0, rows0, kv1, idx, count, hd,
+                                 sinks[h], scale, score);
+    coli_sparse_attend_heads(out_b, q, kv0, rows0, kv1, idx, count, hd, sinks, scale, score, h0, h1);
+    int ok = memcmp(out_a, out_b, (size_t)H * hd * sizeof(float)) == 0;
+    if (!ok) fprintf(stderr, "%s: the multi-head kernel differs from the per-head one\n", what);
+    free(q); free(sinks); free(kv0); free(kv1); free(idx); free(score); free(out_a); free(out_b);
+    return ok;
+}
+
 int main(void) {
     struct { int hd, count, rows, holes; float sink; const char *what; } cases[] = {
         { 512, 640, 700, 0,  0.0f,  "released shape (hd 512, window + index_topk)" },
@@ -102,8 +131,20 @@ int main(void) {
         if (!one_case(cases[i].hd, cases[i].count, cases[i].rows, cases[i].holes,
                       cases[i].sink, cases[i].what)) failures++;
     if (!all_holes()) failures++;
+    struct { int hd, count, rows0, rows1, H, h0, h1, holes; const char *what; } heads[] = {
+        { 512, 640, 128, 600, 64,  0, 64, 0, "released shape, every head" },
+        { 512, 640, 128, 600, 64, 21, 43, 7, "released shape, a thread's run of heads, unreachable slots" },
+        {  64, 128,   8, 130,  4,  0,  4, 0, "fixture shape" },
+        {  40,  17,   5,  20,  9,  1,  8, 3, "hd 40, a run not a multiple of four" },
+        {   7,   5,   2,   6,  3,  0,  3, 2, "hd 7, entirely scalar" },
+        {  64,  48,  48,   2,  5,  4,  5, 0, "one head" },
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++)
+        if (!heads_case(heads[i].hd, heads[i].count, heads[i].rows0, heads[i].rows1, heads[i].H, heads[i].h0,
+                        heads[i].h1, heads[i].holes, heads[i].what)) failures++;
     if (failures) { fprintf(stderr, "sparse attention: %d case(s) failed\n", failures); return 1; }
-    printf("sparse attention: vector and scalar agree on %zu shapes, and an "
-           "unreachable list gives zero\n", sizeof(cases) / sizeof(cases[0]) + 1);
+    printf("sparse attention: vector and scalar agree on %zu shapes, an unreachable list gives zero, and the "
+           "multi-head kernel equals the per-head one on %zu shapes\n", sizeof(cases) / sizeof(cases[0]) + 1,
+           sizeof(heads) / sizeof(heads[0]));
     return 0;
 }

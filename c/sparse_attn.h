@@ -189,4 +189,84 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
     coli_sparse_attend_split(out, q, kv, 0x7fffffff, kv, idx, count, hd, sink, scale, score);
 }
 
+/* coli_sparse_attend_split for heads [h0, h1) at once, key-major: each kv row is read once for all of them instead
+ * of once per head. MQA makes every head read the same rows, so per-head calls re-streamed the whole list from L3
+ * `h1 - h0` times. Each head's scores, exponentials and running sums are the same operations in the same order as
+ * coli_sparse_attend_split, so the result is identical bit for bit. q/out are [H][hd], sinks [H]; score holds
+ * (h1 - h0) * count floats. */
+static inline void coli_sparse_attend_heads(float *out, const float *q, const float *kv0, int rows0,
+                                            const float *kv1, const int *idx, int count, int hd,
+                                            const float *sinks, float scale, float *score, int h0, int h1) {
+#if !defined(__AVX2__)
+    for (int h = h0; h < h1; h++)
+        coli_sparse_attend_split(out + (size_t)h * hd, q + (size_t)h * hd, kv0, rows0, kv1, idx, count, hd,
+                                 sinks[h], scale, score + (size_t)(h - h0) * count);
+#else
+#define COLI_SA_ROW(r) ((r) < rows0 ? kv0 + (size_t)(r) * hd : kv1 + (size_t)((r) - rows0) * hd)
+    enum { HB = 4 };
+    for (int hb = h0; hb < h1; hb += HB) {
+        int nh = h1 - hb < HB ? h1 - hb : HB;
+        float best[HB], denom[HB];
+        for (int b = 0; b < nh; b++) best[b] = -1e30f;
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) {
+                for (int b = 0; b < nh; b++) score[(size_t)(hb - h0 + b) * count + j] = -INFINITY;
+                continue;
+            }
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nh; b++) {
+                const float *qh = q + (size_t)(hb + b) * hd;
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                int i = 0;
+                for (; i + 32 <= hd; i += 32) {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i),      _mm256_loadu_ps(k + i),      a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i + 8),  _mm256_loadu_ps(k + i + 8),  a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i + 16), _mm256_loadu_ps(k + i + 16), a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i + 24), _mm256_loadu_ps(k + i + 24), a3);
+                }
+                for (; i + 8 <= hd; i += 8)
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(k + i), a0);
+                float dot = coli_sa_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+                for (; i < hd; i++) dot += qh[i] * k[i];
+                float sc = dot * scale;
+                score[(size_t)(hb - h0 + b) * count + j] = sc;
+                if (sc > best[b]) best[b] = sc;
+            }
+        }
+        for (int b = 0; b < nh; b++) {
+            float *o = out + (size_t)(hb + b) * hd;
+            denom[b] = expf(sinks[hb + b] - best[b]);
+            int i = 0;
+            for (; i + 8 <= hd; i += 8) _mm256_storeu_ps(o + i, _mm256_setzero_ps());
+            for (; i < hd; i++) o[i] = 0.0f;
+        }
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) continue;
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nh; b++) {
+                float sc = score[(size_t)(hb - h0 + b) * count + j];
+                if (!(sc > -INFINITY)) continue;
+                float weight = expf(sc - best[b]);
+                denom[b] += weight;
+                float *o = out + (size_t)(hb + b) * hd;
+                __m256 w = _mm256_set1_ps(weight);
+                int i = 0;
+                for (; i + 8 <= hd; i += 8)
+                    _mm256_storeu_ps(o + i, _mm256_fmadd_ps(w, _mm256_loadu_ps(k + i), _mm256_loadu_ps(o + i)));
+                for (; i < hd; i++) o[i] += weight * k[i];
+            }
+        }
+        for (int b = 0; b < nh; b++) {
+            float *o = out + (size_t)(hb + b) * hd;
+            __m256 d = _mm256_set1_ps(denom[b]);
+            int i = 0;
+            for (; i + 8 <= hd; i += 8) _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_loadu_ps(o + i), d));
+            for (; i < hd; i++) o[i] /= denom[b];
+        }
+    }
+#undef COLI_SA_ROW
+#endif
+}
+
 #endif /* COLI_SPARSE_ATTN_H */
