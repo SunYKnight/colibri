@@ -27,6 +27,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   (tiny fixture, 160 tokens, cap 2: 292 -> 112 expert reads, same bits).
   Routing, SwiGLU, the routed sums and the shared expert's add run in
   parallel over a prompt's rows. The expert tier's blocks stay at 32.
+- DeepSeek V4.1, engram: a block's uncached n-gram rows are read into the
+  page cache in parallel before the serial lookups (same order, same cache,
+  same bits), and `eng_wkv` (157 MB) projects 512 prompt positions per pass
+  instead of 32.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where

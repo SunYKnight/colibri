@@ -1166,6 +1166,23 @@ cache:;
     t->clock = t->hits = t->misses = 0;
 }
 
+/* Row `id` as the file holds it, into `row` (2048 + 128 bytes): a ggml row whole, or
+ * the e4m3 bytes at `row` and their scales where the returned pointer says. */
+static const uint8_t *engram_read(const EngramTable *t, int64_t id, int head_dim, uint8_t *row) {
+    int groups = head_dim / 32;
+    const uint8_t *scales = row + 512;
+    if (t->gt >= 0) {
+        st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
+    } else if (t->inline_scales) {
+        st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
+        scales = row + head_dim;
+    } else {
+        st_pread_full(t->fd_w, row, head_dim, t->off_w + id * head_dim, "engram row");
+        st_pread_full(t->fd_s, row + 512, groups, t->off_s + id * groups, "engram scale");
+    }
+    return scales;
+}
+
 /* The row for `id`, dequantized. Reads through a direct-mapped-with-probe cache: on a
  * miss the row and its scales are one pread each, 264 bytes for the released table. */
 static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
@@ -1192,32 +1209,30 @@ static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
 fill:
     t->misses++;
     {
-        uint8_t row[2048 + 128], *bytes = row, *scales = row + 512;
+        uint8_t row[2048 + 128];
         if (head_dim > 512 || groups > 64) {
             fprintf(stderr, "[engram] head_dim %d exceeds the row buffer\n", head_dim); exit(1); }
+        const uint8_t *scales = engram_read(t, id, head_dim, row);
+        float *out = t->value + (size_t)victim * head_dim;
         if (t->gt >= 0) {   /* a ggml row (the open checked rb against the buffer) */
-            float *out = t->value + (size_t)victim * head_dim;
-            st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
             if (gq_dequant_row(t->gt, row, out, head_dim)) {
                 fprintf(stderr, "[engram] no row reader for ggml type %s\n", gq_type_name(t->gt)); exit(1); }
-            t->key[victim] = id; t->used[victim] = ++t->clock;
-            return out;
-        }
-        if (t->inline_scales) {
-            st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
-            scales = row + head_dim;
         } else {
-            st_pread_full(t->fd_w, bytes, head_dim, t->off_w + id * head_dim, "engram row");
-            st_pread_full(t->fd_s, scales, groups, t->off_s + id * groups, "engram scale");
-        }
-        float *out = t->value + (size_t)victim * head_dim;
-        for (int g = 0; g < groups; g++) {
-            float scale = ue8m0(scales[g]);
-            for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(bytes[g * 32 + i]) * scale;
+            for (int g = 0; g < groups; g++) {
+                float scale = ue8m0(scales[g]);
+                for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(row[g * 32 + i]) * scale;
+            }
         }
         t->key[victim] = id; t->used[victim] = ++t->clock;
         return out;
     }
+}
+
+/* Is row `id` in the cache? engram_row's probe, without touching the clock. */
+static int engram_cached(const EngramTable *t, int64_t id) {
+    int slot = (int)((uint64_t)(id * 0x9E3779B97F4A7C15ull) >> 40) & t->mask, found = 0;
+    for (int probe = 0; probe < 4; probe++) found |= t->key[(slot + probe) & t->mask] == id;
+    return found;
 }
 
 /* engram.py NgramHashState: the ids of the n-grams ending at `pos`, for one table.
@@ -1245,6 +1260,29 @@ static void engram_hash(const Engram *e, int table, int pos, int64_t *out) {
             out[col] = bucket + e->offsets[table][col];
         }
     }
+}
+
+/* A block's uncached rows read into the page cache in parallel, so that the serial
+ * lookups after it (unchanged: the same order, the same cache, the same bits) find
+ * them there; each miss is one or two synchronous preads into a table far larger
+ * than the cache. An id outside the table is left for engram_row to refuse. */
+static void engram_warm(Engram *e, int table, int pos0, int rows) {
+    EngramTable *t = &e->table[table];
+    int64_t *miss = xmalloc((size_t)rows * e->cols * sizeof(int64_t), "engram misses");
+    int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
+    int n = 0;
+    /* a row wider than the buffer is engram_row's to refuse */
+    for (int r = 0; e->head_dim <= 512 && r < rows; r++) {
+        engram_hash(e, table, pos0 + r, ids);
+        for (int col = 0; col < e->cols; col++)
+            if (ids[col] >= 0 && ids[col] < t->rows && !engram_cached(t, ids[col])) miss[n++] = ids[col];
+    }
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int k = 0; k < n; k++) {
+        uint8_t row[2048 + 128];
+        engram_read(t, miss[k], e->head_dim, row);
+    }
+    free(miss);
 }
 
 /* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
@@ -3870,6 +3908,8 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
 
 /* --------------------------------------------------------------- engram ---- */
 
+#define ENGRAM_ROW_CHUNK 512
+
 /* model.py Engram.forward: look the n-grams up, project them into one key per residual
  * copy plus a shared value, and gate the value in by how well key and stream agree. */
 static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
@@ -3880,14 +3920,16 @@ static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
     double started = now_s();
     /* Blocked like the rest: the n-gram rows are looked up for a block of positions,
      * then eng_wkv projects the whole block in one pass. The matrix is 157 MB on the
-     * released head, which is a lot to walk once per position. */
+     * released head, too much to walk once per 32 positions; at 512 the projections
+     * take 100 KB of scratch a position. */
     int width = e->cols * e->head_dim, kv_width = dim * (hc + 1);
-    int chunk = n < MOE_ROW_CHUNK ? n : MOE_ROW_CHUNK;
+    int chunk = n < ENGRAM_ROW_CHUNK ? n : ENGRAM_ROW_CHUNK;
     float *rows = xmalloc((size_t)chunk * width * sizeof(float), "engram rows");
     float *kv_all = xmalloc((size_t)chunk * kv_width * sizeof(float), "engram kv");
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     for (int t0 = 0; t0 < n; t0 += chunk) {
         int rows_here = n - t0 < chunk ? n - t0 : chunk;
+        engram_warm(e, table, start_pos + t0, rows_here);
         for (int r = 0; r < rows_here; r++) {
             engram_hash(e, table, start_pos + t0 + r, ids);
             for (int col = 0; col < e->cols; col++) {
