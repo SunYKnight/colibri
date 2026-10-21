@@ -119,6 +119,21 @@ int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);
+/* Frames cut by their work. While an engine sets a budget (vkc_slice, in COLI_VK_ATTN_SLICE's
+ * unit, vkc_attn_slice_budget; 0, the default, never cuts), vkc_matmul, vkc_mla_hgemv,
+ * vkc_dsv4_attn, vkc_dsv4_score and vkc_kvs_ds count the work they record into the open
+ * frame and, when the next rows would pass the budget, submit the frame (not waited for)
+ * and record those rows in a new one, whose first barrier orders it after the last: no
+ * single submission of a big prompt chunk runs for seconds (amdgpu resets a job after its
+ * lockup_timeout, 2 s by default for every queue on current kernels; Windows' TDR after
+ * 2 s). chain_dsv4's sparse attention counts rows x listed positions x heads x head dim; a
+ * tiled GEMM's multiply-add 1/16, a GEMV's 1/4, the indexer scores' 1/4 on the grid and
+ * 1/2 a workgroup a row (vk_chain.c). A sliced op keeps the kernel its whole row count
+ * chose: no row's arithmetic changes. Returns the previous budget. */
+long long vkc_slice(long long budget);
+/* The longest frame's span on the device in ms (timestamps at its start and end), since the
+ * last call with reset; 0 when the queue has no timestamps. */
+double vkc_frame_peak(int reset);
 
 /* chain_norm.comp */
 typedef struct { int nseg, D, per_row, x_off, x_row, x_seg, y_off, y_row, y_seg, w_off, w_mod, flags; float eps, post; } VkcNorm;
@@ -169,7 +184,8 @@ long long vkc_attn_slice_budget(void);   /* COLI_VK_ATTN_SLICE below: rows x pos
  * x heads x head dim pass COLI_VK_ATTN_SLICE (2^32; 0 = never) record their rows in slices,
  * each ending its frame (submitted, not waited for) and the next in a new one: no single
  * submission of a big prompt chunk runs for seconds (a driver resets a job past its
- * timeout: amdgpu 10 s, Windows 2 s). The rows' arithmetic does not change. */
+ * timeout: amdgpu 2 s by default on current kernels, Windows 2 s). The rows' arithmetic
+ * does not change. deepseek_v41's chain takes the same budget for a whole frame (vkc_slice). */
 /* chain_dnconv.comp */
 typedef struct { int S, CD, CK, in_off, in_row, out_off, out_row, snap_row, order, w_off, ring_off, snap_off; } VkcDnConv;
 int  vkc_dnconv(VkcBuf *in, VkcBuf *w, VkcBuf *ring, VkcBuf *out, VkcBuf *snap, const VkcDnConv *p);
@@ -849,6 +865,9 @@ typedef struct {
     unsigned long long gemv_xg;        /* decode GEMVs whose row is past the staging: x from its buffer (chain_gemv.comp XG) */
     unsigned long long attn_dec;       /* decode attentions split over their positions' blocks (chain_attn_dec.comp) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
+    unsigned long long slices;         /* extra submissions that cut a frame by its work (vkc_slice) */
+    unsigned long long frames_timed;   /* frames whose span the timestamps measured */
+    double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */

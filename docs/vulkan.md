@@ -1865,6 +1865,32 @@ watermarks follow.
 chain leaves it, and the host's state, untouched until every chunk is through), and the
 CPU runs from there. There is nothing to rebuild.
 
+**Submissions.** Frame A1 holds a layer's whole attention for the whole chunk: the
+projections, the compressor, the indexer, the sparse attention (`chain_dsv4` mode 0,
+each lane walking a listed row of its own) and the grouped output projection. At 2358
+rows of the released checkpoint that frame is seconds on a Radeon RX 6900 XT (by the
+per-kind device times of `COLI_VK_CHAIN_PROF=1` there, about 2 s of attention and 0.4 s
+of `wo_a` a layer), and amdgpu resets a job after its `lockup_timeout`, 2 s by default
+for every queue on current kernels (Windows' TDR after 2 s): such a prompt reset the
+card. While the chain runs a prompt it takes `COLI_VK_ATTN_SLICE` as each frame's budget
+(`vkc_slice`): `vkc_matmul`, `vkc_mla_hgemv`, `vkc_dsv4_attn`, `vkc_dsv4_score` and
+`vkc_kvs_ds` count what they record, and when the next rows would pass it the frame is
+submitted (not waited for) and those rows open the next. The sparse attention counts
+rows x listed positions x heads x head dim, as the other attentions do; a tiled GEMM's
+multiply-add 1/16, a GEMV's 1/4, the indexer's scores 1/4 on the grid (1/2 a workgroup
+a row). A sliced op keeps the kernel its whole row count chose, so the logits are the
+uncut chain's bit for bit. Every frame's span is timed on the device (two timestamps),
+and each prompt says what happened:
+
+```
+[VK] deepseek_v41 chain: a prompt of 40 rows at positions 0..39 in chunks of up to 40: 3261 submissions (3248 cut by COLI_VK_ATTN_SLICE=1), the longest 30.7 ms on the device; the tier's longest batch 13.6 ms; 2.60 s
+```
+
+The run's `[VK] deepseek_v41 chain` line adds the frames cut and the longest frame, the
+tier's line its longest batch. On the RX 6900 XT (2358 rows in chunks of 1536, at half
+the default budget, 2^31) the longest submission was 125 ms in 1733 submissions, and the
+prompt that had reset the card ran through.
+
 **Declined** (the CPU runs the layers, the watermarks follow): `V41_TRACE`, prompts only
 when the forward has two rows or fewer, and a model the ops or the chain do not take: a
 head above 1024 floats, a window plus top-k above 3072 entries, an indexer above 64 heads
@@ -2865,7 +2891,7 @@ experts came from the host pool (`135 streamed (135 of them copied from the host
 | `COLI_VK_CHAIN_ROWS_MAX` | `8192` | The most rows the budget's chunk takes. |
 | `COLI_VK_ATTN_BLOCK` | `16` | Rows from which the chain's attention takes `chain_attnb.comp`; `0` never. |
 | `COLI_VK_CHAIN_GEMM` | on where supported | The chain's int8/int4 prompt matmuls (`I % 64`, `O % 128`) on `chain_gemm.comp` (cooperative matrices at subgroup size 64 or 32, x rounded to f16 once, 128 outputs x 64 rows a workgroup); `0` keeps the fp32 GEMM. On a Radeon 8060S (Qwen3.6, 1011-token prompt): 517-546 -> 282-287 ms of tiled GEMM, the first token 2.08 -> 1.85 s, perplexity unchanged (7.65). On an RTX PRO 4000 (Qwen3.6 int4-g64, 467-token prompt): an 8192 x 2048 GEMM of 1024 rows 3.64 -> 1.53 ms, the prefill 734-756 -> 865-889 tok/s. |
-| `COLI_VK_ATTN_SLICE` | `4294967296` | Rows x positions x heads x head dim past which an attention is cut over several submissions; `0` never. |
+| `COLI_VK_ATTN_SLICE` | `4294967296` | Rows x positions x heads x head dim past which an attention is cut over several submissions; deepseek_v41: each prompt frame's budget (above); `0` never. |
 | `COLI_VK_TIER_STREAM` | on | `0`: no streaming; the tier takes a prompt step in the engine's usual blocks and leaves the cold experts to the CPU, as before. |
 | `COLI_VK_TIER_STREAM_SLOTS` | `64` | Staging slots (experts) for streaming, out of the tier's budget. |
 | `COLI_VK_TIER_STREAM_ROWS` | the rule | Fix R, the rows from which a cold expert streams (tests). |

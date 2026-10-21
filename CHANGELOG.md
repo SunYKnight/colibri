@@ -18,6 +18,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Fixed
+
+- deepseek_v41's dense chain cuts a prompt chunk's frames by their work, at
+  `COLI_VK_ATTN_SLICE`'s budget: a frame held a layer's whole attention, seconds
+  at 2358 rows on a Radeon RX 6900 XT, and amdgpu resets a job after 2 s (the
+  card was reset). The logits are the uncut chain's bit for bit; each prompt
+  logs its submissions and the longest on the device, the tier its longest batch.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE

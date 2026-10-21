@@ -1103,6 +1103,14 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         m->shared_topk_rows = n; m->shared_topk_width = list_w;
     }
     vkc_gemm_rows(spec ? 0 : -1);                          /* a verify's rows get a decode step's bits */
+    /* A prompt chunk's layer is one frame (A1 below): at a few thousand rows seconds of
+     * device work, past amdgpu's 2 s job timeout. Its heavy ops cut it by their work
+     * (vkc_slice) at COLI_VK_ATTN_SLICE's budget, the logits the uncut chain's bit for bit. */
+    int prompt = !spec && n > 1;
+    long long slice_was = vkc_slice(prompt ? vkc_attn_slice_budget() : 0);
+    VkcStats st0; vkc_stats(&st0);
+    if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }
+    double fwd0 = now_s();
     for (int c0 = 0; c0 < n; c0 += rows) {
         int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0, last = c0 + nr == n;
         f.pb = pb; f.nr = nr;
@@ -1320,10 +1328,20 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     if (all) { memcpy(h, outs, (size_t)n * HD * sizeof(float)); memcpy(pre_mix, pres, (size_t)n * H * sizeof(float)); }
     else { memcpy(h + (size_t)(n - 1) * HD, outs, (size_t)HD * sizeof(float)); memcpy(pre_mix + (size_t)(n - 1) * H, pres, (size_t)H * sizeof(float)); }
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+    vkc_slice(slice_was);
+    if (prompt && vkc_finish()) {   /* every frame's span read: what a driver's job timeout measures */
+        VkcStats st1; vkc_stats(&st1);
+        fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d: "
+                        "%llu submissions (%llu cut by COLI_VK_ATTN_SLICE=%lld), the longest %.1f ms on the device; "
+                        "the tier's longest batch %.1f ms; %.2f s\n", nmc, n, start, E - 1, rows,
+                st1.frames - st0.frames, st1.slices - st0.slices, vkc_attn_slice_budget(), vkc_frame_peak(1),
+                vkt_peak_ms(1), now_s() - fwd0);
+    }
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+    vkc_slice(slice_was);
     if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
     *lost = 1;
     return 0;
@@ -1380,9 +1398,10 @@ static void v41c_report(void) {
         int was = vkc_device(d);
         VkcStats st; vkc_stats(&st);
         fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
-                        "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device\n",
+                        "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device,"
+                        " %llu frames cut by COLI_VK_ATTN_SLICE, the longest frame %.1f ms\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);
