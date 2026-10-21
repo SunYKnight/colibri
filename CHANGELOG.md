@@ -31,6 +31,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   page cache in parallel before the serial lookups (same order, same cache,
   same bits), and `eng_wkv` (157 MB) projects 512 prompt positions per pass
   instead of 32.
+- DeepSeek V4.1: the compressed KV and index-key caches are allocated zeroed
+  (untouched pages cost no RAM) and a reset clears only the rows the
+  sequence wrote, so a large `CTX` costs what a conversation uses (tiny
+  fixture at 262144 positions: 204 -> 56 MB RSS, same tokens).
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where

@@ -1439,6 +1439,7 @@ typedef struct {
     /* rope tables: [max_pos, rope_dim/2] cos/sin pairs, one per theta in use */
     float *rope_window, *rope_compress;
     int pos;                    /* positions consumed so far */
+    int kv_hw;                  /* positions the compressed caches were written for since a reset */
     /* candidate mask published by the candidate source layer, one row per query */
     uint8_t *candidates;
     int candidate_width, candidate_rows;
@@ -1510,7 +1511,7 @@ typedef struct {
 typedef struct {
     float **window, **ckv, **ikey, **cstate_kv, **cstate_score;
     int **window_pos;
-    int pos;
+    int pos, kv_hw;
     kv_prefix kvp;
     int32_t *history; int history_len, history_cap;
     const float *published_index_k; int published_index_layer;
@@ -2489,10 +2490,9 @@ static void model_load(Model *m, const char *snap, int ecap, int engram_cache_ro
                 for (int k = 0; k < ratio * hd; k++) l->cstate_score[k] = -INFINITY;
             }
             int slots = c->max_positions / (ratio > 0 ? ratio : 1);
-            l->ckv = xmalloc((size_t)slots * hd * sizeof(float), "compressed kv");
-            memset(l->ckv, 0, (size_t)slots * hd * sizeof(float));
-            l->ikey = xmalloc((size_t)slots * c->index_head_dim * sizeof(float), "index keys");
-            memset(l->ikey, 0, (size_t)slots * c->index_head_dim * sizeof(float));
+            /* zeroed pages cost no RAM until written: CTX costs what a sequence uses */
+            l->ckv = xcalloc((size_t)slots * hd, sizeof(float), "compressed kv");
+            l->ikey = xcalloc((size_t)slots * c->index_head_dim, sizeof(float), "index keys");
             V41_DHO(wb_load(&m->S, &l->idx_wk, NAME("layers.%d.attn.indexer.wk.weight", i),
                     c->index_head_dim, hd));
             wf_load(&m->S, &l->idx_knorm, NAME("layers.%d.attn.indexer.k_norm.weight", i),
@@ -2563,6 +2563,14 @@ static void model_load(Model *m, const char *snap, int ecap, int engram_cache_ro
                                   c->compress_rope_theta, c->rope_factor,
                                   c->beta_fast, c->beta_slow);
     m->pos = 0;
+}
+
+/* Compressed rows that may hold data after `len` positions: the groups closed by then
+ * and the one being pooled. A reset clears these and no more, the rest never written. */
+static size_t kv_rows(const Cfg *c, int ratio, int len) {
+    size_t slots = (size_t)(c->max_positions / (ratio > 0 ? ratio : 1));
+    size_t rows = (size_t)len / (size_t)(ratio > 0 ? ratio : 1) + 1;
+    return rows < slots ? rows : slots;
 }
 
 static const float *rope_for(const Model *m, int layer) {
@@ -2972,6 +2980,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     int ratio = c->compress_ratio[layer], owner = c->index_owner[layer];
     const float *rope = rope_for(m, layer);
     double started = now_s();
+    if (start_pos + n > m->kv_hw) m->kv_hw = start_pos + n;
 
     float *qr = xmalloc((size_t)n * c->q_lora * sizeof(float), "q latent");
     float *q = xmalloc((size_t)n * nh * hd * sizeof(float), "queries");
@@ -4707,6 +4716,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         fprintf(stderr, "CONTEXT_EXCEEDED %d %d\n", start_pos + n, c->max_positions);
         exit(1);
     }
+    /* the dense chain writes the compressed caches back too, not only attention_run */
+    if (start_pos + n > m->kv_hw) m->kv_hw = start_pos + n;
     if (m->engram.active) engram_push(&m->engram, ids, n, image_mask);
 
     float *h = xmalloc((size_t)n * hc * dim * sizeof(float), "residual streams");
@@ -4883,7 +4894,7 @@ static void v41_seq_swap(Model *m, V41Seq *q) {
         V41_SWAP(float *, l->ckv, q->ckv[i]); V41_SWAP(float *, l->ikey, q->ikey[i]);
         V41_SWAP(float *, l->cstate_kv, q->cstate_kv[i]); V41_SWAP(float *, l->cstate_score, q->cstate_score[i]);
     }
-    V41_SWAP(int, m->pos, q->pos); V41_SWAP(kv_prefix, m->kvp, q->kvp);
+    V41_SWAP(int, m->pos, q->pos); V41_SWAP(int, m->kv_hw, q->kv_hw); V41_SWAP(kv_prefix, m->kvp, q->kvp);
     V41_SWAP(int32_t *, m->engram.history, q->history);
     V41_SWAP(int, m->engram.history_len, q->history_len); V41_SWAP(int, m->engram.history_cap, q->history_cap);
     V41_SWAP(const float *, m->published_index_k, q->published_index_k);
@@ -5017,9 +5028,9 @@ static void model_reset(Model *m) {
         for (int k = 0; k < c->window; k++) l->window_pos[k] = -1;
         int ratio = c->compress_ratio[i];
         if (c->kv_source[i]) {
-            int slots = c->max_positions / (ratio > 0 ? ratio : 1);
-            memset(l->ckv, 0, (size_t)slots * c->head_dim * sizeof(float));
-            memset(l->ikey, 0, (size_t)slots * c->index_head_dim * sizeof(float));
+            size_t rows = kv_rows(c, ratio, m->kv_hw);
+            memset(l->ckv, 0, rows * c->head_dim * sizeof(float));
+            memset(l->ikey, 0, rows * c->index_head_dim * sizeof(float));
             if (ratio > 1) {
                 memset(l->cstate_kv, 0, (size_t)ratio * c->head_dim * sizeof(float));
                 for (int k = 0; k < ratio * c->head_dim; k++) l->cstate_score[k] = -INFINITY;
@@ -5030,6 +5041,7 @@ static void model_reset(Model *m) {
     m->published_index_k = NULL;
     m->shared_topk_rows = m->shared_topk_width = 0;
     m->pos = 0;
+    m->kv_hw = 0;
 #ifdef COLI_VULKAN
     v41c_reset(m);   /* nothing on the device describes the new sequence */
 #endif
