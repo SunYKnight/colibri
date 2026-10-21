@@ -3272,7 +3272,7 @@ family_deepseek_chain() {
   COLI_VK_CHAIN=2 $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 COLI_VK_CHAIN_ROWS=3
   $PY tests/vulkan_chain_v41_image.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 COLI_USAGE=$PWD/chain.usage \
-    $PY -m unittest tests.test_dsv41_prefix_serve tests.test_dsv41_dspark_serve
+    $PY -m unittest tests.test_dsv41_prefix_serve tests.test_dsv41_dspark_serve tests.test_dsv41_ckpt_serve
   rm -f chain.usage chain-serve.usage chain-image.usage
   v4_chain_family
   unset OMP_NUM_THREADS

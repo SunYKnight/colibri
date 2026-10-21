@@ -2026,18 +2026,24 @@ class DispatcherTest(unittest.TestCase):
                 b"DONE 1 STAT 1 2.500 50.0 1.25 42 0 17\n"
             )
 
-        process = FakeProcess(respond)
-        with patch("openai_server.ARCH", "deepseek_v4"), \
-             patch("openai_server.subprocess.Popen", return_value=process):
-            engine = Engine("deepseek_v4", "model")
-            chunks = []
-            stats = engine.generate(prompt, 4, 0.25, 0.9, chunks.append)
-        engine.close()
+        # V4.1 stores the same system-prefix checkpoint from the same hint; its
+        # Engine plans the expert cache from the model, which is not here.
+        plan = {"tiers": {"ram": {"cache_slots_per_layer": 96}}}
+        for arch in ("deepseek_v4", "deepseek_v41"):
+            with self.subTest(arch=arch):
+                process = FakeProcess(respond)
+                with patch("openai_server.ARCH", arch), \
+                     patch("resource_plan.build_plan", return_value=plan), \
+                     patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine(arch, "model")
+                    chunks = []
+                    stats = engine.generate(prompt, 4, 0.25, 0.9, chunks.append)
+                engine.close()
 
-        self.assertEqual(process.writes, [expected])
-        self.assertEqual(chunks, ["A\né"])
-        self.assertEqual(stats["completion_tokens"], 1)
-        self.assertEqual(stats["prompt_tokens"], 42)
+                self.assertEqual(process.writes, [expected])
+                self.assertEqual(chunks, ["A\né"])
+                self.assertEqual(stats["completion_tokens"], 1)
+                self.assertEqual(stats["prompt_tokens"], 42)
 
     def test_kimi_request_and_response_transcript_is_byte_exact(self):
         prompt = render_chat_kimi([

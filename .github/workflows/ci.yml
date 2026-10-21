@@ -1389,7 +1389,9 @@ jobs:
           # shared contract, minus the one scenario this engine cannot satisfy --
           # a prefix holding generated positions, which attend differently from
           # prefilled ones by the vendor's own design. The override says so.
-          DSV41_TINY=dsv41_tiny python3 -m unittest -v tests.test_dsv41_prefix_serve
+          # The prefix checkpoints rest on the first gate: each restore is held
+          # to a cold engine's reply.
+          DSV41_TINY=dsv41_tiny python3 -m unittest -v tests.test_dsv41_prefix_serve tests.test_dsv41_ckpt_serve
       - name: "A prompt longer than one block, so the block boundary is crossed"
         run: |
           cd c

@@ -6250,9 +6250,11 @@ class Engine:
         # conversation already seeds the shared-prefix checkpoint that every later
         # conversation (opencode session) restores in seconds; without the hint
         # the engine only discovers the boundary on the second fresh prompt.
-        # Older engines parse six or seven fields and ignore the eighth.
+        # Older engines parse six or seven fields and ignore the eighth. DeepSeek
+        # V4.1 renders the same markers and stores the same checkpoint; its engine
+        # takes no extension payload, so a grammar request keeps its old header.
         prefix_field = ""
-        if ARCH == "deepseek_v4":
+        if ARCH == "deepseek_v4" or (ARCH == "deepseek_v41" and not xpayload):
             cut = min((i for i in (prompt.find("<\uff5cUser\uff5c>"),
                                    prompt.find("<\uff5cAssistant\uff5c>")) if i > 0),
                       default=0)
