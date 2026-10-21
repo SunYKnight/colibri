@@ -44,6 +44,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   residents). Kept on that room, the copy overcommitted VRAM: one tier batch of
   the second 8192-row prompt of a long one took 460-510 ms on a Radeon RX 6900
   XT (20 ms elsewhere). The run's head line says how often it stayed.
+- deepseek_v41: the chain's compressed rows and index keys grow in steps of
+  16384 positions past that size instead of doubling: at 65536 positions the
+  doubled mirrors left up to 0.4 GiB unused on V4.1 Flash, in device memory a
+  prompt chunk's scratch also wanted.
 
 ## [2.0.0] - 2026-10-06
 

@@ -701,6 +701,18 @@ static int v41c_setup_dev(Model *m, int d) {
 }
 static int v41c_setup(Model *m) { return v41c_setup_dev(m, 0); }
 
+/* The rows a kv_source layer's mirrors (compressed rows, index keys) take for `rows` of
+ * ratio r: powers of two up to 16384 positions' worth, then in steps of that, at most the
+ * host's. Doubling past it left up to half of a long context's mirrors unused (0.4 GiB at
+ * 65536 positions on V4.1 Flash) in memory a prompt chunk's scratch also wanted; a step
+ * uploads the mirror again from the host's rows. */
+static int v41c_cap(int rows, int r, int host) {
+    int step = 16384 / (r > 0 ? r : 1), cap = 64;
+    if (rows <= step) while (cap < rows) cap *= 2;
+    else cap = (rows + step - 1) / step * step;
+    return cap > host ? host : cap;
+}
+
 /* The compressed rows of the kv_source layers, whole or split: planned when the whole
  * mirrors would grow (and at the first forward); once split, the split stays. ctx: the
  * positions the forward reaches. 0 = the device refused the split's rows. */
@@ -713,7 +725,7 @@ static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
         if (ch->sli[i] < 0) continue;
         int r = c->compress_ratio[i], host = c->max_positions / r, want = ctx / r > 0 ? ctx / r : 1, cap = ch->ccap[i];
         if (host > tcap) tcap = host;
-        if (cap < want) { cap = 64; while (cap < want) cap *= 2; if (cap > host) cap = host; grow = 1; }
+        if (cap < want) { cap = v41c_cap(want, r, host); grow = 1; }
         need += (size_t)cap * hd * sizeof(float); held += (size_t)ch->ccap[i] * hd * sizeof(float);
     }
     if (!grow) return 1;
@@ -735,8 +747,7 @@ static int v41c_cache(V41Chain *ch, Model *m, int i, int rows) {
     Cfg *c = &m->c;
     if (ch->ccap[i] >= rows) return 1;
     int r = c->compress_ratio[i], host = c->max_positions / (r > 0 ? r : 1), own = v41c_own(ch, i);
-    int cap = 64; while (cap < rows) cap *= 2;
-    if (cap > host) cap = host;
+    int cap = v41c_cap(rows, r, host);
     if (cap < rows) return 0;
     if (own && !ch->ks.on) {   /* under the split the compressed rows keep their ks.rows */
         vkc_free(ch->ckv[i]);

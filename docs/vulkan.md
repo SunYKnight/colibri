@@ -1851,7 +1851,8 @@ published index keys, is written back once the forward's last frame is through, 
 as the CPU would have left it, a speculative verify's undo rows included. The device
 mirrors the window ring (window + chunk rows, so a chunk never overwrites a row one of
 its earlier rows still reads) behind a watermark, each kv_source layer's compressed rows
-and index keys behind one of their own (grown in powers of two), and takes the
+and index keys behind one of their own (grown in powers of two up to 16384 positions'
+worth, then in steps of that, uploaded again from the host's rows at each), and takes the
 compressor's group up at every forward. Every host write lowers the watermarks: a CPU
 forward, a rejected draft, a reset. The index keys each layer scores follow the engine's
 published-key rule (the released behaviour; per row on a verify) and `V41_INDEX_OWNER=1`.
