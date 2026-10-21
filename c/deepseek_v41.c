@@ -2973,11 +2973,20 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         }
         const int *row = idx + (size_t)t * total_idx;
         float *row_heads = heads + (size_t)(t % hblock) * nh * hd;
-        #pragma omp parallel for schedule(static)
-        for (int h = 0; h < nh; h++)
-            coli_sparse_attend_split(row_heads + (size_t)h * hd, q + (size_t)t * nh * hd + (size_t)h * hd,
-                                     window_kv, window_rows, comp_kv, row, total_idx, hd, l->attn_sink.w[h],
-                                     attn_scale, head_score + (size_t)h * total_idx);
+        /* each thread takes a run of heads and reads every kv row once for all of them (MQA) */
+        #pragma omp parallel
+        {
+#ifdef _OPENMP
+            int nt = omp_get_num_threads(), id = omp_get_thread_num();
+#else
+            int nt = 1, id = 0;
+#endif
+            int h0 = (int)((int64_t)nh * id / nt), h1 = (int)((int64_t)nh * (id + 1) / nt);
+            if (h0 < h1)
+                coli_sparse_attend_heads(row_heads, q + (size_t)t * nh * hd, window_kv, window_rows, comp_kv,
+                                         row, total_idx, hd, l->attn_sink.w, attn_scale,
+                                         head_score + (size_t)h0 * total_idx, h0, h1);
+        }
         for (int h = 0; h < nh; h++)
             rope_apply(row_heads + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 1);
         /* The projection reads the heads and writes `out`; it touches no cached

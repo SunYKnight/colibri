@@ -25,6 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   and step (`coli_sparse_attend_split` in `c/sparse_attn.h`): at 64k positions
   that copy was 32 MB per compressed layer per decoded token. Bit-identical to
   the copied rows (`tests/test_sparse_attn`).
+- DeepSeek V4.1's CPU attention reads each kv row once per run of heads
+  (`coli_sparse_attend_heads`): the model is MQA, and one call per head
+  streamed the same rows from L3 once for each of the 64 heads. Each thread
+  takes a run of heads; the result equals the per-head kernel bit for bit.
 
 ## [2.0.0] - 2026-10-06
 

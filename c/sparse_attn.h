@@ -154,6 +154,60 @@ static inline void coli_sparse_attend(float *out, const float *q, const float *k
     coli_sparse_attend_split(out, q, kv, INT_MAX, kv, idx, count, hd, sink, scale, score);
 }
 
+/* coli_sparse_attend_split for heads [h0, h1) at once, key-major: each kv row is read
+ * once for a group of heads instead of once per head. MQA makes every head read the
+ * same rows, so per-head calls stream the whole list from L3 once per head. Each
+ * head's scores, exponentials and running sums are the same steps in the same order
+ * as coli_sparse_attend_split, so the result is identical bit for bit. q/out are
+ * [heads][hd] (indexed by the absolute head), sinks [heads]; score holds
+ * (h1 - h0) * count floats. */
+static inline void coli_sparse_attend_heads(float *out, const float *q, const float *kv0, int rows0,
+                                            const float *kv1, const int *idx, int count, int hd,
+                                            const float *sinks, float scale, float *score, int h0, int h1) {
+#if !defined(__AVX2__)
+    for (int h = h0; h < h1; h++)
+        coli_sparse_attend_split(out + (size_t)h * hd, q + (size_t)h * hd, kv0, rows0, kv1, idx, count, hd,
+                                 sinks[h], scale, score + (size_t)(h - h0) * count);
+#else
+    /* four heads' outputs (8 KB at hd 512) stay in L1 beside the row they read */
+    enum { HB = 4 };
+    for (int hb = h0; hb < h1; hb += HB) {
+        int nb = h1 - hb < HB ? h1 - hb : HB;
+        float *sc = score + (size_t)(hb - h0) * count;
+        float best[HB], denom[HB];
+        for (int b = 0; b < nb; b++) best[b] = -1e30f;
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) {
+                for (int b = 0; b < nb; b++) sc[(size_t)b * count + j] = -INFINITY;
+                continue;
+            }
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nb; b++) {
+                float s = coli_sa_dot(q + (size_t)(hb + b) * hd, k, hd) * scale;
+                sc[(size_t)b * count + j] = s;
+                if (s > best[b]) best[b] = s;
+            }
+        }
+        for (int b = 0; b < nb; b++) {
+            denom[b] = expf(sinks[hb + b] - best[b]);
+            coli_sa_zero(out + (size_t)(hb + b) * hd, hd);
+        }
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) continue;
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nb; b++) {
+                float s = sc[(size_t)b * count + j];
+                if (!(s > -INFINITY)) continue;
+                float weight = expf(s - best[b]);
+                denom[b] += weight;
+                coli_sa_axpy(out + (size_t)(hb + b) * hd, weight, k, hd);
+            }
+        }
+        for (int b = 0; b < nb; b++) coli_sa_divide(out + (size_t)(hb + b) * hd, denom[b], hd);
+    }
+#endif
+}
+
 #undef COLI_SA_ROW
 
 #endif /* COLI_SPARSE_ATTN_H */
