@@ -4337,13 +4337,13 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          const float *image_rows, int image_at, int image_h, int image_w,
                          const uint8_t *image_mask, int keep_rows);
 
-/* Fotografia dello stato e lettura del prefill, per il canale logprobs.
+/* State photo and prefill read-back, for the logprobs channel.
  *
- * Qui e piu semplice che su qwen36: questo motore e ad attenzione pura, quindi
- * non c'e stato ricorrente da salvare. Riavvolgere vuol dire solo dichiarare
- * che il prefisso tenuto e quello fotografato: le righe KV di quelle posizioni
- * non sono state toccate da nessuno. Si salvano gli id e il vettore di logit
- * finale, che e il predittore del primo token fresco. */
+ * A photo keeps only the ids and the final logit vector, which predicts the
+ * first fresh token; the caches stay where they are. That is enough only while
+ * the live state still ends at the photo: the window ring, the compressor's
+ * partial group and the position are not rewindable, so once a request runs
+ * past the photo it can no longer be restored (see v41_serve_start). */
 static ColiPinPool g_pins;               /* piu scatti annidati, vedi pin_pool.h */
 static const float *g_pin_logit = NULL;
 static int    g_pin_use_logit = 0;
@@ -5148,7 +5148,9 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         int ps = coli_pin_best(&g_pins, ids, n_prompt);
         while (ps >= 0) {
             ColiPin *k = &g_pins.slot[ps];
-            if (kv_prefix_holds(&m->kvp, k->ids, k->len)) {
+            /* Exact length only: the window ring, the compressor's partial
+             * group and m->pos have all moved past a shorter pin. */
+            if (k->len == m->kvp.len && kv_prefix_holds(&m->kvp, k->ids, k->len)) {
                 kv_prefix_clear(&m->kvp);
                 kv_prefix_record(&m->kvp, k->ids, 0, k->len);
                 reuse = k->len;
