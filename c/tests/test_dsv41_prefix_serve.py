@@ -174,5 +174,91 @@ class Dsv41PrefixServeTest(PrefixReuseContract, unittest.TestCase):
                                  f"reproduce the cold one")
 
 
+def score(engine, rid, prompt, max_tok, pin=False):
+    """SUBMIT with logprobs=1 (and pin=1): ECHO tails by position, and the DATA bytes."""
+    ext = " logprobs=1" + (" pin=1" if pin else "")
+    engine.p.stdin.write(f"SUBMIT {rid} 0 {len(prompt)} {max_tok} 0 1{ext}\n".encode()
+                         + prompt + b"\n")
+    engine.p.stdin.flush()
+    echoes, data = {}, b""
+    while True:
+        line = engine.p.stdout.readline()
+        if not line:
+            raise RuntimeError("engine closed mid-request:\n" + "".join(engine._err)[-2000:])
+        fields = line.decode("latin-1").split()
+        if fields[0] == "ECHO":
+            engine.p.stdout.read(int(fields[2]))
+            engine.p.stdout.readline()
+            echoes[int(fields[3])] = fields[4:]
+        elif fields[0] == "DATA":
+            data += engine.p.stdout.read(int(fields[2]))
+            engine.p.stdout.readline()
+        elif fields[0] == "ERROR":
+            raise RuntimeError(f"engine error: {line!r}")
+        elif fields[0] == "DONE":
+            return echoes, data
+
+
+@unittest.skipUnless(ENGINE.exists(), "deepseek_v41 is not built")
+@unittest.skipUnless((FIXTURE / "model.safetensors").exists(),
+                     "tiny dsv41 fixture is absent (tools/make_dsv41_tiny.py)")
+class Dsv41PinTest(unittest.TestCase):
+    """A photo (SUBMIT pin=1) is restored only while the live state ends at it.
+
+    The shape is a closed menu scored option by option: the question is pinned,
+    option A is scored on top of it, then option B starts from the pin again.
+    By then the live state holds the question plus A: the window ring and the
+    compressor have moved past the pin and the position is past it, so B must be
+    prefilled cold. Both options must score exactly as on a cold engine."""
+
+    QUESTION = b"The capital of France is"
+    OPTION_A = b" Paris, and the river is the Seine"
+    OPTION_B = b" a city"
+
+    def spawn(self):
+        eng = ServeEngine(ENGINE, ["8"], {"SNAP": str(FIXTURE), "SERVE": "1"})
+        self.addCleanup(eng.p.stderr.close)
+        self.addCleanup(eng.p.stdout.close)
+        return eng
+
+    def cold(self, prompt, max_tok):
+        eng = self.spawn()
+        try:
+            return score(eng, "1", prompt, max_tok)
+        finally:
+            eng.close()
+
+    def assertScores(self, got, want, message):
+        """Same positions, token ids and DATA bytes; logprobs to 1e-4, because a
+        device prefill of 24 rows and one of 58 may round the same row apart."""
+        self.assertEqual(got[1], want[1], message)
+        self.assertEqual(sorted(got[0]), sorted(want[0]), message)
+        for pos, fields in got[0].items():
+            ref = want[0][pos]
+            # The tail is `<logprob> <k>` and then k pairs of `<id> <logprob>`.
+            self.assertEqual(fields[1:2] + fields[2::2], ref[1:2] + ref[2::2],
+                             f"{message} (ids at {pos})")
+            for g, w in zip(fields[0:1] + fields[3::2], ref[0:1] + ref[3::2]):
+                self.assertAlmostEqual(float(g), float(w), delta=1e-4,
+                                       msg=f"{message} (logprob at {pos})")
+
+    def test_options_after_the_pin_score_as_cold(self):
+        q, a, b = self.QUESTION, self.OPTION_A, self.OPTION_B
+        warm = self.spawn()
+        score(warm, "1", q, 0, pin=True)
+        got_a = score(warm, "2", q + a, 0)
+        got_b = score(warm, "3", q + b, 8)
+        log = warm.close()
+        self.assertIn(f"[PREFIX] reusing {len(q)} of {len(q + a)}", log,
+                      "option A did not start from the pin, so nothing is proven:\n" + log)
+        echoes_a, data_a = self.cold(q + a, 0)
+        # Only the fresh positions are echoed on a resumed request, the first
+        # of them predicted by the pin's own logits.
+        self.assertScores(got_a, ({p: e for p, e in echoes_a.items() if p >= len(q)}, data_a),
+                          "option A, resumed from the pin, does not score as cold")
+        self.assertScores(got_b, self.cold(q + b, 8),
+                          "option B was restored from a pin the live state had run past")
+
+
 if __name__ == "__main__":
     unittest.main()

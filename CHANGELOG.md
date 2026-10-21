@@ -18,6 +18,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Fixed
+
+- `deepseek_v41`: a photo (`SUBMIT pin=1`) is restored only while the live
+  state ends exactly at it. After a request had run past the pin (option A of a
+  scored menu), the next request starting with it (option B) resumed from the
+  pin's length while the position, window ring and compressor stayed where A
+  left them, so B was scored and generated from the wrong state. It is now
+  prefilled cold; `test_dsv41_prefix_serve.Dsv41PinTest` compares both options
+  with a cold engine.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE
