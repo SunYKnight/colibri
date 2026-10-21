@@ -18,6 +18,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Changed
+
+- Vulkan chain: fp8 e4m3 decode matrices (fmt 12, DeepSeek V4.1/V4's dense
+  weights) run on `chain_gemv.comp` (16 bytes a lane, an exact bit-operation
+  e4m3 decode, a verify's rows sharing each weight load) instead of
+  `qmatmul.comp`'s word-a-lane `ldexp` GEMV, which on an RX 6900 XT read them
+  at 80-100 GB/s, about 75 ms of a DeepSeek V4.1 decode token.
+  `COLI_VK_CHAIN_GEMV_FP8=0` keeps `qmatmul.comp`.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE

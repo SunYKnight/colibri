@@ -1311,8 +1311,12 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
     int ok;
     /* the vectorized GEMV where the row is whole 16-byte steps: x staged where the row fits
-     * the staging with its pads, else read from its buffer (xg) */
-    int per = ti->fmt == 1 ? 16 : ti->fmt == 4 ? 32 : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
+     * the staging with its pads, else read from its buffer (xg); fp8 where its scale group
+     * is a power of two from 16, whole steps for the shader's shift, unless
+     * COLI_VK_CHAIN_GEMV_FP8=0 keeps it on qmatmul.comp's GEMV */
+    const char *e8 = ti->fmt == 12 ? getenv("COLI_VK_CHAIN_GEMV_FP8") : NULL;
+    int fp8 = ti->fmt == 12 && !(e8 && *e8 == '0') && ti->gs >= 16 && !(ti->gs & (ti->gs - 1));
+    int per = ti->fmt == 1 || fp8 ? 16 : ti->fmt == 4 ? 32 : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
     int xg = (ti->rowWords / 4) * per / 4 + (ti->rowWords / 4) * per / 32 > KC.gemv4_xs;
     int v4 = path < 0 && KC.gemv4 && per && ti->rowWords % 4 == 0 && ti->I % 4 == 0 &&
              (ti->fmt != 4 || (ti->gs > 0 && ti->gs % 32 == 0)) && (xg ? KC.gemv4x : KC.gemv4);
@@ -1366,6 +1370,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         KC.st.gemv_xg += xg;
         VkPipeline gp = nr > 1 ? (xg ? KC.gemv4xn : KC.gemv4n) : xg ? KC.gemv4x : KC.gemv4;
         ok = record(gp, bd, 4, &pc7, sizeof pc7, (uint32_t)wg, (uint32_t)((S + nr - 1) / nr), 1);
+        KC.st.fp8_gemvs += ok && fp8;
     }
     else if (path >= 0 && KC.tg && (ti->fmt == 1 || ti->fmt == 2 || (ti->fmt == 4 && ti->gs >= 8 && ti->gs % 8 == 0)) &&
              ti->I % 64 == 0 && ti->O % 128 == 0 && ti->rowWords % 4 == 0) {
