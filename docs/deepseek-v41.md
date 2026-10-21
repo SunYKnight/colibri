@@ -360,7 +360,7 @@ and costs the contention. Anything that tries again has to start from that.
 | variable | default | what it does |
 |---|---|---|
 | `COLI_KV_PREFIX` | **off on this engine** | `1` reuses the previous turn's state when the new prompt begins with what that state was built from, instead of re-reading the transcript. Off by default here and on nowhere else: see "Reusing a turn" below for what it costs. |
-| `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. Off by default because `coli chat` shows the engine's stderr next to the answer. |
+| `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. `[v41] decode:` splits the wall clock of the steps after the prompt alone (disk, expert matmul, attention, head, engram, other) with their expert misses; with the dense chain `attention` is the wait for each layer's device frame, its projections and mHC included. `[v41] VRAM tier in decode:` is the share of a decode step's routed experts the expert tier took. Off by default because `coli chat` shows the engine's stderr next to the answer. |
 | `V41_READ_DEPTH` | 8 | expert tensors read at once when a step misses the cache (see above). `1` restores the serial read the engine used to do, for an A/B. |
 | `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated read-only copies of the checkpoint on other drives; expert reads split across the primary and every replica (see above). `SNAP_MIRROR` is the legacy alias. |
 | `COLI_MODEL_DIRS` | unset | `;`/`,`-separated directories holding **distinct** shards of the same container, so it can be split across drives with no second copy (see above). |
@@ -408,8 +408,10 @@ correctness; no speed has been measured).
 ([vulkan.md](vulkan.md#deepseek-v41-flash-and-deepseek-v4-on-the-chain)): the streams,
 the attention with its window ring, compressor and indexer, the engram's projection and
 gate, the mHC sites and the shared expert on the device, one host round trip per layer
-for the router and the routed experts; the host's state stays canonical (written back
-after every forward), so rollbacks, prefix reuse and a lost device need nothing extra.
+for the routed experts; with every layer there and `COLI_VK_DENSE` on, the router runs
+in the layer's frame and the head in a frame of its own (`COLI_VK_DSV41_ROUTER`,
+`COLI_VK_DSV41_HEAD`). The host's state stays canonical (written back after every
+forward), so rollbacks, prefix reuse and a lost device need nothing extra.
 Off by default on an integrated GPU (not measured on a V4.1 checkpoint); on the tiny
 fixtures every configuration gives the CPU's tokens (`tests/vulkan_engines.sh
 deepseek-chain`, `deepseek-chain-sanitize`).

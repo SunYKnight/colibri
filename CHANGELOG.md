@@ -18,6 +18,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Changed
+
+- deepseek_v41: with every layer on the dense chain and `COLI_VK_DENSE` on, the
+  head runs on the device during decode through the chain's GEMV
+  (`COLI_VK_DSV41_HEAD`). After a 2358-token prompt the per-matrix path found
+  the room taken by the prompt's chunk scratch and kept the head on the CPU for
+  the run (6.6 s of 64 tokens on a Radeon RX 6900 XT). A prompt's scratch now
+  goes back after the prompt and the head makes way before the next one. The
+  router runs in each layer's device frame (`COLI_VK_DSV41_ROUTER`) instead of
+  a submission of its own per layer, and `V41_STATS` adds `[v41] decode:` and
+  `[v41] VRAM tier in decode:` lines.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE
