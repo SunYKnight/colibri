@@ -27,6 +27,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   tokens; a v2.0.0-based build) it fell from 82.3 s to 4.36 s of device time.
   `COLI_VK_DSV41_ATTN=0` keeps `chain_dsv4.comp`'s kernel; DeepSeek V4's
   attention is unchanged.
+- deepseek_v41 on the Vulkan chain: a prompt's `wo_a` (8 rows or more, not a
+  verify's) runs tiled, 64 outputs x 64 rows a workgroup, each weight decoded
+  once per 64 rows (`chain_hgemm.comp`, `vkc_mla_hgemm`) instead of a GEMV per
+  row. On a Radeon RX 6900 XT (2358-token prompt; a v2.0.0-based build) it fell
+  from 17.5 s to 1.68 s of device time. `COLI_VK_DSV41_WOA=0` keeps the GEMV.
 
 ## [2.0.0] - 2026-10-06
 

@@ -1018,6 +1018,48 @@ static void test_hgemv(int fmt, int trans) {
     vkc_free(xb); vkc_free(gb); vkc_free(yb); coli_vk_tensor_free(t);
     free(W); free(x); free(g); free(ref); free(y);
 }
+/* vkc_mla_hgemm's tiled form (chain_hgemm.comp): rows and outputs past a 64 tile, I past
+ * a step of 32, x on quads inside wider rows, a gate; against the sums in double and
+ * vkc_mla_hgemv's GEMV; COLI_VK_DSV41_WOA=0 takes the GEMV */
+static void test_hgemm(int fmt, int S, int n, int I) {
+    int H = 3, hstride = n + 9, hoff = 5, O = (H - 1) * hstride + hoff + n + 2;
+    float *W = malloc((size_t)O * I * sizeof *W);
+    ColiVkTensor *t = mk_tensor(fmt, O, I, 0.1f, W);
+    if (!t) { CHECK(0, "hgemm fmt %d: upload", fmt); free(W); return; }
+    int xseg = I + 4, xrow = H * xseg + 4, yseg = n + 2, yrow = H * yseg + 1;
+    float *x = fvec((size_t)S * xrow + 8, 1.f), *g = fvec((size_t)S * H * n, 2.f);
+    float *ref = calloc((size_t)S * yrow, sizeof *ref);
+    for (int s = 0; s < S; s++) for (int h = 0; h < H; h++) for (int o = 0; o < n; o++) {
+        const float *xs = x + 8 + (size_t)s * xrow + h * xseg;
+        double a = 0; for (int i = 0; i < I; i++) a += (double)W[(size_t)(h * hstride + hoff + o) * I + i] * xs[i];
+        ref[(size_t)s * yrow + h * yseg + o] = (float)a * sigm(g[(size_t)s * H * n + h * n + o]);
+    }
+    VkcBuf *xb = up(x, (size_t)S * xrow + 8), *gb = up(g, (size_t)S * H * n);
+    VkcBuf *yb = vkc_buf((size_t)S * yrow * 4, VKC_DEV);
+    VkcHgemv p = {0, S, H, n, hstride, hoff, 8, xrow, xseg, 0, yrow, yseg, 0, H * n, 1};
+    float *y[3];
+    unsigned long long tiled[3];
+    int ok = 1;
+    for (int k = 0; k < 3; k++) {   /* the tiled form, then the GEMV: COLI_VK_DSV41_WOA=0, a verify's rows */
+        if (k == 1) setenv("COLI_VK_DSV41_WOA", "0", 1);
+        if (k == 2) vkc_gemm_rows(0);
+        VkcStats s0, s1; vkc_stats(&s0);
+        ok &= vkc_begin() && vkc_zero(yb, 0, (size_t)S * yrow) && vkc_mla_hgemm(t, xb, yb, gb, &p) && vkc_submit(1);
+        vkc_stats(&s1);
+        tiled[k] = s1.hgemms - s0.hgemms;
+        y[k] = down(yb, 0, (size_t)S * yrow);
+        unsetenv("COLI_VK_DSV41_WOA");
+        vkc_gemm_rows(-1);
+    }
+    double e = relerr(y[0], ref, (size_t)S * yrow, 1e-3), eg = relerr(y[1], ref, (size_t)S * yrow, 1e-3);
+    int same = !memcmp(y[1], y[2], (size_t)S * yrow * 4);
+    CHECK(ok && e < 2e-5 && eg < 2e-5 && same && tiled[0] == 1 && tiled[1] == 0 && tiled[2] == 0,
+          "hgemm fmt %d S %d n %d I %d: ok %d err %.2e, the GEMV's %.2e, a verify's the GEMV's bits %d "
+          "(%llu/%llu/%llu tiled)", fmt, S, n, I, ok, e, eg, same, tiled[0], tiled[1], tiled[2]);
+    printf("  hgemm fmt %d S %d n %d I %d: rel err %.2e tiled, %.2e the GEMV\n", fmt, S, n, I, e, eg);
+    vkc_free(xb); vkc_free(gb); vkc_free(yb); coli_vk_tensor_free(t);
+    free(W); free(x); free(g); free(ref); free(y[0]); free(y[1]); free(y[2]);
+}
 
 /* interleaved and rotate-half RoPE, in place and into another place; LayerNorm */
 static void test_mla_rows(void) {
@@ -4099,6 +4141,12 @@ int main(int argc, char **argv) {
     else {
         int hf[9] = {1, 2, 4, 5, 7, 10, 11, 12, 13};
         for (int k = 0; k < 9; k++) if (hf[k] != 7) { test_hgemv(hf[k], 0); test_hgemv(hf[k], 1); }
+        {   /* the tiled form, every format (the random stream kept) */
+            unsigned rng_was = rng;
+            for (int k = 0; k < 9; k++) if (hf[k] != 7) test_hgemm(hf[k], 70, 70, 128);
+            test_hgemm(12, 9, 64, 100); test_hgemm(1, 130, 20, 36);
+            rng = rng_was;
+        }
         test_mla_rows();
         printf("mla ops done\n");
         /* H Q R V K q_lora D S pos kv_start style split list gate fq fkv fo */

@@ -1846,7 +1846,8 @@ static int mla_rowop(int mode, VkcBuf *x, VkcBuf *aux, VkcBuf *y, const VkcMlaRo
 int vkc_mla_rope(VkcBuf *x, VkcBuf *cs, VkcBuf *y, const VkcMlaRow *p) { KC.kind = PK_ROPE; return mla_rowop(1, x, cs, y, p); }
 int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p) { KC.kind = PK_NORM; return mla_rowop(2, x, prm, y, p); }
 
-int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+static VkPipeline hgemm_pipe(void);   /* chain_hgemm.comp, loaded with chain_dsv4's (below) */
+static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p, int tile) {
     KC.kind = PK_MLAW;
     ColiVkTensorInfo ti;
     if (!KC.mla_ok || !open_frame() || KC.lost || !vkc_tensor_info(t, &ti) || p->S < 1 || p->S > 65535 ||
@@ -1860,10 +1861,26 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
              p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
     VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1), B(pc.has_gate ? gate : NULL, 0)};
     if (p->trans) return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1);
+    /* the tiled form; never for a verify's rows (vkc_gemm_rows(0)), which get a decode step's bits */
+    const char *woa = getenv("COLI_VK_DSV41_WOA");
+    VkPipeline hp = tile && p->S >= 8 && KC.gemm_rows != 0 && !(woa && *woa == '0') && ti.I % 4 == 0 &&
+                    p->x_off % 4 == 0 && p->x_row % 4 == 0 && p->x_seg % 4 == 0 ? hgemm_pipe() : VK_NULL_HANDLE;
+    if (hp) {   /* 64 outputs x 64 rows of a head per workgroup */
+        int ok = record(hp, bd, 5, &pc, sizeof pc, (uint32_t)((p->n + 63) / 64), (uint32_t)((p->S + 63) / 64),
+                        (uint32_t)p->H);
+        KC.st.hgemms += ok;
+        return ok;
+    }
     /* rows: a subgroup each, grid-stride (at least four subgroups a workgroup) */
     int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;
     if (wg > 4096) wg = 4096;
     return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)wg, (uint32_t)p->S, 1);
+}
+int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+    return hgemv_run(t, x, y, gate, p, 0);
+}
+int vkc_mla_hgemm(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+    return hgemv_run(t, x, y, gate, p, 1);
 }
 
 #define VKC_DSA_GRID 32   /* positions (pools, columns) from which the indexers score on a grid */
@@ -3214,11 +3231,13 @@ void vkc_shutdown(void) {
 }
 
 /* ---- DeepSeek V4.1 Flash and DeepSeek V4 attention (chain_dsv4.comp) ------------------
- * Its own optional pipeline: without the shader only these ops decline. With it, an
- * optional one: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
- * memory). */
-static struct { VkShaderModule mod, amod; VkPipeline pipe, apipe; int ksz; } g_d4[2];
+ * Its own optional pipeline: without the shader only these ops decline. With it, two
+ * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
+ * memory) and chain_hgemm.comp (vkc_mla_hgemm's tiled form). */
+static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, hpipe; int ksz; } g_d4[2];
 #define D4 (g_d4[g_kd])
+/* chain_hgemm.comp's two tiles of 64 x 9 vec4s: above Vulkan's 16 KiB minimum */
+#define HGEMM_SHARED 18432u
 /* a shader next to qmatmul.spv, or none without a message: the optional ones */
 static VkShaderModule opt_module(const char *file) {
     char path[1200];
@@ -3250,17 +3269,19 @@ static void dsv4_init(void) {
         VkSpecializationInfo si = {1, &me, 4, &v};
         if ((D4.apipe = make_pipe(D4.amod, &si))) D4.ksz = ksz;
     }
+    if (shm >= HGEMM_SHARED && (D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[2] = {D4.pipe, D4.apipe};
-    VkShaderModule mm[2] = {D4.mod, D4.amod};
-    for (int i = 0; i < 2; i++) {
+    VkPipeline pp[3] = {D4.pipe, D4.apipe, D4.hpipe};
+    VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
+    for (int i = 0; i < 3; i++) {
         if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
         if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     }
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
+static VkPipeline hgemm_pipe(void) { return D4.hpipe; }
 
 /* the shader reads one block of 32 words: the mode, then the op's fields */
 typedef struct { int mode; int w[31]; } Dsv4PC;

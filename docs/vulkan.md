@@ -2637,6 +2637,15 @@ counts the kernel's dispatches.
 `COLI_VK_DSV41_ATTN=0` keeps `chain_dsv4.comp`'s kernel, `COLI_VK_DSV41_ATTN_HG` sets HG
 ([ENVIRONMENT.md](ENVIRONMENT.md)).
 
+The same run spent 17.5 s in `wo_a` (`mla weights`): `chain_hgemv.comp` decodes all 8
+groups of 1024 x 4096 fp8 weights again for each row. A prompt's `wo_a` (`vkc_mla_hgemm`,
+8 rows or more, not a verify's, which keep a decode step's bits) takes `chain_hgemm.comp`:
+64 outputs x 64 rows of a group a workgroup, the weights of each step of 32 decoded once
+into shared memory, as `qmatmul_gemm.comp` does (18 KiB; a device with less keeps the
+GEMV). `wo_a` fell to 1.68 s, the device time with both kernels from 122.4 to 28.6 s; the
+same `[VK] deepseek_v41 chain:` line counts its dispatches. `COLI_VK_DSV41_WOA=0` keeps the
+GEMV.
+
 `make vk-chain-check VK=1` checks them against references transcribed from
 `deepseek_v41.c` (and V4's rounding variant): the attention over lists of window and
 compressed rows with skipped entries and a row with none (within 1.1e-6 of the largest
@@ -2646,7 +2655,8 @@ the candidate mask and the top-k list slot for slot on scores exact in float on 
 sides, ties included, with and without a mask, and the engram gate (within 2e-6).
 `chain_dsattn` at every HG against the scalar kernel (within 2e-5, 64 heads of 512 and
 lists of 2900 entries), each row in a frame of its own giving the whole op's bits, the
-split cache's staged rows the whole op's bits.
+split cache's staged rows the whole op's bits; `chain_hgemm` in every format against sums
+in double (within 2e-5), a verify's rows the GEMV's bits.
 
 ## Big prompt chunks and expert streaming
 

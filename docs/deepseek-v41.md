@@ -410,8 +410,9 @@ the attention with its window ring, compressor and indexer, the engram's project
 gate, the mHC sites and the shared expert on the device, one host round trip per layer
 for the router and the routed experts; the host's state stays canonical (written back
 after every forward), so rollbacks, prefix reuse and a lost device need nothing extra.
-The sparse attention reads each listed kv row once per group of heads
-(`chain_dsattn.comp`: [vulkan.md](vulkan.md#deepseek-v41-flash-and-deepseek-v4s-attention-vkc_dsv4)).
+The sparse attention reads each listed kv row once per group of heads and a prompt's
+`wo_a` runs tiled (`chain_dsattn.comp`, `chain_hgemm.comp`:
+[vulkan.md](vulkan.md#deepseek-v41-flash-and-deepseek-v4s-attention-vkc_dsv4)).
 Off by default on an integrated GPU (not measured on a V4.1 checkpoint); on the tiny
 fixtures every configuration gives the CPU's tokens (`tests/vulkan_engines.sh
 deepseek-chain`, `deepseek-chain-sanitize`).

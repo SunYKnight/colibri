@@ -262,9 +262,14 @@ int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p);
  * trans 0: y[s][h][o] = W[row o] . x[s][h][0..I), o < n (has_gate: times
  *          sigmoid(gate[g_off + s*g_row + h*n + o]));
  * trans 1: y[s][h][i] = sum_d W[row d][i] * x[s][h][d], d < n, i < I.
- * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg. */
+ * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg.
+ * vkc_mla_hgemm: the same op, trans 0, from 8 rows in the tiled form (chain_hgemm.comp:
+ * each weight decoded once per 64 rows; the sums in another order) where the shader is
+ * there, x's offsets, strides and I are multiples of 4, no verify is recording
+ * (vkc_gemm_rows(0)) and COLI_VK_DSV41_WOA is not 0; vkc_mla_hgemv's otherwise. */
 typedef struct { int trans, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg, g_off, g_row, has_gate; } VkcHgemv;
 int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p);
+int vkc_mla_hgemm(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p);
 /* chain_dsa.comp mode 0: row s (position pos_base + s) scores its pos_base+s+1 positions
  * as (sum_h [d_h > 0] w_h d_h) * wscale, d_h = (q_h . k_t) * qscale (q at q_off +
  * s*q_row, IH x ID; w at w_off + s*w_row; k_t at k_off + t*k_row), into sc[s*sc_row + t],
@@ -857,6 +862,7 @@ typedef struct {
     unsigned long long attn_dec;       /* decode attentions split over their positions' blocks (chain_attn_dec.comp) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
     unsigned long long ds_attn;        /* DeepSeek sparse attentions on chain_dsattn.comp (coalesced) */
+    unsigned long long hgemms;         /* per-head block matmuls on chain_hgemm.comp (tiled) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */
