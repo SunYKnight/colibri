@@ -1129,10 +1129,12 @@ static void zero_now(VkcBuf *b) {
     vkc_zero(b, 0, b->bytes / 4);
     if (!was_open) vkc_submit(1);
 }
-int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
+static int slice_rows(double per, int S);
+static void slice_used(double work);
+/* one piece of an upload, into the open frame */
+static int write_piece(VkcBuf *dst, size_t doff, const uint8_t *src, size_t bytes) {
     VkcFrame *f = open_frame();
     if (!f || KC.lost) return 0;
-    if (!bytes) return 1;
     /* always through the staging, even into host-visible memory: the copy runs in
      * frame order, after the ops recorded before it (a direct memcpy would not) */
     size_t at = (f->stage_used + 15) & ~(size_t)15;
@@ -1156,7 +1158,28 @@ int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
     memcpy(f->stage->ptr + at, src, bytes);
     f->stage_used = at + bytes;
     KC.st.bytes_up += bytes;
-    return copy_bytes(dst, off * 4, f->stage, at, bytes);
+    return copy_bytes(dst, doff, f->stage, at, bytes);
+}
+/* A byte uploaded counts 2 of vkc_slice's units: 2^32 is 2 GiB, about 170 ms at PCIe's
+ * 12 GB/s. Under a budget an upload goes in pieces of up to a MiB as the open frame takes
+ * them: the mirror of a long context's cache rewritten whole is many frames, not one. */
+#define VKC_W_UP 2.0
+#define VKC_UP_PIECE ((size_t)1 << 20)
+int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
+    VkcFrame *f = open_frame();
+    if (!f || KC.lost) return 0;
+    const uint8_t *s = src;
+    size_t doff = off * 4;
+    while (bytes) {
+        size_t unit = bytes < VKC_UP_PIECE ? bytes : VKC_UP_PIECE, units = (bytes + unit - 1) / unit;
+        int n = slice_rows((double)unit * VKC_W_UP, units > 65536 ? 65536 : (int)units);
+        if (n < 1) return 0;
+        size_t piece = (size_t)n * unit < bytes ? (size_t)n * unit : bytes;
+        if (!write_piece(dst, doff, s, piece)) return 0;
+        slice_used((double)piece * VKC_W_UP);
+        s += piece; doff += piece; bytes -= piece;
+    }
+    return 1;
 }
 int vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes) {
     if (!vkc_ready()) return 0;
@@ -1183,11 +1206,14 @@ int vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes) {
  * that: a multiply-add of a tiled GEMM 1/16 (x and the weights staged in shared memory),
  * of a GEMV 1/4 (every weight decoded again for each row), of the indexer's scores 1/4 on
  * the grid (mode 10: a wave's lanes share a key) and 1/2 a workgroup a row (modes 3 and 9:
- * each lane its own key row). */
+ * each lane its own key row); a selection's column 16 (read once per bit of its threshold
+ * and scanned once more, a barrier a pass). */
 #define VKC_W_ATTN 1.0
 #define VKC_W_GEMM (1.0 / 16)
 #define VKC_W_GEMV (1.0 / 4)
 #define VKC_W_LIST (1.0 / 2)
+#define VKC_W_PICK 16.0
+size_t vkc_ssbo_range(void) { return KC.core.ssbo_range; }
 long long vkc_slice(long long budget) {
     long long was = KC.slice;
     KC.slice = budget > 0 ? budget : 0;
@@ -1214,6 +1240,27 @@ static int slice_rows(double per, int S) {
     return n >= S ? S : n < 1 ? 1 : (int)n;
 }
 static void slice_used(double work) { if (KC.slice > 0) KC.fwork += work; }
+/* An op of S rows of gx workgroups each along x, `unit` work a workgroup and `per` a row:
+ * rec(u, r0, n, x0, m) records rows r0.. (n) x workgroups x0.. (m) into the open frame.
+ * Whole rows while one fits the budget (vkc_slice), else a row's workgroups in pieces:
+ * the work of a frame stays bounded however long a row is. */
+typedef int (*GridRec)(void *u, int r0, int n, int x0, int m);
+static int slice_grid(int S, int gx, double per, double unit, GridRec rec, void *u) {
+    for (int r0 = 0; r0 < S; ) {
+        int whole = KC.slice <= 0 || per <= (double)KC.slice;
+        int n = whole ? slice_rows(per, S - r0) : 1;
+        if (n < 1) return 0;
+        for (int x0 = 0; x0 < gx; ) {
+            int m = whole ? gx : slice_rows(unit, gx - x0);
+            if (m < 1 || !rec(u, r0, n, x0, m)) return 0;
+            if (!whole) slice_used(unit * m);
+            x0 += m;
+        }
+        if (whole) slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
+}
 
 /* ---- matmul ---------------------------------------------------------------------- */
 void vkc_gemm_rows(int rows) { KC.gemm_rows = rows; }
@@ -3378,42 +3425,98 @@ int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf 
                      B(ring, 1)};
     return dsv4_rec(PK_DSA, 2, p, sizeof *p, bd, 8, 1, 1);
 }
-int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) {
-    /* queries above 4096 floats: mode 9, the same sums with the queries read from memory */
-    int wide = p->IH > 64 || p->IH * p->ID > 4096;
-    if (p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 4096 || p->ID < 1 || p->ratio < 1 ||
-        p->width < 0 || p->sc_row < p->width || (p->mask_row > 0 && !mask)) return 0;
-    if (p->width == 0) return open_frame() && !KC.lost;
-    /* many columns: on a grid of 256 / IH columns a workgroup (mode 10, the same bits) */
-    int g = dsa_grid_on() && p->IH <= 256 && p->width >= VKC_DSA_GRID, P = g ? 256 / p->IH : 1;
-    /* a row scores the columns its position reaches, at most the last row's */
-    int reach = (p->pos_base + p->S) / p->ratio;
-    double per = (double)(reach < p->width ? reach : p->width) * p->IH * p->ID * (g ? VKC_W_GEMV : VKC_W_LIST);
-    for (int r0 = 0; r0 < p->S; ) {
-        int n = slice_rows(per, p->S - r0);
-        if (n < 1) return 0;
-        VkcDsScore a = *p;
-        a.S = n; a.pos_base += r0; a.q_off += r0 * p->q_row; a.w_off += r0 * p->w_row; a.sc_off += r0 * p->sc_row;
-        a.mask_off += r0 * p->mask_row;
-        VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(p->mask_row > 0 ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
-        if (!(g ? dsv4_rec(PK_DSA, 10, &a, sizeof a, bd, 6, (uint32_t)((p->width + P - 1) / P), (uint32_t)n)
-                : dsv4_rec(PK_DSA, wide ? 9 : 3, &a, sizeof a, bd, 6, (uint32_t)n, 1))) return 0;
-        slice_used(per * n);
-        r0 += n;
+/* The rows r0.. (n) of a score op, its workgroups x0.. (m) of P columns each from c0: mode
+ * 10's (m, n) grid, or modes 3 and 9 a workgroup a row over those columns. */
+typedef struct { VkcDsScore p; int g, wide, P; VkcBind *bd; } ScoreRec;
+static int score_rec(void *u, int r0, int n, int x0, int m) {
+    const ScoreRec *s = u;
+    const VkcDsScore *p = &s->p;
+    VkcDsScore a = *p;
+    a.S = n; a.pos_base += r0; a.q_off += r0 * p->q_row; a.w_off += r0 * p->w_row; a.mask_off += r0 * p->mask_row;
+    a.sc_off += r0 * p->sc_row - p->c0;   /* the shader's columns are absolute */
+    for (int x = 0; x < m; x += 65535) {   /* within the grid's limit */
+        int k = m - x < 65535 ? m - x : 65535, e = p->c0 + (x0 + x + k) * s->P;
+        a.c0 = p->c0 + (x0 + x) * s->P; a.width = e < p->width ? e : p->width;
+        if (!(s->g ? dsv4_rec(PK_DSA, 10, &a, sizeof a, s->bd, 6, (uint32_t)k, (uint32_t)n)
+                   : dsv4_rec(PK_DSA, s->wide ? 9 : 3, &a, sizeof a, s->bd, 6, (uint32_t)n, 1))) return 0;
     }
     return 1;
 }
-int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p) {
-    if (p->S < 1 || p->S > 65535 || p->block < 1 || p->ratio < 1 || p->width < 0 ||
-        (p->width + p->block - 1) / p->block > 4096 || p->mask_row < p->width) return 0;
-    VkcBind bd[7] = {B(sc, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(mask, 1)};
-    return dsv4_rec(PK_DSA, 4, p, sizeof *p, bd, 7, (uint32_t)p->S, 1);
+int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) {
+    /* queries above 4096 floats: mode 9, the same sums with the queries read from memory */
+    int wide = p->IH > 64 || p->IH * p->ID > 4096, lists = p->mask_row > 0;
+    if (p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 4096 || p->ID < 1 || p->ratio < 1 || p->c0 < 0 ||
+        p->blk < 0 || (p->blk > 0 && !lists) || p->width < p->c0 || p->sc_row < p->width - p->c0 ||
+        (lists && !mask)) return 0;
+    int span = p->width - p->c0;
+    if (span == 0) return open_frame() && !KC.lost;
+    /* many columns: on a grid of 256 / IH columns a workgroup (mode 10, the same bits) */
+    int g = dsa_grid_on() && p->IH <= 256 && span >= VKC_DSA_GRID, P = g ? 256 / p->IH : 256;
+    /* a row scores the columns up to the last row's reach (a block list's: any of them) */
+    int reach = (p->pos_base + p->S) / p->ratio, end = p->blk > 0 || reach > p->width ? p->width : reach;
+    double qk = (double)p->IH * p->ID * (g ? VKC_W_GEMV : VKC_W_LIST), cols = end > p->c0 ? end - p->c0 : 0;
+    VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(lists ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
+    ScoreRec s = {*p, g, wide, P, bd};
+    return slice_grid(p->S, (span + P - 1) / P, cols * qk, P * qk, score_rec, &s);
+}
+typedef struct { const void *p; VkcBind *bd; int nb; } RowRec;   /* an op's fields and bindings */
+static int blockmax_rec(void *u, int r0, int n, int x0, int m) {
+    const RowRec *r = u;
+    VkcDsBlockMax a = *(const VkcDsBlockMax *)r->p;
+    a.S = n; a.pos_base += r0; a.sc_off += r0 * a.sc_row; a.bm_off += r0 * a.bm_row;
+    int nb = (a.cw + a.block - 1) / a.block;
+    return dsv4_rec(PK_DSA, 13, &a, sizeof a, r->bd, r->nb, (uint32_t)((nb + 255) / 256), (uint32_t)n);
+}
+int vkc_dsv4_blockmax(VkcBuf *sc, VkcBuf *bm, const VkcDsBlockMax *p) {
+    if (p->S < 1 || p->S > 65535 || p->block < 1 || p->ratio < 1 || p->c0 < 0 || p->cw < 0 || p->c0 % p->block ||
+        (p->cw % p->block && p->c0 + p->cw < p->width)) return 0;
+    if (p->cw == 0) return open_frame() && !KC.lost;
+    VkcBind bd[6] = {B(sc, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(bm, 1)};
+    RowRec r = {p, bd, 6};
+    return slice_grid(p->S, 1, p->cw * VKC_W_GEMV, p->cw * VKC_W_GEMV, blockmax_rec, &r);
+}
+static int topk_rec(void *u, int r0, int n, int x0, int m) {
+    const RowRec *r = u;
+    VkcDsTopk a = *(const VkcDsTopk *)r->p;
+    a.S = n; a.sc_off += r0 * a.sc_row; a.l_off += r0 * a.l_row;
+    return dsv4_rec(PK_DSA, 5, &a, sizeof a, r->bd, r->nb, (uint32_t)n, 1);
 }
 int vkc_dsv4_topk(VkcBuf *sc, VkcBuf *list, const VkcDsTopk *p) {
     if (p->S < 1 || p->S > 65535 || p->topk < 0 || p->width < 0 || (p->order && p->topk > 4096)) return 0;
     if (p->topk == 0) return open_frame() && !KC.lost;
     VkcBind bd[7] = {B(sc, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(list, 1)};
-    return dsv4_rec(PK_DSA, 5, p, sizeof *p, bd, 7, (uint32_t)p->S, 1);
+    RowRec r = {p, bd, 7};
+    return slice_grid(p->S, 1, p->width * VKC_W_PICK, p->width * VKC_W_PICK, topk_rec, &r);
+}
+static int part_rec(void *u, int r0, int n, int x0, int m) {
+    const RowRec *r = u;
+    const VkcDsPart *p = r->p;
+    VkcDsPart a = *p;
+    int from = x0 * p->range;
+    a.S = n; a.t0 += from; a.cw = p->cw - from < m * p->range ? p->cw - from : m * p->range;
+    a.sc_off += r0 * p->sc_row + from; a.p_off += r0 * p->p_row; a.mask_off += r0 * p->mask_row;
+    return dsv4_rec(PK_DSA, 11, &a, sizeof a, r->bd, r->nb, (uint32_t)m, (uint32_t)n);
+}
+int vkc_dsv4_topk_part(VkcBuf *sc, VkcBuf *mask, VkcBuf *pv, VkcBuf *pc, const VkcDsPart *p) {
+    if (p->S < 1 || p->S > 65535 || p->range < 1 || p->topk < 1 || p->t0 < 0 || p->t0 % p->range || p->cw < 0 ||
+        (p->cw + p->range - 1) / p->range > 65535 || p->blk < 0 || (p->blk > 0 && !mask)) return 0;
+    if (p->cw == 0) return open_frame() && !KC.lost;
+    VkcBind bd[7] = {B(sc, 0), B(NULL, 0), B(NULL, 0), B(p->blk > 0 ? mask : NULL, 0), B(NULL, 0), B(pv, 1), B(pc, 1)};
+    RowRec r = {p, bd, 7};
+    return slice_grid(p->S, (p->cw + p->range - 1) / p->range, p->cw * VKC_W_PICK, p->range * VKC_W_PICK, part_rec, &r);
+}
+static int merge_rec(void *u, int r0, int n, int x0, int m) {
+    const RowRec *r = u;
+    VkcDsMerge a = *(const VkcDsMerge *)r->p;
+    a.S = n; a.p_off += r0 * a.p_row; a.l_off += r0 * a.l_row;
+    return dsv4_rec(PK_DSA, 12, &a, sizeof a, r->bd, r->nb, (uint32_t)n, 1);
+}
+int vkc_dsv4_topk_merge(VkcBuf *pv, VkcBuf *pc, VkcBuf *list, const VkcDsMerge *p) {
+    if (p->S < 1 || p->S > 65535 || p->slots < 1 || p->topk < 1 || p->p_row < p->slots * p->topk) return 0;
+    VkcBind bd[7] = {B(pv, 0), B(NULL, 0), B(NULL, 0), B(pc, 0), B(NULL, 0), B(NULL, 0), B(list, 1)};
+    RowRec r = {p, bd, 7};
+    double per = (double)p->slots * p->topk * VKC_W_PICK;
+    return slice_grid(p->S, 1, per, per, merge_rec, &r);
 }
 int vkc_dsv4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *x, const VkcDsEngram *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1) return 0;

@@ -1891,6 +1891,27 @@ tier's line its longest batch. On the RX 6900 XT (2358 rows in chunks of 1536, a
 the default budget, 2^31) the longest submission was 125 ms in 1733 submissions, and the
 prompt that had reset the card ran through.
 
+No submission grows with the context either. The indexer scores a row in passes of whole
+ranges of `COLI_VK_DSV41_TOPK_RANGE` columns (32768) as the scratch takes them, each
+range's top-k into a partial list, the lists merged into the row's (`vkc_dsv4_topk_part`,
+`vkc_dsv4_topk_merge`: the same list), so its scratch is a range a row, not the context,
+and a chunk keeps the first forward's bytes (a scratch the device refuses is given back
+and a quarter of the rows tried, down to one). A row whose scores alone pass the budget
+goes by pieces of its columns. The candidate source's blocks come from block maxima and
+the same top-k as a list (`vkc_dsv4_blockmax`), any number of them, and the layers after
+it score only the listed blocks' columns; before, the candidate op took 4096 blocks and
+a prompt past 32768 positions of V4.1 Flash gave the device up. Uploads (a long
+context's mirrors rewritten) and selections count against the budget, and a decode
+step's frames too; a turn's decode steps get a line of their own:
+
+```
+[VK] deepseek_v41 chain: a decode turn of 3 steps at positions 4200..4202: ... submissions (0 cut by COLI_VK_ATTN_SLICE=4294967296), the longest ... ms on the device; ...
+```
+
+On the RX 6900 XT (an earlier form of this change, at 2^31 of the budget): the longest
+submission of an 8192-row prompt chunked by 1536 grew 181 -> 335 ms from 0-8k to 24-32k
+positions before, and stayed 28-35 ms from 0 to 64k positions after.
+
 **Declined** (the CPU runs the layers, the watermarks follow): `V41_TRACE`, prompts only
 when the forward has two rows or fewer, and a model the ops or the chain do not take: a
 head above 1024 floats, a window plus top-k above 3072 entries, an indexer above 64 heads
@@ -2636,9 +2657,10 @@ of their own (`chain_dsv4.comp`), optional like the MLA ones:
 | `vkc_dsv4_attn` | the sparse attention of `sparse_attn.h`: per row a list of window rows, compressed rows and skipped entries; the sink in the denominator only, the value sum and the denominator in list order; optionally DeepSeek V4's roundings (the weights and the output to bf16) |
 | `vkc_dsv4_rope` | RoPE on interleaved pairs in place from a host table, forward or inverse (the attention output's un-rotation) |
 | `vkc_dsv4_compress` | the compressor's rolling group: each row's kv and score rows into the ring slot of its position, the per-channel softmax pooling when a group completes; DeepSeek V4's overlapping form (two halves, a position bias per slot) too |
-| `vkc_dsv4_score` | the indexer's scores: the relu-gated, head-weighted dot of each reachable compressed row, a candidate mask, -inf past the row's reach |
-| `vkc_dsv4_cand` | DeepSeek V4.1's candidate blocks: each block's best score, the newest block pinned, the best blocks kept whole |
+| `vkc_dsv4_score` | the indexer's scores: the relu-gated, head-weighted dot of each reachable compressed row, a candidate mask or a candidate block list, -inf past the row's reach; from a first column (a pass over part of a row), a row past the frame budget in pieces of its columns |
+| `vkc_dsv4_blockmax` | DeepSeek V4.1's candidate blocks' scores: each block's best score, the newest block pinned; `vkc_dsv4_topk` over them lists the blocks, for any number of blocks (the one-workgroup selection it replaces took 4096, 32768 positions of V4.1 Flash's ratio-1 layers) |
 | `vkc_dsv4_topk` | the top-k of the CPU's selection (ties to the lower column), in column order (V4.1) or by rank (V4), padded with skipped entries |
+| `vkc_dsv4_topk_part`, `vkc_dsv4_topk_merge` | the same selection in two steps: each range's best into a partial list, then the best of a row's partial lists, the whole row's list; a row's scores need not be held whole |
 | `vkc_dsv4_engram` | DeepSeek V4.1's engram gate on the residual streams |
 
 `make vk-chain-check VK=1` checks them against references transcribed from
@@ -2646,8 +2668,10 @@ of their own (`chain_dsv4.comp`), optional like the MLA ones:
 compressed rows with skipped entries and a row with none (within 1.1e-6 of the largest
 output on Lavapipe), RoPE both ways, the compressor over three calls with its ring
 carried (ratios 1 to 4, the overlapping form with its bias, within 2e-6), the scores,
-the candidate mask and the top-k list slot for slot on scores exact in float on both
-sides, ties included, with and without a mask, and the engram gate (within 2e-6).
+the candidate blocks and the top-k list slot for slot on scores exact in float on both
+sides, ties included, with and without a mask, whole and as the chain runs them (passes
+of ranges, partial lists merged, block lists, 4126 blocks, frames cut a workgroup at a
+time), and the engram gate (within 2e-6).
 
 ## Big prompt chunks and expert streaming
 
