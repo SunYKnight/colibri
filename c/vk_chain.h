@@ -119,6 +119,27 @@ int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);
+/* Frames cut by their work. While an engine sets a budget (vkc_slice, in COLI_VK_ATTN_SLICE's
+ * unit, vkc_attn_slice_budget; 0, the default, never cuts), vkc_matmul, vkc_mla_hgemv,
+ * vkc_dsv4_attn, vkc_dsv4_score, the indexer's selections (vkc_dsv4_topk, _topk_part,
+ * _topk_merge, _blockmax), vkc_kvs_ds and vkc_write count the work they record into the
+ * open frame and, when the next rows would pass the budget, submit the frame (not waited
+ * for) and record those rows in a new one, whose first barrier orders it after the last:
+ * no single submission runs for seconds (amdgpu resets a job after its lockup_timeout,
+ * 2 s by default for every queue on current kernels; Windows' TDR after 2 s). chain_dsv4's
+ * sparse attention counts rows x listed positions x heads x head dim; a tiled GEMM's
+ * multiply-add 1/16, a GEMV's 1/4, the indexer scores' 1/4 on the grid and 1/2 a workgroup
+ * a row, a selection's column 16, a byte uploaded 2 (vk_chain.c). A row whose work alone
+ * passes the budget goes in pieces where the op allows (the scores and the partial top-k
+ * by columns, an upload by MiB). A sliced op keeps the kernel its whole row count chose:
+ * no row's arithmetic changes. Returns the previous budget. */
+long long vkc_slice(long long budget);
+/* The longest frame's span on the device in ms (timestamps at its start and end), since the
+ * last call with reset; 0 when the queue has no timestamps. */
+double vkc_frame_peak(int reset);
+/* The largest range one binding addresses (maxStorageBufferRange): a buffer past it is
+ * refused (vkc_buf); 0 before vkc_init. */
+size_t vkc_ssbo_range(void);
 
 /* chain_norm.comp */
 typedef struct { int nseg, D, per_row, x_off, x_row, x_seg, y_off, y_row, y_seg, w_off, w_mod, flags; float eps, post; } VkcNorm;
@@ -169,7 +190,8 @@ long long vkc_attn_slice_budget(void);   /* COLI_VK_ATTN_SLICE below: rows x pos
  * x heads x head dim pass COLI_VK_ATTN_SLICE (2^32; 0 = never) record their rows in slices,
  * each ending its frame (submitted, not waited for) and the next in a new one: no single
  * submission of a big prompt chunk runs for seconds (a driver resets a job past its
- * timeout: amdgpu 10 s, Windows 2 s). The rows' arithmetic does not change. */
+ * timeout: amdgpu 2 s by default on current kernels, Windows 2 s). The rows' arithmetic
+ * does not change. deepseek_v41's chain takes the same budget for a whole frame (vkc_slice). */
 /* chain_dnconv.comp */
 typedef struct { int S, CD, CK, in_off, in_row, out_off, out_row, snap_row, order, w_off, ring_off, snap_off; } VkcDnConv;
 int  vkc_dnconv(VkcBuf *in, VkcBuf *w, VkcBuf *ring, VkcBuf *out, VkcBuf *snap, const VkcDnConv *p);
@@ -537,17 +559,33 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     out[pos / ratio]. ring: (1 + overlap) * ratio kv rows of P at
  *                     ring_off, then as many score rows.
  *   vkc_dsv4_score    the indexer's scores: row s (position pos_base + s) scores columns
- *                     j < lens = (pos + 1) / ratio (and mask[mask_off + s*mask_row + j] != 0
- *                     when mask_row > 0) as sum_h [dot > 0] dot * hw_h * wscale, dot = q_h .
- *                     key[j]; every other j < width scores -inf; into sc[sc_off + s*sc_row
- *                     + j]. IH <= 4096; IH <= 64 and IH*ID <= 4096 stage the queries in
- *                     shared memory, larger ones read them from memory (the same sums).
- *   vkc_dsv4_cand     the candidate blocks: per row, each block's best score, the block of
- *                     column lens - 1 pinned, then the best min(topb, blocks) blocks (the
- *                     lower on a tie), mask 1 on their columns. At most 4096 blocks.
- *   vkc_dsv4_topk     per row the min(topk, finite scores) largest, ties to the lower
- *                     column, as base + j into the list, ascending (order 0) or by rank
- *                     (order 1); -1 in the rest of the topk slots. topk <= 4096 for order 1.
+ *                     c0 <= j < width: j < lens = (pos + 1) / ratio (and mask[mask_off +
+ *                     s*mask_row + j] != 0 when mask_row > 0) as sum_h [dot > 0] dot * hw_h
+ *                     * wscale, dot = q_h . key[j]; every other j scores -inf; into
+ *                     sc[sc_off + s*sc_row + j - c0]. blk > 0: column j reads key j % blk
+ *                     of block mask[mask_off + s*mask_row + j/blk] (an ascending candidate
+ *                     block list, -1 none) instead. IH <= 4096; IH <= 64 and IH*ID <= 4096
+ *                     stage the queries in shared memory, larger ones read them from memory
+ *                     (the same sums). Under a frame budget (vkc_slice) a row past it is
+ *                     recorded in pieces of its columns.
+ *   vkc_dsv4_blockmax the candidate blocks' scores (select_candidate_blocks): per row
+ *                     each block of `block` columns with its columns in c0 .. c0+cw-1 (the
+ *                     scores at sc_off + s*sc_row from column c0) gets its best score below
+ *                     width, the block of column lens - 1 +inf, into bm[bm_off + s*bm_row
+ *                     + b]. vkc_dsv4_topk over them (base 0, order 0) lists the blocks, for
+ *                     any number of blocks.
+ *   vkc_dsv4_topk     per row the min(topk, finite scores) largest of the row at sc_off +
+ *                     s*sc_row, ties to the lower column, as base + j into the list,
+ *                     ascending (order 0) or by rank (order 1); -1 in the rest of the topk
+ *                     slots. topk <= 4096 for order 1.
+ *   vkc_dsv4_topk_part, vkc_dsv4_topk_merge  the same selection (order 0) in two steps,
+ *                     so a row's scores need not be held whole: _part takes the scores of
+ *                     columns t0 .. t0+cw-1 (at sc_off + s*sc_row from t0; t0 a multiple
+ *                     of range) and keeps each range's best topk (its scores to pv, its
+ *                     keys' columns, through the block list as vkc_dsv4_score's blk, to pc)
+ *                     in slot j/range of the row's lists at p_off + s*p_row; _merge keeps
+ *                     the best topk of a row's `slots` lists and writes base + column, as
+ *                     vkc_dsv4_topk would have from the row's whole scores.
  *   vkc_dsv4_engram   the engram gate: per (stream c, row s) the stream gains
  *                     sigmoid(signed sqrt(x . (qw * kw * key) * rms(x)^-1 * rms(key)^-1 /
  *                     sqrt(D))) * value; kv[s] = H keys of D, then the value.
@@ -562,12 +600,16 @@ typedef struct { int S, pos_base, ratio, P, D, overlap, kv_off, kv_row, sc_off, 
                  ring_off; } VkcDsComp;
 int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf *out, const VkcDsComp *p);
 typedef struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_row, k_off, k_row, mask_row, sc_row;
-                 float wscale; int sc_off, mask_off; } VkcDsScore;
+                 float wscale; int sc_off, mask_off, c0, blk; } VkcDsScore;
 int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p);
-typedef struct { int S, pos_base, ratio, width, block, topb, sc_row, mask_row; } VkcDsCand;
-int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p);
-typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order; } VkcDsTopk;
+typedef struct { int S, pos_base, ratio, width, block, c0, cw, sc_off, sc_row, bm_off, bm_row; } VkcDsBlockMax;
+int vkc_dsv4_blockmax(VkcBuf *sc, VkcBuf *bm, const VkcDsBlockMax *p);
+typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order, sc_off; } VkcDsTopk;
 int vkc_dsv4_topk(VkcBuf *sc, VkcBuf *list, const VkcDsTopk *p);
+typedef struct { int S, t0, cw, range, topk, sc_off, sc_row, p_off, p_row, mask_off, mask_row, blk; } VkcDsPart;
+int vkc_dsv4_topk_part(VkcBuf *sc, VkcBuf *mask, VkcBuf *pv, VkcBuf *pc, const VkcDsPart *p);
+typedef struct { int S, slots, topk, p_off, p_row, l_off, l_row, base; } VkcDsMerge;
+int vkc_dsv4_topk_merge(VkcBuf *pv, VkcBuf *pc, VkcBuf *list, const VkcDsMerge *p);
 typedef struct { int S, H, D, kv_off, kv_row, x_off, x_row, qw_off, kw_off; float eps; } VkcDsEngram;
 int vkc_dsv4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *x, const VkcDsEngram *p);
 /* DeepSeek V4's roundings, each the engine's C bit for bit (chain_dsv4.comp modes 7, 8):
@@ -849,6 +891,9 @@ typedef struct {
     unsigned long long gemv_xg;        /* decode GEMVs whose row is past the staging: x from its buffer (chain_gemv.comp XG) */
     unsigned long long attn_dec;       /* decode attentions split over their positions' blocks (chain_attn_dec.comp) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
+    unsigned long long slices;         /* extra submissions that cut a frame by its work (vkc_slice) */
+    unsigned long long frames_timed;   /* frames whose span the timestamps measured */
+    double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */

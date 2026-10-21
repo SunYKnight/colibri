@@ -2854,9 +2854,41 @@ v41_gate() {  # <tag> <env...> -- <argv...>
   local lg; lg=$(logits_close cpu.f32 vk.f32) || { echo "$lg"; fail "$tag: logits"; }
   echo "OK $tag: tokens = CPU (exit $rc_cpu), $lg, $(chain_count deepseek_v41 vk.log) chain forwards$(grep -q 'the device was lost' vk.log && echo ', the device lost and the CPU on')"
 }
+# v41_slice_gate <tag> <env...> -- <argv...>: v41_gate with every prompt frame cut to a row
+# (COLI_VK_ATTN_SLICE=1), frames counted as cut, then the logits of the same run uncut
+# (COLI_VK_ATTN_SLICE=0) bit for bit: a slice keeps its op's kernel and rows
+v41_slice_gate() {
+  local tag=$1; shift
+  v41_gate "$tag" COLI_VK_ATTN_SLICE=1 "$@"
+  local cuts
+  cuts=$(sed -n 's/^\[VK\] deepseek_v41 chain: [0-9]* forwards, .* \([0-9]*\) frames cut by COLI_VK_ATTN_SLICE.*/\1/p' \
+    vk.log | tail -1)
+  [ "${cuts:-0}" -gt 0 ] || { grep -a '\[VK\] deepseek_v41 chain' vk.log; fail "$tag: no frame was cut"; }
+  mv vk.f32 cut.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 \
+    COLI_VK_ATTN_SLICE=0 ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+  cmp -s cut.f32 vk.f32 || fail "$tag: the cut frames' logits differ from the uncut chain's"
+  echo "OK $tag: $cuts frames cut, logits = the uncut chain's bit for bit"
+}
 v41_chain_fixtures() {
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json > /dev/null
   $PY tools/make_dsv41_tiny.py --out dsv41_long --emit-ref dsv41_long/ref.json --prompt-len 40 --max-new 6 > /dev/null
+}
+# a long context: 4200 positions, a top-k of 16 and 24 candidate blocks of one column, so
+# the candidate source's 4200 blocks pass the 4096 one selection took. The reference's
+# tokens are the CPU's own (the PyTorch reference takes tens of minutes at 4200 positions):
+# v41_gate compares the chain with the CPU anyway.
+v41_ctx_fixture() {
+  $PY tools/make_dsv41_tiny.py --out dsv41_ctx --max-seq-len 8192 --index-topk 16 --cand-blocks 24 \
+    --cand-block-size 1 > /dev/null
+  local ids out
+  ids=$($PY -c "print(', '.join(str(3 + (i * 37 + i // 7) % 250) for i in range(4200)))")
+  echo "{\"prompt_ids\": [$ids], \"output_ids\": [0, 0, 0, 0]}" > dsv41_ctx/ref.json
+  out=$(SNAP=dsv41_ctx ./deepseek_v41 8 dsv41_ctx/ref.json 2> /dev/null) || true
+  [ -n "$out" ] || fail "deepseek_v41 4200-token context: the CPU printed no tokens"
+  echo "{\"prompt_ids\": [$ids], \"output_ids\": [${out// /, }]}" > dsv41_ctx/ref.json
 }
 # A published deepseek41 GGUF (tests/test_gguf_import.py write_deepseek41: IQ1_S experts
 # with IQ2_XXS, Q4_K and Q5_K in other layers, a Q5_K, Q6_K and Q8_0 trunk, BF16
@@ -3238,10 +3270,28 @@ family_deepseek_chain() {
   local cap f
   for cap in 1 2 8; do v41_gate "chain deepseek_v41 cap=$cap" SNAP=dsv41_tiny -- $cap dsv41_tiny/ref.json; done
   for cap in 2 8; do v41_gate "chain deepseek_v41 40-token prompt cap=$cap" SNAP=dsv41_long -- $cap dsv41_long/ref.json; done
+  # a 4200-token context: whole, in chunks of 300 with ranges of 64 columns (66 partial
+  # lists a row), and so with frames cut to 500000 (the scores of a row by their
+  # workgroups); the prompt's and the decode turn's lines with their longest submission
+  v41_ctx_fixture
+  v41_gate "chain deepseek_v41 4200-token context" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  v41_gate "chain deepseek_v41 4200-token context in ranges" SNAP=dsv41_ctx COLI_VK_DSV41_TOPK_RANGE=64 \
+    COLI_VK_CHAIN_ROWS=300 -- 8 dsv41_ctx/ref.json
+  v41_slice_gate "chain deepseek_v41 4200-token context in ranges, cut frames = uncut" SNAP=dsv41_ctx \
+    COLI_VK_DSV41_TOPK_RANGE=64 COLI_VK_CHAIN_ROWS=300 COLI_VK_ATTN_SLICE=500000 -- 8 dsv41_ctx/ref.json
+  grep -q "a prompt of 4200 rows at positions 0..4199 .* the longest [0-9.]* ms on the device" vk.log &&
+    grep -q "a decode turn of 3 steps at positions 4200..4202: .* the longest [0-9.]* ms on the device" vk.log ||
+    { cat vk.log; fail "the prompt's or the decode turn's longest submission is not reported"; }
   for f in 1 2 3 4 5; do v41_gate "chain deepseek_v41 DSpark spec=$f" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=$f -- 8 dsv41_tiny/ref.json; done
   v41_gate "chain deepseek_v41 DSpark spec=5, one cache slot" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 1 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 3" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 7" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 2 dsv41_long/ref.json
+  # a prompt's frames cut to a row each (COLI_VK_ATTN_SLICE=1): the CPU's tokens with the
+  # tier, and without it the uncut chain's logits bit for bit; a device lost between cuts
+  v41_gate "chain deepseek_v41 prompt frames cut to a row" SNAP=dsv41_long COLI_VK_ATTN_SLICE=1 -- 8 dsv41_long/ref.json
+  v41_slice_gate "chain deepseek_v41 cut frames = uncut" SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
+  FAULT_BACK=300 v41_gate "chain deepseek_v41 device lost between cut frames" SNAP=dsv41_long COLI_VK_ATTN_SLICE=1 \
+    -- 8 dsv41_long/ref.json
   CHAINMODE=2 v41_gate "chain deepseek_v41 prompts only" SNAP=dsv41_long -- 8 dsv41_long/ref.json
   CHAINMODE=2 v41_gate "chain deepseek_v41 prompts only, DSpark spec=2" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=2 -- 8 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 tier off" SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
@@ -4378,6 +4428,8 @@ kv_split_deepseek_v41() {
   for f in 1 3; do kv_v41_gate "kv deepseek_v41 DSpark spec=$f" 16 4 SNAP=dsv41_long V41_DSPARK=1 V41_SPEC_FORCE=$f -- 8 dsv41_long/ref.json; done
   kv_v41_gate "kv deepseek_v41 DSpark spec=5" 32 4 SNAP=dsv41_long V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_long/ref.json
   kv_v41_gate "kv deepseek_v41 prompt in chunks of 3" 16 4 SNAP=dsv41_long COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json
+  # the split's sparse attention cut with the rest of each prompt frame (a row each)
+  kv_v41_gate "kv deepseek_v41 prompt frames cut to a row" 16 4 SNAP=dsv41_long COLI_VK_ATTN_SLICE=1 -- 8 dsv41_long/ref.json
   CHAINMODE=2 kv_v41_gate "kv deepseek_v41 prompts only" 8 2 SNAP=dsv41_long -- 8 dsv41_long/ref.json
   kv_v41_gate "kv deepseek_v41 tier off" 16 4 SNAP=dsv41_long COLI_VK_TIER=0 -- 8 dsv41_long/ref.json
   kv_v41_gate "kv deepseek_v41 V41_INDEX_OWNER=1" 16 4 SNAP=dsv41_long V41_INDEX_OWNER=1 -- 8 dsv41_long/ref.json

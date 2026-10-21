@@ -1,7 +1,7 @@
 #version 450
 // DeepSeek V4.1 Flash's (and DeepSeek V4's) attention on the dense chain (vk_chain.c,
 // chain_dsv4; vk_chain.h: vkc_dsv4_*). The model is MQA over one KV row per position:
-// a sliding window of raw rows plus compressed rows a DSA indexer picks. Ten modes:
+// a sliding window of raw rows plus compressed rows a DSA indexer picks. Thirteen modes:
 //
 // mode 0, sparse attention with a sink (sparse_attn.h, coli_sparse_attend): one
 //   workgroup per (head h, row s). The row's list is list[l_off + s*l_row + j], j < cnt:
@@ -28,20 +28,19 @@
 //   the first. The ring: kv rows at ring_off, score rows after them ((1+overlap)*ratio
 //   rows of P each).
 // mode 3, the indexer's scores (deepseek_v41.c indexer_run): one workgroup per row s,
-//   position pos = pos_base + s, lens = (pos + 1) / ratio. For j < width: j < lens (and
-//   mask[mask_off + s*mask_row + j] != 0 when mask_row > 0) scores sum_h [dot > 0] dot *
-//   w_h, dot = q_h . key[j] (k_off + j*k_row), w_h = hw[w_off + s*w_row + h] * wscale; any
-//   other j scores -inf. Into sc[sc_off + s*sc_row + j]. Limits: IH <= 64, IH*ID <= 4096.
-// mode 4, the candidate blocks (model.py select_candidate_blocks): one workgroup per row
-//   s: the best score of each block of `block` columns of the row's first `width`, the
-//   block holding column lens - 1 pinned (+inf), then min(topb, blocks) times the best
-//   block above -inf (the lower block on a tie), each kept whole: mask[s*mask_row + j] =
-//   1 for its columns, 0 elsewhere. Limit: 4096 blocks.
-// mode 5, the top-k: one workgroup per row s: keep = min(topk, the scores above -inf);
-//   the keep largest, ties to the lower column (the CPU's selection), written as base + j
-//   to list[l_off + s*l_row + k], k < keep, in ascending column order (order 0) or by
-//   rank, score then column (order 1); -1 in the slots after them up to topk. The
-//   threshold is found by bisection on order-keeping integer keys (-0 counts as +0).
+//   position pos = pos_base + s, lens = (pos + 1) / ratio. For c0 <= j < width (c0 =
+//   v[18]): j < lens (and mask[mask_off + s*mask_row + j] != 0 when mask_row > 0) scores
+//   sum_h [dot > 0] dot * w_h, dot = q_h . key[j] (k_off + j*k_row), w_h = hw[w_off +
+//   s*w_row + h] * wscale; any other j scores -inf. Into sc[sc_off + s*sc_row + j] (the
+//   host's sc_off counts its first column off). blk = v[19] > 0: column j is key j % blk
+//   of block mask[mask_off + s*mask_row + j/blk] (a candidate block list, ascending, -1
+//   for none: -inf) instead of key j. Limits: IH <= 64, IH*ID <= 4096.
+// mode 5, the top-k: one workgroup per row s, its scores at sc_off + s*sc_row (sc_off =
+//   v[9]): keep = min(topk, the scores above -inf); the keep largest, ties to the lower
+//   column (the CPU's selection), written as base + j to list[l_off + s*l_row + k], k <
+//   keep, in ascending column order (order 0) or by rank, score then column (order 1); -1
+//   in the slots after them up to topk. The threshold is found by bisection on
+//   order-keeping integer keys (-0 counts as +0). Modes 11 and 12 select the same way.
 // mode 6, the engram gate (deepseek_v41.c engram_run): one workgroup per (stream c, row
 //   s): x = the stream (x_off + s*x_row + c*D), key = kv[s][c*D..], value = kv[s][H*D..];
 //   r = 1/sqrt(mean(x^2) + eps) * 1/sqrt(mean(key^2) + eps), t = sum(x * qw * kw * key)
@@ -70,6 +69,23 @@
 // mode 9, mode 3 for queries above 4096 floats (DeepSeek V4's 64 heads of 128): the
 //   queries read from memory instead of staged, the sums in mode 3's order (the same
 //   bits). Limit: IH <= 4096.
+// mode 11, the top-k of ranges of a row (the partial lists mode 12 merges): workgroup (g,
+//   s) selects as mode 5 among row s's scores of columns t0 + g*range .. +range-1 below
+//   t0 + cw (at sc_off + s*sc_row, from column t0), keeps at most topk, into slot (t0 +
+//   g*range) / range of the row's lists at p_off + s*p_row + slot*topk: the scores to pv,
+//   their keys' columns (blk > 0: through the block list, as mode 3) to pc, in ascending
+//   column order; -inf and -1 in the slots after them.
+// mode 12, the merge: one workgroup per row s selects as mode 5 among the row's slots *
+//   topk partial scores (pv at p_off + s*p_row; ascending columns slot after slot, so ties
+//   still go to the lower column) and writes base + their columns (pc) to list[l_off +
+//   s*l_row + k] in ascending order, -1 after them up to topk: the row's whole top-k,
+//   since a column among a row's best is among its range's best.
+// mode 13, the candidate blocks' scores (model.py select_candidate_blocks' first half):
+//   one thread per block b of row s whose columns are in c0 .. c0+cw-1 (scores at sc_off
+//   + s*sc_row from column c0): the best score of its columns below width, +inf for the
+//   block holding column lens - 1 (C's truncating (lens - 1) / block), into bm[bm_off +
+//   s*bm_row + b]. Mode 5 over those (topk = the blocks wanted, base 0) picks the blocks
+//   as select_candidate_blocks' picks do, for any number of blocks.
 // Offsets and strides in floats (ints for lists and masks).
 #extension GL_KHR_shader_subgroup_basic : enable
 layout(local_size_x = 256) in;
@@ -258,6 +274,17 @@ void compress() {
     }
 }
 
+// ---- the key a score column reads (modes 3, 9, 10, 11) -----------------------------
+// Column j's key, or -1 (it scores -inf): blk > 0, key j % blk of block l3[mb + j/blk]
+// (a candidate list); else key j, masked by l3[mb + j] when mr > 0. Past lens: -1. A
+// block list ascends, so a column's key is never below the column.
+int keycol(int j, int lens, int mb, int mr, int blk) {
+    int col = j;
+    if (blk > 0) { int b = l3[mb + j / blk]; col = b < 0 ? -1 : b * blk + j % blk; }
+    else if (mr > 0 && l3[mb + j] == 0) col = -1;
+    return col < lens ? col : -1;
+}
+
 // ---- mode 3 ------------------------------------------------------------------------
 void score() {
     int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
@@ -265,14 +292,16 @@ void score() {
     int IH = p.v[4], ID = p.v[5], width = p.v[6];
     int qb = p.v[7] + s * p.v[8], wb = p.v[9] + s * p.v[10];
     int ko = p.v[11], kr = p.v[12], mr = p.v[13], sb = p.v[16] + s * p.v[14], mb = p.v[17] + s * mr;
+    int c0 = p.v[18], blk = p.v[19];
     float wscale = intBitsToFloat(p.v[15]);
     for (int i = tid; i < IH * ID; i += 256) sm[i] = b0[qb + i];
     for (int h = tid; h < IH; h += 256) sm[4096 + h] = b1[wb + h] * wscale;
     barrier();
-    for (int j = tid; j < width; j += 256) {
+    for (int j = c0 + tid; j < width; j += 256) {
         float v = NEG_INF;
-        if (j < lens && (mr <= 0 || l3[mb + j] != 0)) {
-            int kb = ko + j * kr;
+        int col = keycol(j, lens, mb, mr, blk);
+        if (col >= 0) {
+            int kb = ko + col * kr;
             float tot = 0.0;
             for (int h = 0; h < IH; h++) {
                 float d = 0.0;
@@ -285,95 +314,67 @@ void score() {
     }
 }
 
-// ---- mode 4 ------------------------------------------------------------------------
-void candidates() {
-    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
-    int pos = p.v[2] + s, lens = (pos + 1) / p.v[3];
-    int width = p.v[4], blk = p.v[5], topb = p.v[6], sb = s * p.v[7], mb = s * p.v[8];
-    int blocks = (width + blk - 1) / blk;
-    for (int b = tid; b < blocks; b += 256) {
-        float top = NEG_INF;
-        for (int i = b * blk; i < (b + 1) * blk && i < width; i++) { float v = b0[sb + i]; if (v > top) top = v; }
-        sm[b] = top;
+// ---- modes 5, 11, 12: the selection ------------------------------------------------
+// keep = min(K, the values above -inf among b0[vb + j], j < n); the keep largest, ties to
+// the lower j, visited in j order; the kept j at rank `at` of that order goes out as
+//   out 0: i6[o1 + at] = base + j                     (mode 5, order 0)
+//   out 1: sm[at] = j                                 (mode 5, order 1: ranked after)
+//   out 2: y5[o1 + at] = v, i6[o2 + at] = its key     (mode 11: column t0 + j's, keycol)
+//   out 3: i6[o1 + at] = base + l3[o2 + j]            (mode 12: the partial lists' columns)
+// and the slots after keep up to K hold -1 (out 2: -inf and -1). Returns keep.
+int pick(int vb, int n, int K, int out_, int o1, int o2, int base, int t0, int mb, int blk) {
+    int tid = int(gl_LocalInvocationID.x);
+    uint nv = 0u;
+    for (int j = tid; j < n; j += 256) if (b0[vb + j] > NEG_INF) nv++;
+    int keep = min(K, int(wsum(nv, tid)));
+    for (int k = keep + tid; k < K; k += 256) {
+        if (out_ == 2) { y5[o1 + k] = NEG_INF; i6[o2 + k] = -1; }
+        else i6[o1 + k] = -1;
     }
-    for (int i = tid; i < width; i += 256) i6[mb + i] = 0;
-    memoryBarrierBuffer();
-    barrier();
-    // C's (lens - 1) / block, which truncates toward zero
-    int last = lens >= 1 ? (lens - 1) / blk : (blk == 1 ? -1 : 0);
-    if (tid == 0 && last >= 0 && last < blocks) sm[last] = POS_INF;
-    barrier();
-    int wanted = min(topb, blocks);
-    for (int pick = 0; pick < wanted; pick++) {
-        // the best block above -inf, the lower one on a tie
-        float bv = NEG_INF; int bi = -1;
-        for (int b = tid; b < blocks; b += 256) {
-            float v = sm[b];
-            if (v > NEG_INF && (bi < 0 || v > bv)) { bv = v; bi = b; }
-        }
-        red[tid] = bv; cnt[tid] = uint(bi < 0 ? 0x7fffffff : bi);
-        barrier();
-        for (int off = 128; off > 0; off >>= 1) {
-            if (tid < off) {
-                float ov = red[tid + off]; uint oi = cnt[tid + off];
-                if (oi != 0x7fffffffu && (cnt[tid] == 0x7fffffffu || ov > red[tid] || (ov == red[tid] && oi < cnt[tid]))) {
-                    red[tid] = ov; cnt[tid] = oi;
-                }
-            }
-            barrier();
-        }
-        uint chosen = cnt[0];
-        barrier();
-        if (chosen == 0x7fffffffu) break;
-        int cb = int(chosen);
-        for (int i = cb * blk + tid; i < (cb + 1) * blk && i < width; i += 256) i6[mb + i] = 1;
-        if (tid == 0) sm[cb] = NEG_INF;
-        barrier();
+    if (keep == 0) return 0;
+    // the keep-th largest key among the valid values, bit by bit from the top
+    uint T = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+        uint cand = T | (1u << uint(bit));
+        uint c = 0u;
+        for (int j = tid; j < n; j += 256) { float v = b0[vb + j]; if (v > NEG_INF && okey(v) >= cand) c++; }
+        if (wsum(c, tid) >= uint(keep)) T = cand;
     }
+    uint ab = 0u;
+    for (int j = tid; j < n; j += 256) { float v = b0[vb + j]; if (v > NEG_INF && okey(v) > T) ab++; }
+    int need = keep - int(wsum(ab, tid));
+    // walk the values in order: the selected ones (above T, or equal to it while ties are
+    // still needed, lower j first), until all keep are out (placed is the workgroup's)
+    uint seen_eq = 0u, placed = 0u;
+    for (int j0 = 0; j0 < n && placed < uint(keep); j0 += 256) {
+        int j = j0 + tid;
+        float v = j < n ? b0[vb + j] : NEG_INF;
+        bool ok = v > NEG_INF;
+        uint key = ok ? okey(v) : 0u;
+        uint eq = ok && key == T ? 1u : 0u;
+        uint eq_before = wscan(eq, tid) + seen_eq;
+        bool sel = ok && (key > T || (eq == 1u && eq_before < uint(need)));
+        uint sv = sel ? 1u : 0u;
+        int at = int(wscan(sv, tid) + placed);
+        if (sel) {
+            if (out_ == 0) i6[o1 + at] = base + j;
+            else if (out_ == 1) sm[at] = float(j);
+            else if (out_ == 2) { y5[o1 + at] = v; i6[o2 + at] = keycol(t0 + j, 0x7fffffff, mb, 0, blk); }
+            else i6[o1 + at] = base + l3[o2 + j];
+        }
+        seen_eq += wsum(eq, tid);
+        placed += wsum(sv, tid);
+    }
+    return keep;
 }
 
 // ---- mode 5 ------------------------------------------------------------------------
 void topk() {
     int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
-    int width = p.v[2], topk_ = p.v[3], sb = s * p.v[4], lb = p.v[5] + s * p.v[6], base = p.v[7], order = p.v[8];
-    uint nv = 0u;
-    for (int j = tid; j < width; j += 256) if (b0[sb + j] > NEG_INF) nv++;
-    int valid = int(wsum(nv, tid));
-    int keep = min(topk_, valid);
-    for (int k = keep + tid; k < topk_; k += 256) i6[lb + k] = -1;
-    if (keep == 0) return;
-    // the keep-th largest key among the valid scores, bit by bit from the top
-    uint K = 0u;
-    for (int bit = 31; bit >= 0; bit--) {
-        uint cand = K | (1u << uint(bit));
-        uint c = 0u;
-        for (int j = tid; j < width; j += 256) { float v = b0[sb + j]; if (v > NEG_INF && okey(v) >= cand) c++; }
-        if (wsum(c, tid) >= uint(keep)) K = cand;
-    }
-    uint ab = 0u;
-    for (int j = tid; j < width; j += 256) { float v = b0[sb + j]; if (v > NEG_INF && okey(v) > K) ab++; }
-    int above = int(wsum(ab, tid)), need = keep - above;
-    // walk the columns in order: the selected ones (above K, or equal to it while ties are
-    // still needed, lower columns first)
-    uint seen_eq = 0u, placed = 0u;
-    for (int j0 = 0; j0 < width; j0 += 256) {
-        int j = j0 + tid;
-        float v = j < width ? b0[sb + j] : NEG_INF;
-        bool ok = v > NEG_INF;
-        uint key = ok ? okey(v) : 0u;
-        uint eq = ok && key == K ? 1u : 0u;
-        uint eq_before = wscan(eq, tid) + seen_eq;
-        bool sel = ok && (key > K || (eq == 1u && eq_before < uint(need)));
-        uint sv = sel ? 1u : 0u;
-        uint at = wscan(sv, tid) + placed;
-        if (sel) {
-            if (order == 0) i6[lb + int(at)] = base + j;
-            else sm[int(at)] = float(j);   // ranked below
-        }
-        seen_eq += wsum(eq, tid);
-        placed += wsum(sv, tid);
-    }
-    if (order == 0) return;
+    int width = p.v[2], topk_ = p.v[3], sb = p.v[9] + s * p.v[4], lb = p.v[5] + s * p.v[6], base = p.v[7];
+    int order = p.v[8];
+    int keep = pick(sb, width, topk_, order == 0 ? 0 : 1, lb, 0, base, 0, 0, 0);
+    if (order == 0 || keep == 0) return;
     // rank order: score, then the lower column (keep <= 4096)
     barrier();
     for (int a = tid; a < keep; a += 256) {
@@ -385,6 +386,37 @@ void topk() {
         }
         i6[lb + r] = base + ja;
     }
+}
+
+// ---- mode 11 -----------------------------------------------------------------------
+void topk_part() {
+    int g = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y);
+    int S = p.v[1], t0 = p.v[2], cw = p.v[3], R = p.v[4], K = p.v[5], a = g * R;
+    if (s >= S || a >= cw) return;
+    int o = p.v[8] + s * p.v[9] + ((t0 + a) / R) * K;
+    pick(p.v[6] + s * p.v[7] + a, min(R, cw - a), K, 2, o, o, 0, t0 + a, p.v[10] + s * p.v[11], p.v[12]);
+}
+
+// ---- mode 12 -----------------------------------------------------------------------
+void topk_merge() {
+    int s = int(gl_WorkGroupID.x);
+    if (s >= p.v[1]) return;
+    int o = p.v[4] + s * p.v[5];
+    pick(o, p.v[2] * p.v[3], p.v[3], 3, p.v[6] + s * p.v[7], o, p.v[8], 0, 0, 0);
+}
+
+// ---- mode 13 -----------------------------------------------------------------------
+void block_max() {
+    int s = int(gl_WorkGroupID.y), width = p.v[4], blk = p.v[5], c0 = p.v[6], cw = p.v[7];
+    int b = c0 / blk + int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+    if (s >= p.v[1] || b * blk >= c0 + cw || b * blk >= width) return;
+    int lens = (p.v[2] + s + 1) / p.v[3];
+    // C's (lens - 1) / block, which truncates toward zero
+    int last = lens >= 1 ? (lens - 1) / blk : (blk == 1 ? -1 : 0);
+    int sb = p.v[8] + s * p.v[9] - c0;
+    float top = NEG_INF;
+    for (int i = b * blk; i < (b + 1) * blk && i < width; i++) { float v = b0[sb + i]; if (v > top) top = v; }
+    y5[p.v[10] + s * p.v[11] + b] = b == last ? POS_INF : top;
 }
 
 // ---- mode 6 ------------------------------------------------------------------------
@@ -425,13 +457,15 @@ void score_wide() {
     int IH = p.v[4], ID = p.v[5], width = p.v[6];
     int qb = p.v[7] + s * p.v[8], wb = p.v[9] + s * p.v[10];
     int ko = p.v[11], kr = p.v[12], mr = p.v[13], sb = p.v[16] + s * p.v[14], mb = p.v[17] + s * mr;
+    int c0 = p.v[18], blk = p.v[19];
     float wscale = intBitsToFloat(p.v[15]);
     for (int h = tid; h < IH; h += 256) sm[h] = b1[wb + h] * wscale;
     barrier();
-    for (int j = tid; j < width; j += 256) {
+    for (int j = c0 + tid; j < width; j += 256) {
         float v = NEG_INF;
-        if (j < lens && (mr <= 0 || l3[mb + j] != 0)) {
-            int kb = ko + j * kr;
+        int col = keycol(j, lens, mb, mr, blk);
+        if (col >= 0) {
+            int kb = ko + col * kr;
             float tot = 0.0;
             for (int h = 0; h < IH; h++) {
                 float d = 0.0;
@@ -446,8 +480,9 @@ void score_wide() {
 
 // ---- mode 10 -----------------------------------------------------------------------
 // modes 3 and 9 on a grid (vkc_dsv4_score from VKC_DSA_GRID columns, IH <= 256): workgroup
-// (block x of 256 / IH columns, row y), a thread a (column, head) for the head's dot in
-// their order, then a thread a column joining the heads in their order, so the same bits.
+// (block x of 256 / IH columns from c0, row y), a thread a (column, head) for the head's
+// dot in their order, then a thread a column joining the heads in their order, so the same
+// bits (a block list's columns too, through keycol).
 // A row's one workgroup scoring every column itself (DeepSeek V4's 64 heads of 128: 8192
 // products a column a thread) left a decode step waiting on one workgroup.
 void score_grid() {
@@ -456,8 +491,9 @@ void score_grid() {
     int IH = p.v[4], ID = p.v[5], width = p.v[6];
     int qb = p.v[7] + s * p.v[8], wb = p.v[9] + s * p.v[10];
     int ko = p.v[11], kr = p.v[12], mr = p.v[13], sb = p.v[16] + s * p.v[14], mb = p.v[17] + s * mr;
+    int blk = p.v[19];
     float wscale = intBitsToFloat(p.v[15]);
-    int P = max(1, 256 / IH), j0 = int(gl_WorkGroupID.x) * P;
+    int P = max(1, 256 / IH), j0 = p.v[18] + int(gl_WorkGroupID.x) * P;
     if (j0 >= width) return;   // uniform
     bool sh = IH <= 64 && IH * ID <= 4096;   // mode 3's queries in shared memory; else mode 9's from memory
     int wo = sh ? 4096 : 0;
@@ -465,8 +501,9 @@ void score_grid() {
     for (int h = tid; h < IH; h += 256) sm[wo + h] = b1[wb + h] * wscale;
     barrier();
     int jj = tid / IH, h = tid - jj * IH, j = j0 + jj;
-    if (jj < P && j < width && j < lens && (mr <= 0 || l3[mb + j] != 0)) {
-        int kb = ko + j * kr;
+    int col = jj < P && j < width ? keycol(j, lens, mb, mr, blk) : -1;
+    if (col >= 0) {
+        int kb = ko + col * kr;
         float d = 0.0;
         if (sh) for (int i = 0; i < ID; i++) d += sm[h * ID + i] * b2[kb + i];
         else for (int i = 0; i < ID; i++) d += b0[qb + h * ID + i] * b2[kb + i];
@@ -476,7 +513,7 @@ void score_grid() {
     int jt = j0 + tid;
     if (tid < P && jt < width) {
         float v = NEG_INF;
-        if (jt < lens && (mr <= 0 || l3[mb + jt] != 0)) {
+        if (keycol(jt, lens, mb, mr, blk) >= 0) {
             float tot = 0.0;
             for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0) tot += d * sm[wo + g]; }
             v = tot;
@@ -593,11 +630,13 @@ void main() {
     else if (m == 1) rope();
     else if (m == 2) compress();
     else if (m == 3) score();
-    else if (m == 4) candidates();
     else if (m == 5) topk();
     else if (m == 6) engram();
     else if (m == 7) roundings();
     else if (m == 8) swiglu_v4();
     else if (m == 9) score_wide();
     else if (m == 10) score_grid();
+    else if (m == 11) topk_part();
+    else if (m == 12) topk_merge();
+    else if (m == 13) block_max();
 }

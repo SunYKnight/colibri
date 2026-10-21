@@ -186,6 +186,7 @@ static struct {
     unsigned long long f_pool, f_copy, f_sets;
     int plan_hist;                        /* the last plan's experts from the history (vkt_plan) */
     double dev_ms, cpu_ms, wait_ms;
+    double peak_ms, peak_run;             /* the longest batch on the device: since vkt_peak_ms(1), and of the run */
     unsigned long long rep_routed, rep_served;
     /* streaming (big prefill steps; see "streaming" below) */
     int st_ok, st_slots, st_n, st_per, st_half, st_rows_env, gemm_rows, st_par;
@@ -1043,6 +1044,15 @@ int vkt_step_rows(int S, int block) {
     if (T.on && T.st_ok && S >= T.gemm_rows) return S;
     return S < block ? S : block;
 }
+static void note_ms(double ms) {
+    if (ms > T.peak_ms) T.peak_ms = ms;
+    if (ms > T.peak_run) T.peak_run = ms;
+}
+double vkt_peak_ms(int reset) {
+    double p = T.peak_ms;
+    if (reset) T.peak_ms = 0;
+    return p;
+}
 
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
@@ -1209,7 +1219,7 @@ static int st_join_half(int h) {
     double dms = 0, t0 = vkt_now_ms();
     int ok = coli_vk_xb_sub_join(h, b->yout, &dms);
     T.wait_ms += vkt_now_ms() - t0;
-    T.dev_ms += dms;
+    T.dev_ms += dms; note_ms(dms);
     for (int i = 0; i < b->nslot; i++) {
         VStage *v = &T.st[b->slot[i]];
         if (--v->pending <= 0) { v->pending = 0; v->state = SS_FREE; }
@@ -1565,7 +1575,7 @@ static int join_big(const float **rows) {
     if (T.d2_inflight) {   /* the second device's rows to their places */
         double dms = 0, t1 = vkt_now_ms();
         ok1 = coli_vk_xb_join_dev(1, T.d2_y, &dms);
-        T.wait_ms += vkt_now_ms() - t1; T.dev_ms += dms; T.d2_ms += dms;
+        T.wait_ms += vkt_now_ms() - t1; T.dev_ms += dms; T.d2_ms += dms; note_ms(dms);
         if (ok1) for (int q = 0; q < T.nd2; q++) memcpy((T.sy_step ? T.sy_step : T.sy) + (size_t)T.d2_idx[q] * T.c.hidden, T.d2_y[q], (size_t)T.c.hidden * sizeof(float));
         T.d2_inflight = 0;
     }
@@ -2219,7 +2229,7 @@ int vkt_join(const float **rows) {
     T.d0_inflight = T.d2_inflight = 0;
     double tw = vkt_now_ms() - t0;
     T.wait_ms += tw;
-    T.dev_ms += dms + dms1; T.d2_ms += dms1;
+    T.dev_ms += dms + dms1; T.d2_ms += dms1; note_ms(dms); note_ms(dms1);
     if (dms1 > dms) dms = dms1;   /* the two ran side by side: the step waited for the slower */
     /* The balance moves only on steps where it had a choice. Waiting for more than
      * a tenth of the CPU's own time: give the CPU more. The device done well before
@@ -2267,7 +2277,7 @@ int vkt_join_sum(const float **rows, const float *w, const float **sum) {
             for (int i = 0; i < T.big_n; i++) use[i] = T.map[i] >= 0;
             double dms = 0, t0 = vkt_now_ms();
             *sum = coli_vk_xb_step_sum(w, use, &dms);
-            T.wait_ms += vkt_now_ms() - t0; T.dev_ms += dms;
+            T.wait_ms += vkt_now_ms() - t0; T.dev_ms += dms; note_ms(dms);
             if (*sum) T.st_sums++;
             free(use);
         }
@@ -2793,6 +2803,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.failed)
         fprintf(stderr, " | failed: %llu refused by the pool, %llu copies to the device, %llu not taken by the batch",
                 T.f_pool, T.f_copy, T.f_sets);
+    if (T.peak_run > 0) fprintf(stderr, " | longest batch %.1f ms", T.peak_run);
     if (T.balance) fprintf(stderr, " | balance: device share %.2f, %llu rows handed to the CPU", T.share, T.handed);
     if (T.chain_served) fprintf(stderr, " | in the dense chain: %llu routed experts with no host step", T.chain_served);
     if (T.hy_steps || T.hyb_steps) {

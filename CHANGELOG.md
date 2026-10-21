@@ -94,6 +94,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prefilled cold; `test_dsv41_prefix_serve.Dsv41PinTest` compares both options
   with a cold engine.
 
+### Fixed
+
+- deepseek_v41's dense chain cuts a prompt chunk's frames by their work, at
+  `COLI_VK_ATTN_SLICE`'s budget: a frame held a layer's whole attention, seconds
+  at 2358 rows on a Radeon RX 6900 XT, and amdgpu resets a job after 2 s (the
+  card was reset). The logits are the uncut chain's bit for bit; each prompt
+  logs its submissions and the longest on the device, the tier its longest batch.
+- deepseek_v41's dense chain keeps no submission or scratch growing with the
+  context: the indexer selects in ranges of `COLI_VK_DSV41_TOPK_RANGE` columns
+  and merges their top-k, the candidate blocks come from block maxima (any
+  number: past 32768 positions the chain gave the device up), uploads,
+  selections and decode steps count against the frame budget, and a turn's
+  decode steps log their longest submission. The same tokens and lists.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE
