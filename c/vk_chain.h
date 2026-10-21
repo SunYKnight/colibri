@@ -525,6 +525,11 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     denominator only, the value sum and the denominator in list order.
  *                     flags 1: the weights round to bf16 before the value sum and the
  *                     output to bf16 (DeepSeek V4). Limits: hd <= 1024, cnt <= 3072.
+ *                     Without flags 1, hd a multiple of 32 up to 512 and offsets and
+ *                     strides multiples of 4: chain_dsattn.comp (heads share each
+ *                     listed row through shared memory; online softmax, so the sums
+ *                     run in another order) unless COLI_VK_DSV41_ATTN=0; its heads
+ *                     per workgroup follow S (dsattn_pick in vk_chain.c).
  *   vkc_dsv4_rope     RoPE on interleaved pairs in place, the first rd floats of each
  *                     segment, (cos, sin) pairs from a host table; inverse negates the sine
  *                     (the attention output's un-rotation). flags 1: round to bf16.
@@ -740,11 +745,13 @@ int vkc_kvs_rel(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *out, VkcBuf *r, VkcBu
  * sink_off + h of prm. VKC_KVS_DSFIN: every listed row is on the device, out = the
  * attention at o_off + s*o_row + h*hd with vkc_dsv4_attn's bits; else the part (its max
  * over the sink too). VKC_KVS_V4: the weights and the output rounded to bf16 as
- * DeepSeek V4. hd <= 1024. */
+ * DeepSeek V4. hd <= 1024. DSFIN without V4 takes chain_dsattn.comp where
+ * vkc_dsv4_attn would (the same bits); rows > 0: the step's rows when this call takes
+ * a part of them (they pick chain_dsattn's heads per workgroup), 0: S. */
 #define VKC_KVS_V4    1
 #define VKC_KVS_DSFIN 8
 typedef struct { int S, H, hd, cnt, l_off, l_row, nwin, w_off, c_off, q_off, q_row, sink_off, flags; float scale;
-                 int B, ns, bt_off, nblk, o_off, o_row, st_off; } VkcKvsDs;
+                 int B, ns, bt_off, nblk, o_off, o_row, st_off, rows; } VkcKvsDs;
 int vkc_kvs_ds(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *out, VkcBuf *prm, VkcBuf *list, VkcBuf *tab, const VkcKvsDs *p);
 /* Complete sparse attention with selected cold rows staged from canonical RAM.
  * List entries -2-j address cold row j; -1 still means skipped. This keeps the
@@ -849,6 +856,7 @@ typedef struct {
     unsigned long long gemv_xg;        /* decode GEMVs whose row is past the staging: x from its buffer (chain_gemv.comp XG) */
     unsigned long long attn_dec;       /* decode attentions split over their positions' blocks (chain_attn_dec.comp) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
+    unsigned long long ds_attn;        /* DeepSeek sparse attentions on chain_dsattn.comp (coalesced) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */

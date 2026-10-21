@@ -18,6 +18,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Changed
+
+- deepseek_v41 on the Vulkan chain: the sparse attention reads each listed kv
+  row once per 8 heads (2 for a decode step or a verify) with whole-row loads
+  through shared memory (`chain_dsattn.comp`, online softmax; the split cache's
+  fully resident path too). On a Radeon RX 6900 XT (2358-token prompt, 64
+  tokens; a v2.0.0-based build) it fell from 82.3 s to 4.36 s of device time.
+  `COLI_VK_DSV41_ATTN=0` keeps `chain_dsv4.comp`'s kernel; DeepSeek V4's
+  attention is unchanged.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE

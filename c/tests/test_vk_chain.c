@@ -1926,6 +1926,109 @@ static void test_ds_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int 
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(got);
 }
 
+/* chain_dsattn.comp (q, rows and out on quads): against the scalar kernel at every heads
+ * per workgroup (COLI_VK_DSV41_ATTN_HG), against chain_dsv4's (COLI_VK_DSV41_ATTN=0),
+ * and each row in a frame of its own gives the whole op's bits (the sums' order never
+ * follows the rows). The default is the bits of the fewest heads the tile takes below 8
+ * rows, of 8 heads (fewer for fewer heads) from 8 rows. */
+static float *ds_attn_run(VkcBuf *qb, VkcBuf *wb, VkcBuf *cb, VkcBuf *lb, VkcBuf *sb, VkcBuf *ob, const VkcDsAttn *p,
+                          size_t n, int rowwise, unsigned long long *coal) {
+    VkcStats s0, s1; vkc_stats(&s0);
+    int ok = vkc_begin() && vkc_zero(ob, 0, n) && vkc_submit(1);
+    for (int s = 0; ok && s < (rowwise ? p->S : 1); s++) {
+        VkcDsAttn a = *p;
+        if (rowwise) { a.S = 1; a.l_off += s * p->l_row; a.q_off += s * p->q_row; a.o_off += s * p->o_row; }
+        ok = vkc_begin() && vkc_dsv4_attn(qb, wb, cb, lb, sb, ob, &a) && vkc_submit(1);
+    }
+    vkc_stats(&s1);
+    *coal = s1.ds_attn - s0.ds_attn;
+    float *got = down(ob, 0, n);
+    if (!ok) for (size_t i = 0; i < n; i++) got[i] = NAN;
+    return got;
+}
+static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt) {
+    int qrow = H * hd + 4, lrow = cnt + 2, orow = H * hd + 4;
+    size_t no = (size_t)S * orow, nh = (size_t)H * hd;
+    float *q = fvec((size_t)S * qrow, 1.f), *win = fvec((size_t)(nwin * hd + 8), 1.f);
+    float *cmp = fvec((size_t)(ncmp * hd + 12), 1.f), *sink = fvec((size_t)H + 2, 2.f);
+    float *ref = calloc(no, 4), *sc = malloc((size_t)cnt * 4), *kvall = malloc((size_t)(nwin + ncmp) * hd * 4);
+    int *list = malloc((size_t)S * lrow * 4);
+    memcpy(kvall, win + 8, (size_t)nwin * hd * 4); memcpy(kvall + (size_t)nwin * hd, cmp + 12, (size_t)ncmp * hd * 4);
+    for (int s = 0; s < S; s++)
+        for (int j = 0; j < lrow; j++) {
+            int r = (int)(rnd() % 5);
+            int e = r == 0 ? -1 : r < 3 ? (int)(rnd() % (unsigned)nwin) : nwin + (int)(rnd() % (unsigned)ncmp);
+            list[s * lrow + j] = s == S - 1 && S > 1 ? -1 : e;
+        }
+    float scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++)
+        for (int h = 0; h < H; h++)
+            coli_sparse_attend_scalar(ref + (size_t)s * orow + 4 + h * hd, q + (size_t)s * qrow + 4 + h * hd, kvall,
+                                      list + s * lrow + 1, cnt, hd, sink[1 + h], scale, sc);
+    VkcBuf *qb = up(q, (size_t)S * qrow), *wb = up(win, (size_t)nwin * hd + 8), *cb = up(cmp, (size_t)ncmp * hd + 12);
+    VkcBuf *sb = up(sink, (size_t)H + 2), *ob = vkc_buf(no * 4, VKC_DEV), *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, list, (size_t)S * lrow * 4); vkc_submit(1);
+    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 8, 12, 4, qrow, 4, orow, 1, 0, scale};
+    unsigned long long coal;
+    setenv("COLI_VK_DSV41_ATTN", "0", 1);
+    float *upr = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, 0, &coal);
+    unsetenv("COLI_VK_DSV41_ATTN");
+    CHECK(coal == 0, "dsattn: COLI_VK_DSV41_ATTN=0 still took chain_dsattn");
+    double eu = 0;
+    for (int s = 0; s < S; s++) {
+        double r = relerr(upr + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, nh, 1e-3);
+        if (r > eu) eu = r;
+    }
+    const char *hgs[6] = {"", "2", "4", "8", "16", "32"};
+    float *outs[6];
+    unsigned long long coals[6];
+    for (int k = 0; k < 6; k++) {
+        if (*hgs[k]) setenv("COLI_VK_DSV41_ATTN_HG", hgs[k], 1);
+        float *got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, 0, &coal);
+        double e = 0, ev = 0;
+        for (int s = 0; s < S; s++) {
+            double r = relerr(got + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, nh, 1e-3); if (r > e) e = r;
+            r = relerr(got + (size_t)s * orow + 4, upr + (size_t)s * orow + 4, nh, 1e-3); if (r > ev) ev = r;
+        }
+        CHECK(e < 2e-5 && !bad(got, no) && (*hgs[k] || coal == 1),
+              "dsattn S %d H %d hd %d cnt %d hg %s: rel err %.2e (%llu coalesced)", S, H, hd, cnt, hgs[k], e, coal);
+        if (S > 1) {   /* the empty row is exactly zero */
+            int z = 1; for (size_t i = 0; i < nh; i++) z &= got[(size_t)(S - 1) * orow + 4 + i] == 0.f;
+            CHECK(z, "dsattn hg %s: a row with no entry is not zero", hgs[k]);
+        }
+        if (*hgs[k] && coal) {   /* a row a frame, a step of 1 row each: the same bits */
+            unsigned long long c1;
+            float *cut = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, 1, &c1);
+            CHECK(!memcmp(cut, got, no * 4) && c1 == (unsigned long long)S,
+                  "dsattn S %d H %d hg %s: one-row frames changed the bits (%llu coalesced)", S, H, hgs[k], c1);
+            free(cut);
+        }
+        printf("  dsattn S %d H %d hd %d cnt %d hg %s: rel err %.2e against the scalar kernel, %.2e against "
+               "chain_dsv4's (%.2e); %s\n", S, H, hd, cnt, *hgs[k] ? hgs[k] : "default", e, ev, eu,
+               coal ? "coalesced" : "chain_dsv4's");
+        unsetenv("COLI_VK_DSV41_ATTN_HG");
+        outs[k] = got; coals[k] = coal;
+    }
+    /* the default's heads: 2 below 8 rows and for a verify's rows (vkc_gemm_rows(0)), 8
+     * from 8, halved while half covers H, then doubled until the tile takes them (the
+     * explicit runs that were coalesced) */
+    for (int v = 0; v < 2; v++) {
+        float *got = outs[0];
+        if (v) { vkc_gemm_rows(0); got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, 0, &coal); vkc_gemm_rows(-1); }
+        int want = S < 8 || v ? 2 : 8, kw = 0;
+        while (want > 2 && want / 2 >= H) want /= 2;
+        for (int k = 1; k < 6 && !kw; k++) if (atoi(hgs[k]) >= want && coals[k]) kw = k;
+        CHECK(kw && !memcmp(got, outs[kw], no * 4), "dsattn S %d H %d hd %d%s: the default is not hg %s's bits",
+              S, H, hd, v ? ", a verify's rows" : "", kw ? hgs[kw] : "none");
+        printf("  dsattn S %d H %d hd %d%s: the default is hg %s's bits\n", S, H, hd, v ? ", a verify's rows" : "",
+               kw ? hgs[kw] : "none");
+        if (v) free(got);
+    }
+    for (int k = 0; k < 6; k++) free(outs[k]);
+    vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
+    free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
+}
+
 /* deepseek_v41.c's rope_apply: interleaved pairs, forward and inverse, segments at a stride */
 static void test_ds_rope(int flags) {
     int rows = 3, per = 4, seg = 40, rd = 16, xrow = per * seg + 2, csrow = rd + 1;
@@ -2651,9 +2754,11 @@ static void test_kvs_rel(int T, int step, int H, int KVH, int hd, int ext, int d
 
 /* DeepSeek's sparse attention over a window ring and compressed rows split between the
  * device and the host: against the scalar kernel (V4's rounding: its reference), and with
- * every compressed row on the device, bit for bit against vkc_dsv4_attn. */
-static void test_kvs_ds(int S, int H, int hd, int nwin, int ncmp, int cnt, int v4, int B, int rows) {
-    int qrow = H * hd + 3, lrow = cnt + 2, orow = H * hd + 3;
+ * every compressed row on the device, bit for bit against vkc_dsv4_attn. al: q and out
+ * on quads, so V4.1's attention takes chain_dsattn.comp (both ways). */
+static void test_kvs_ds(int S, int H, int hd, int nwin, int ncmp, int cnt, int v4, int B, int rows, int al) {
+    int qo = al ? 4 : 1, oo = al ? 4 : 2;
+    int qrow = H * hd + (al ? 4 : 3), lrow = cnt + 2, orow = H * hd + (al ? 4 : 3);
     float *q = fvec((size_t)S * qrow, 1.f), *win = fvec((size_t)nwin * hd, 1.f), *cmp = fvec((size_t)ncmp * hd, 1.f);
     float *sink = fvec((size_t)H + 2, 2.f), *ref = calloc((size_t)S * orow, 4), *sc = malloc((size_t)cnt * 4);
     int *list = malloc((size_t)S * lrow * 4);
@@ -2666,8 +2771,8 @@ static void test_kvs_ds(int S, int H, int hd, int nwin, int ncmp, int cnt, int v
         }
     float scale = 1.f / sqrtf((float)hd);
     for (int s = 0; s < S; s++) for (int h = 0; h < H; h++) {
-        const float *qq = q + (size_t)s * qrow + 1 + h * hd;
-        float *o = ref + (size_t)s * orow + 2 + h * hd;
+        const float *qq = q + (size_t)s * qrow + qo + h * hd;
+        float *o = ref + (size_t)s * orow + oo + h * hd;
         const int *idx = list + s * lrow + 1;
         if (!v4) { coli_sparse_attend_scalar(o, qq, kvall, idx, cnt, hd, sink[1 + h], scale, sc); continue; }
         float best = -1e30f;
@@ -2689,7 +2794,7 @@ static void test_kvs_ds(int S, int H, int hd, int nwin, int ncmp, int cnt, int v
     VkcBuf *sb = up(sink, (size_t)H + 2), *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
     VkcBuf *ow = vkc_buf((size_t)S * orow * 4, VKC_DEV), *os = vkc_buf((size_t)S * orow * 4, VKC_DEV);
     vkc_begin(); vkc_write(lb, 0, list, (size_t)S * lrow * 4); vkc_submit(1);
-    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 0, 0, 1, qrow, 2, orow, 1, v4, scale};
+    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 0, 0, qo, qrow, oo, orow, 1, v4, scale};
     int ok = vkc_begin() && vkc_dsv4_attn(qb, wb, cb, lb, sb, ow, &p) && vkc_submit(1);
     float *whole = down(ow, 0, (size_t)S * orow);
     /* twice: a device holding `rows` compressed rows (a host part), then all of them (fin) */
@@ -2714,21 +2819,29 @@ static void test_kvs_ds(int S, int H, int hd, int nwin, int ncmp, int cnt, int v
         memcpy(hostcmp, cmp, (size_t)ncmp * hd * sizeof(float));
         for (int j = 0; j < ncmp; j++) if (ks.t[0].bt[j / B] >= 0)
             for (int d = 0; d < hd; d++) hostcmp[(size_t)j * hd + d] = NAN;
-        VkcKvDs a = {&ks, 0, qb, wb, dc, sb, lb, os, S, H, hd, cnt, 1, lrow, nwin, 0, 1, qrow, 1, v4, 2, orow, ncmp, scale, hostcmp};
+        VkcKvDs a = {&ks, 0, qb, wb, dc, sb, lb, os, S, H, hd, cnt, 1, lrow, nwin, 0, qo, qrow, 1, v4, oo, orow, ncmp,
+                     scale, hostcmp};
+        VkcStats s0, s1; vkc_stats(&s0);
         ok = ok && vkc_kv_ds(&a) && vkc_submit(1);
+        vkc_stats(&s1);
+        unsigned long long dsa = s1.ds_attn - s0.ds_attn;
         float *got = down(os, 0, (size_t)S * orow);
         double e = 0, ew = 0;
         for (int s = 0; s < S; s++) {
-            double r1 = relerr(got + (size_t)s * orow + 2, ref + (size_t)s * orow + 2, (size_t)H * hd, 1e-3); if (r1 > e) e = r1;
-            double r2 = relerr(got + (size_t)s * orow + 2, whole + (size_t)s * orow + 2, (size_t)H * hd, 1e-3); if (r2 > ew) ew = r2;
+            const float *g = got + (size_t)s * orow + oo;
+            double r1 = relerr(g, ref + (size_t)s * orow + oo, (size_t)H * hd, 1e-3); if (r1 > e) e = r1;
+            double r2 = relerr(g, whole + (size_t)s * orow + oo, (size_t)H * hd, 1e-3); if (r2 > ew) ew = r2;
         }
         int same = 1;
-        for (int s = 0; s < S; s++) same &= !memcmp(got + (size_t)s * orow + 2, whole + (size_t)s * orow + 2, (size_t)H * hd * 4);
+        for (int s = 0; s < S; s++)
+            same &= !memcmp(got + (size_t)s * orow + oo, whole + (size_t)s * orow + oo, (size_t)H * hd * 4);
+        CHECK((al && !v4) == (dsa > 0), "kvs ds S %d H %d hd %d al %d v4 %d: %llu dispatches on chain_dsattn",
+              S, H, hd, al, v4, dsa);
         double tol = 2e-5;
         if (pass) CHECK(ok && same && ks.splits == sp, "kvs ds fin S %d H %d hd %d cnt %d v4 %d: not vkc_dsv4_attn's bits (err %.2e)", S, H, hd, cnt, v4, ew);
         else CHECK(ok && same && e < tol && ks.splits > sp && ks.staged_rows > 0, "kvs ds S %d H %d hd %d cnt %d v4 %d rows %d: err %.2e (%llu host parts)", S, H, hd, cnt, v4, rows, e, ks.splits - sp);
-        printf("  kvs ds S %d hd %d cnt %d v4 %d rows %d: rel err %.2e against the reference, %.2e against the whole op%s\n",
-               S, hd, cnt, v4, rws, e, ew, pass ? (same ? " (its bits)" : " (NOT its bits)") : "");
+        printf("  kvs ds S %d hd %d cnt %d v4 %d rows %d al %d: rel err %.2e against the reference, %.2e against the "
+               "whole op%s\n", S, hd, cnt, v4, rws, al, e, ew, pass ? (same ? " (its bits)" : " (NOT its bits)") : "");
         vkc_free(dc); free(got); free(hostcmp);
         vkc_kv_free(&ks);
     }
@@ -2788,12 +2901,21 @@ static void test_kvs(void) {
     test_kvs_rel(60, 1, 4, 2, 32, 8, 4, 4, 16);          /* decode: the bias reaches back 8, the device holds 16 */
     test_kvs_rel(80, 5, 4, 2, 16, 40, 16, 8, 32);        /* the bias reaching into the host's rows */
     test_kvs_rel(50, 3, 2, 1, 128, 16, 64, 4, 24);       /* the largest bank, Inkling's head */
-    /* S H hd nwin ncmp cnt v4 B rows */
-    test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12);
-    test_kvs_ds(3, 2, 512, 16, 200, 300, 0, 16, 64);
-    test_kvs_ds(2, 3, 128, 8, 90, 2900, 0, 8, 32);
-    test_kvs_ds(3, 4, 64, 8, 60, 40, 1, 4, 16);          /* DeepSeek V4's roundings */
-    test_kvs_ds(2, 2, 1024, 4, 30, 20, 1, 4, 12);        /* the largest head */
+    /* S H hd nwin ncmp cnt v4 B rows al */
+    test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 0);
+    test_kvs_ds(3, 2, 512, 16, 200, 300, 0, 16, 64, 0);
+    test_kvs_ds(2, 3, 128, 8, 90, 2900, 0, 8, 32, 0);
+    test_kvs_ds(3, 4, 64, 8, 60, 40, 1, 4, 16, 0);       /* DeepSeek V4's roundings */
+    test_kvs_ds(2, 2, 1024, 4, 30, 20, 1, 4, 12, 0);     /* the largest head */
+    {   /* chain_dsattn.comp (the random stream kept) */
+        unsigned rng_was = rng;
+        test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* decode, the tiny model's heads */
+        test_kvs_ds(3, 64, 512, 16, 200, 300, 0, 16, 64, 1); /* V4.1 Flash's 64 heads of 512 */
+        test_kvs_ds(2, 3, 128, 8, 90, 2900, 0, 8, 32, 1);    /* a long list */
+        test_kvs_ds(9, 4, 64, 8, 40, 30, 0, 4, 12, 1);       /* staged a row at a time: the step's heads */
+        test_kvs_ds(3, 4, 64, 8, 60, 40, 1, 4, 16, 1);       /* V4's roundings keep chain_kvs */
+        rng = rng_was;
+    }
     unsetenv("COLI_VK_KV_PIN");
     test_kvs_steps();
     /* Cross 64K with only 512 device positions, starting from a canonical RAM
@@ -4157,6 +4279,17 @@ int main(int argc, char **argv) {
     else {
         test_ds_attn(1, 4, 64, 8, 5, 13, 0); test_ds_attn(3, 2, 512, 128, 40, 300, 0); test_ds_attn(2, 3, 100, 6, 9, 20, 0);
         test_ds_attn(2, 2, 64, 8, 12, 2900, 0); test_ds_attn(3, 4, 64, 8, 5, 13, 1);
+        {   /* chain_dsattn.comp (the random stream kept); S H hd nwin ncmp cnt */
+            unsigned rng_was = rng;
+            test_ds_attn_tiled(1, 4, 64, 8, 5, 13); test_ds_attn_tiled(5, 4, 64, 8, 30, 33);
+            test_ds_attn_tiled(9, 4, 64, 8, 30, 33);           /* from 8 rows: 8 heads' (4 here) */
+            test_ds_attn_tiled(3, 64, 512, 128, 40, 300);      /* V4.1 Flash's 64 heads of 512 */
+            test_ds_attn_tiled(9, 64, 512, 128, 40, 300);      /* and a prompt's rows */
+            test_ds_attn_tiled(1, 64, 512, 128, 600, 640);     /* its decode step */
+            test_ds_attn_tiled(1, 64, 256, 128, 600, 640);     /* 16 entries a tile within 32 KiB */
+            test_ds_attn_tiled(2, 3, 128, 6, 9, 20); test_ds_attn_tiled(2, 2, 64, 8, 12, 2900);
+            rng = rng_was;
+        }
         test_ds_rope(0); test_ds_rope(1);
         test_ds_compress(2, 0, 0); test_ds_compress(1, 0, 0); test_ds_compress(4, 0, 0); test_ds_compress(4, 1, 1);
         test_ds_compress(3, 0, 1);
