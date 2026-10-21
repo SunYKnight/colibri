@@ -7,6 +7,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- DeepSeek V4.1, CPU prefill: the hyper-connection steps run a prompt's rows
+  in parallel, each row's post, mixes and collapse back to back while its
+  stream is in cache, and a mix row's dot in vector lanes. Every forward (a
+  prompt, a DSpark verify, a decode step, the multiplexed rows of
+  `KV_SLOTS`) takes the same arithmetic for a row, so a row's bits do not
+  depend on its batch (`tests/serve_mux_check.py`).
+- DeepSeek V4.1, CPU prefill: `mvb_rows` (the router's gate, the compressor's
+  and the indexer's bf16 matrices) reads each weight row once per block of
+  positions instead of once per position; each position's sum is `mvb`'s.
+- DeepSeek V4.1, CPU indexer: a prompt's rows score in parallel (512 at a
+  time), the top-k and the candidate blocks come from a heap instead of
+  `topk` scans of every key, and past the candidate source a key outside the
+  kept blocks is not scored. A key's score is the same arithmetic in a
+  decode step, a DSpark verify and a prompt row.
+- `V41_MOE_ROWS` (default 1024): DeepSeek V4.1's CPU path routes a prompt's
+  experts 1024 positions at a time instead of 32, so each distinct expert is
+  read once per 1024 positions where the cache cannot hold a layer's experts
+  (tiny fixture, 160 tokens, cap 2: 292 -> 112 expert reads, same bits).
+  Routing, SwiGLU, the routed sums and the shared expert's add run in
+  parallel over a prompt's rows. The expert tier's blocks stay at 32.
+- DeepSeek V4.1, engram: a block's uncached n-gram rows are read into the
+  page cache in parallel before the serial lookups (same order, same cache,
+  same bits), and `eng_wkv` (157 MB) projects 512 prompt positions per pass
+  instead of 32.
+- DeepSeek V4.1: the compressed KV and index-key caches are allocated zeroed
+  (untouched pages cost no RAM) and a reset clears only the rows the
+  sequence wrote, so a large `CTX` costs what a conversation uses (tiny
+  fixture at 262144 positions: 204 -> 56 MB RSS, same tokens).
+- DeepSeek V4.1, sampling: top-p ranks the best 1024 tokens with a heap and
+  sorts the whole 129k vocabulary only when the nucleus is wider; the pick is
+  the full sort's for the same `rand()` draw (`tests/test_dsv41_sample`).
+  Equal probabilities now rank by token id, so the order no longer depends
+  on the C library's `qsort`.
+- `V41_PREFILL_CHUNK` (default 8192): DeepSeek V4.1 runs a longer text prompt
+  as several forwards, each after the first a resumed prefill (exact), so the
+  prefill's scratch no longer grows with the prompt. The DSpark stages are
+  seeded after each chunk and the first decode step drafts as after one
+  forward: on the tiny fixtures every chunk width from 2 up gives the same
+  tokens, draft checks and acceptance as one forward, DSpark forced 1-5.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where

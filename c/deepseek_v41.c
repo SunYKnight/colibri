@@ -900,24 +900,26 @@ static void wb_row_f32(const WB *e, int64_t id, float *out) {
     for (int i = 0; i < e->I; i++) out[i] = bf16_to_f32(row[i]);
 }
 
+/* One output of mvb_cpu: one eight-lane chain in index order, then the tail. */
+static inline float mvb_dot(const uint16_t *row, const float *x, int I) {
+    float sum = 0.0f;
+    int i = 0;
+#if defined(__AVX2__)
+    /* The lm head is [vocab, dim] in bf16: 129280 x 5120 is 662 million
+     * multiply-adds for one token, and it runs once per position. */
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 8 <= I; i += 8)
+        acc = _mm256_fmadd_ps(bf16_decode8(row + i), _mm256_loadu_ps(x + i), acc);
+    sum = hsum256(acc);
+#endif
+    for (; i < I; i++) sum += bf16_to_f32(row[i]) * x[i];
+    return sum;
+}
+
 static void mvb_cpu(float *y, const WB *w, const float *x) {
     int I = w->I;
     #pragma omp parallel for schedule(static)
-    for (int o = 0; o < w->O; o++) {
-        const uint16_t *row = w->w + (size_t)o * I;
-        float sum = 0.0f;
-        int i = 0;
-#if defined(__AVX2__)
-        /* The lm head is [vocab, dim] in bf16: 129280 x 5120 is 662 million
-         * multiply-adds for one token, and it runs once per position. */
-        __m256 acc = _mm256_setzero_ps();
-        for (; i + 8 <= I; i += 8)
-            acc = _mm256_fmadd_ps(bf16_decode8(row + i), _mm256_loadu_ps(x + i), acc);
-        sum = hsum256(acc);
-#endif
-        for (; i < I; i++) sum += bf16_to_f32(row[i]) * x[i];
-        y[o] = sum;
-    }
+    for (int o = 0; o < w->O; o++) y[o] = mvb_dot(w->w + (size_t)o * I, x, I);
 }
 static void mvb(float *y, const WB *w, const float *x) {
     if (w->gx) { V41_CU(y, w->O, w->g, w->gt, w->O, w->I, x, w->I, 1) v41_gx_rows(y, w->O, w->g, w->gt, w->O, w->I, x, w->I, 1); return; }
@@ -928,15 +930,78 @@ static void mvb(float *y, const WB *w, const float *x) {
     mvb_cpu(y, w, x);
 }
 /* mvb for `rows` positions: one call on the device (an S-row GEMM instead of a GEMV
- * per position), the one-position kernel row by row on the CPU, so the CPU bits are
- * mvb's. A prefill site that projected token by token calls this once instead. */
+ * per position). On the CPU each weight row is read once for a block of positions
+ * instead of once per position (the router's gate, the compressor's and the indexer's
+ * bf16 matrices, every prompt position otherwise), and each position's sum is
+ * mvb_dot's: the same chain whatever the block, so the bits are mvb's. */
 static void mvb_rows(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
     if (w->gx) { V41_CU(y, ystride, w->g, w->gt, w->O, w->I, x, xstride, rows) v41_gx_rows(y, ystride, w->g, w->gt, w->O, w->I, x, xstride, rows); return; }
 #ifdef COLI_VULKAN
     if (vk_mul(11, w->w, NULL, w->O, w->I, y, ystride, x, xstride, rows)) return;
     v41_dho_host(w->w);
 #endif
-    for (int r = 0; r < rows; r++) mvb_cpu(y + (size_t)r * ystride, w, x + (size_t)r * xstride);
+    int I = w->I, O = w->O, block = mv_block_rows(I);
+    for (int r0 = 0; r0 < rows; r0 += block) {
+        int nr = rows - r0 < block ? rows - r0 : block;
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            const uint16_t *row = w->w + (size_t)o * I;
+            int r = 0;
+#if defined(__AVX2__)
+            /* four positions a pass, each its own chain as in mvb_dot (no tail when I % 8 == 0) */
+            for (; r + 4 <= nr && I % 8 == 0; r += 4) {
+                const float *x0 = x + (size_t)(r0 + r) * xstride, *x1 = x0 + xstride, *x2 = x1 + xstride,
+                            *x3 = x2 + xstride;
+                __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                for (int i = 0; i < I; i += 8) {
+                    __m256 wv = bf16_decode8(row + i);
+                    a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + i), a0);
+                    a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + i), a1);
+                    a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + i), a2);
+                    a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + i), a3);
+                }
+                y[(size_t)(r0 + r) * ystride + o] = hsum256(a0);
+                y[(size_t)(r0 + r + 1) * ystride + o] = hsum256(a1);
+                y[(size_t)(r0 + r + 2) * ystride + o] = hsum256(a2);
+                y[(size_t)(r0 + r + 3) * ystride + o] = hsum256(a3);
+            }
+#endif
+            for (; r < nr; r++) y[(size_t)(r0 + r) * ystride + o] = mvb_dot(row, x + (size_t)(r0 + r) * xstride, I);
+        }
+    }
+}
+
+/* An f32 dot whose bits do not depend on who calls it: the hyper-connection mixes and
+ * the indexer's scores take it whatever the batch, the nesting or the thread count, so
+ * a row's bits never depend on what it was batched with (serve_mux_check.py holds each
+ * request to its bits when served alone). Four accumulators and the tail through a
+ * masked load, all of it intrinsics: two plain C loops can compile to different
+ * roundings (one contracted to FMA, the other not), and a row that took one in a batch
+ * and the other alone would then differ. */
+static float v41_dot(const float *w, const float *x, int flat) {
+#if defined(__AVX2__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= flat; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),      _mm256_loadu_ps(x + i),      a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),  _mm256_loadu_ps(x + i + 8),  a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16), _mm256_loadu_ps(x + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24), _mm256_loadu_ps(x + i + 24), a3);
+    }
+    for (; i + 8 <= flat; i += 8)
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
+    if (i < flat) {
+        __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(flat - i), lanes);
+        a1 = _mm256_fmadd_ps(_mm256_maskload_ps(w + i, mask), _mm256_maskload_ps(x + i, mask), a1);
+    }
+    return hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < flat; i++) sum += w[i] * x[i];
+    return sum;
+#endif
 }
 
 /* ------------------------------------------------------------- engram ------ */
@@ -1124,6 +1189,23 @@ cache:;
     t->clock = t->hits = t->misses = 0;
 }
 
+/* Row `id` as the file holds it, into `row` (2048 + 128 bytes): a ggml row whole, or
+ * the e4m3 bytes at `row` and their scales where the returned pointer says. */
+static const uint8_t *engram_read(const EngramTable *t, int64_t id, int head_dim, uint8_t *row) {
+    int groups = head_dim / 32;
+    const uint8_t *scales = row + 512;
+    if (t->gt >= 0) {
+        st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
+    } else if (t->inline_scales) {
+        st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
+        scales = row + head_dim;
+    } else {
+        st_pread_full(t->fd_w, row, head_dim, t->off_w + id * head_dim, "engram row");
+        st_pread_full(t->fd_s, row + 512, groups, t->off_s + id * groups, "engram scale");
+    }
+    return scales;
+}
+
 /* The row for `id`, dequantized. Reads through a direct-mapped-with-probe cache: on a
  * miss the row and its scales are one pread each, 264 bytes for the released table. */
 static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
@@ -1150,32 +1232,30 @@ static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
 fill:
     t->misses++;
     {
-        uint8_t row[2048 + 128], *bytes = row, *scales = row + 512;
+        uint8_t row[2048 + 128];
         if (head_dim > 512 || groups > 64) {
             fprintf(stderr, "[engram] head_dim %d exceeds the row buffer\n", head_dim); exit(1); }
+        const uint8_t *scales = engram_read(t, id, head_dim, row);
+        float *out = t->value + (size_t)victim * head_dim;
         if (t->gt >= 0) {   /* a ggml row (the open checked rb against the buffer) */
-            float *out = t->value + (size_t)victim * head_dim;
-            st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
             if (gq_dequant_row(t->gt, row, out, head_dim)) {
                 fprintf(stderr, "[engram] no row reader for ggml type %s\n", gq_type_name(t->gt)); exit(1); }
-            t->key[victim] = id; t->used[victim] = ++t->clock;
-            return out;
-        }
-        if (t->inline_scales) {
-            st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
-            scales = row + head_dim;
         } else {
-            st_pread_full(t->fd_w, bytes, head_dim, t->off_w + id * head_dim, "engram row");
-            st_pread_full(t->fd_s, scales, groups, t->off_s + id * groups, "engram scale");
-        }
-        float *out = t->value + (size_t)victim * head_dim;
-        for (int g = 0; g < groups; g++) {
-            float scale = ue8m0(scales[g]);
-            for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(bytes[g * 32 + i]) * scale;
+            for (int g = 0; g < groups; g++) {
+                float scale = ue8m0(scales[g]);
+                for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(row[g * 32 + i]) * scale;
+            }
         }
         t->key[victim] = id; t->used[victim] = ++t->clock;
         return out;
     }
+}
+
+/* Is row `id` in the cache? engram_row's probe, without touching the clock. */
+static int engram_cached(const EngramTable *t, int64_t id) {
+    int slot = (int)((uint64_t)(id * 0x9E3779B97F4A7C15ull) >> 40) & t->mask, found = 0;
+    for (int probe = 0; probe < 4; probe++) found |= t->key[(slot + probe) & t->mask] == id;
+    return found;
 }
 
 /* engram.py NgramHashState: the ids of the n-grams ending at `pos`, for one table.
@@ -1203,6 +1283,29 @@ static void engram_hash(const Engram *e, int table, int pos, int64_t *out) {
             out[col] = bucket + e->offsets[table][col];
         }
     }
+}
+
+/* A block's uncached rows read into the page cache in parallel, so that the serial
+ * lookups after it (unchanged: the same order, the same cache, the same bits) find
+ * them there; each miss is one or two synchronous preads into a table far larger
+ * than the cache. An id outside the table is left for engram_row to refuse. */
+static void engram_warm(Engram *e, int table, int pos0, int rows) {
+    EngramTable *t = &e->table[table];
+    int64_t *miss = xmalloc((size_t)rows * e->cols * sizeof(int64_t), "engram misses");
+    int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
+    int n = 0;
+    /* a row wider than the buffer is engram_row's to refuse */
+    for (int r = 0; e->head_dim <= 512 && r < rows; r++) {
+        engram_hash(e, table, pos0 + r, ids);
+        for (int col = 0; col < e->cols; col++)
+            if (ids[col] >= 0 && ids[col] < t->rows && !engram_cached(t, ids[col])) miss[n++] = ids[col];
+    }
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int k = 0; k < n; k++) {
+        uint8_t row[2048 + 128];
+        engram_read(t, miss[k], e->head_dim, row);
+    }
+    free(miss);
 }
 
 /* `image` may be NULL (all text) or one byte per token: an image position is DEAD, so
@@ -1359,6 +1462,7 @@ typedef struct {
     /* rope tables: [max_pos, rope_dim/2] cos/sin pairs, one per theta in use */
     float *rope_window, *rope_compress;
     int pos;                    /* positions consumed so far */
+    int kv_hw;                  /* positions the compressed caches were written for since a reset */
     /* candidate mask published by the candidate source layer, one row per query */
     uint8_t *candidates;
     int candidate_width, candidate_rows;
@@ -1404,6 +1508,9 @@ typedef struct {
      * speculative step keeps only the prefix that verified, and the next draft has to
      * seed the stages with exactly the positions that were committed */
     int last_start, last_rows;
+    /* where the last chunk of a cold prompt in V41_PREFILL_CHUNK forwards began (0:
+     * none): the first decode step after it declines to draft, as after one forward */
+    int cold_tail;
     /* Whether THIS forward's rows may be rolled back, i.e. whether it is the
      * speculative verify batch. The per-layer undo buffers (ring_save,
      * cstate_save_*) are sized for one draft block and nothing else, because
@@ -1430,7 +1537,7 @@ typedef struct {
 typedef struct {
     float **window, **ckv, **ikey, **cstate_kv, **cstate_score;
     int **window_pos;
-    int pos;
+    int pos, kv_hw;
     kv_prefix kvp;
     int32_t *history; int history_len, history_cap;
     const float *published_index_k; int published_index_layer;
@@ -2409,10 +2516,9 @@ static void model_load(Model *m, const char *snap, int ecap, int engram_cache_ro
                 for (int k = 0; k < ratio * hd; k++) l->cstate_score[k] = -INFINITY;
             }
             int slots = c->max_positions / (ratio > 0 ? ratio : 1);
-            l->ckv = xmalloc((size_t)slots * hd * sizeof(float), "compressed kv");
-            memset(l->ckv, 0, (size_t)slots * hd * sizeof(float));
-            l->ikey = xmalloc((size_t)slots * c->index_head_dim * sizeof(float), "index keys");
-            memset(l->ikey, 0, (size_t)slots * c->index_head_dim * sizeof(float));
+            /* zeroed pages cost no RAM until written: CTX costs what a sequence uses */
+            l->ckv = xcalloc((size_t)slots * hd, sizeof(float), "compressed kv");
+            l->ikey = xcalloc((size_t)slots * c->index_head_dim, sizeof(float), "index keys");
             V41_DHO(wb_load(&m->S, &l->idx_wk, NAME("layers.%d.attn.indexer.wk.weight", i),
                     c->index_head_dim, hd));
             wf_load(&m->S, &l->idx_knorm, NAME("layers.%d.attn.indexer.k_norm.weight", i),
@@ -2483,6 +2589,14 @@ static void model_load(Model *m, const char *snap, int ecap, int engram_cache_ro
                                   c->compress_rope_theta, c->rope_factor,
                                   c->beta_fast, c->beta_slow);
     m->pos = 0;
+}
+
+/* Compressed rows that may hold data after `len` positions: the groups closed by then
+ * and the one being pooled. A reset clears these and no more, the rest never written. */
+static size_t kv_rows(const Cfg *c, int ratio, int len) {
+    size_t slots = (size_t)(c->max_positions / (ratio > 0 ? ratio : 1));
+    size_t rows = (size_t)len / (size_t)(ratio > 0 ? ratio : 1) + 1;
+    return rows < slots ? rows : slots;
 }
 
 static const float *rope_for(const Model *m, int layer) {
@@ -2633,6 +2747,46 @@ static int compressor_run(Model *m, int layer, const float *x, int n, int start_
     return produced;
 }
 
+/* a ranks below b: a lower score, or the same score at a later position, so that equal
+ * scores keep the earliest position */
+static int index_worse(const float *score, int a, int b) {
+    return score[a] < score[b] || (score[a] == score[b] && a > b);
+}
+
+static int int_ascending(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+/* The `topk` best scores other than -inf, by score then earliest position, in position
+ * order; returns how many. A min-heap of the kept ones: one pass over the keys, where
+ * taking the best remaining key `topk` times is len * topk per query. */
+static int index_best(const float *score, int len, int topk, int *row) {
+    int taken = 0;
+    for (int j = 0; j < len; j++) {
+        if (score[j] == -INFINITY) continue;
+        int at = -1;
+        if (taken < topk) {
+            at = taken++;
+            while (at > 0 && index_worse(score, j, row[(at - 1) / 2])) {
+                row[at] = row[(at - 1) / 2];
+                at = (at - 1) / 2;
+            }
+        } else if (taken > 0 && index_worse(score, row[0], j)) {
+            at = 0;
+            int kid = 1, settled = 0;
+            while (!settled && kid < taken) {   /* the new root sinks below every worse kid */
+                if (kid + 1 < taken && index_worse(score, row[kid + 1], row[kid])) kid++;
+                if (index_worse(score, row[kid], j)) { row[at] = row[kid]; at = kid; kid = 2 * at + 1; }
+                else settled = 1;
+            }
+        }
+        if (at >= 0) row[at] = j;
+    }
+    qsort(row, (size_t)taken, sizeof(int), int_ascending);
+    return taken;
+}
+
 /* model.py select_candidate_blocks, one query row. `keep` is `width` bytes. */
 static void candidate_blocks(const Cfg *c, const float *score, int width, int lens, uint8_t *keep) {
     int block = c->candidate_block_size;
@@ -2648,14 +2802,13 @@ static void candidate_blocks(const Cfg *c, const float *score, int width, int le
     if (last >= 0 && last < blocks) best[last] = INFINITY;   /* the newest block is pinned in */
     int wanted = c->candidate_topk_blocks < blocks ? c->candidate_topk_blocks : blocks;
     memset(keep, 0, (size_t)width);
-    for (int pick = 0; pick < wanted; pick++) {
-        int chosen = -1;
-        for (int b = 0; b < blocks; b++)
-            if (best[b] > -INFINITY && (chosen < 0 || best[b] > best[chosen])) chosen = b;
-        if (chosen < 0) break;
-        for (int i = chosen * block; i < (chosen + 1) * block && i < width; i++) keep[i] = 1;
-        best[chosen] = -INFINITY;
-    }
+    /* the `wanted` best blocks, earliest first among equals: index_best's order */
+    for (int b = 0; b < blocks; b++) if (!(best[b] > -INFINITY)) best[b] = -INFINITY;   /* NaN: never picked */
+    int *chosen = xmalloc((size_t)(wanted > 0 ? wanted : 1) * sizeof(int), "candidate blocks");
+    int taken = index_best(best, blocks, wanted, chosen);
+    for (int k = 0; k < taken; k++)
+        for (int i = chosen[k] * block; i < (chosen[k] + 1) * block && i < width; i++) keep[i] = 1;
+    free(chosen);
     free(best);
 }
 
@@ -2680,6 +2833,86 @@ static int published_owner(const Model *m, int layer, int start_pos, int t) {
     return -1;
 }
 
+/* One compressed position's index score for a query: relu per head, then the head
+ * weight. v41_dot and fmaf, so a key scores the same in a decode step, a DSpark verify
+ * and a prompt row. */
+static float index_score(const float *q, const float *key, const float *weights, int nh, int ihd) {
+    float total = 0.0f;
+    for (int h = 0; h < nh; h++) {
+        float dot = v41_dot(q + (size_t)h * ihd, key, ihd);
+        if (dot > 0.0f) total = fmaf(dot, weights[h], total);
+    }
+    return total;
+}
+
+/* Key j's score for a query that reaches `lens` keys. Past the candidate source a key
+ * outside the kept blocks would be masked to -inf after scoring, so it is not scored:
+ * past 16k positions that is most of them. */
+static inline float index_key(const float *q, const float *ikey, const float *weights, int nh, int ihd, int j,
+                              int lens, const uint8_t *keep, int kw) {
+    return j < lens && !(j < kw && !keep[j]) ? index_score(q, ikey + (size_t)j * ihd, weights, nh, ihd)
+                                             : -INFINITY;
+}
+
+/* One query of indexer_run, row t, from its projected query and head weights (q and w:
+ * row t's; q is rotated here, in place). `spread`: the keys in parallel, for a step of
+ * few rows; otherwise the caller runs rows in parallel. */
+static void indexer_row(Model *m, int layer, int n, int t, int start_pos, int offset, int compress_len,
+                        int *out, int stride, int topk, int tidy, int spread, float *q, const float *w) {
+    Cfg *c = &m->c;
+    int owner = c->index_owner[layer];
+    int nh = c->index_n_heads, ihd = c->index_head_dim, ratio = c->compress_ratio[layer];
+    const float *rope = rope_for(m, layer);
+    float scale = (1.0f / sqrtf((float)ihd)) * (1.0f / sqrtf((float)nh));
+    float *weights = xmalloc((size_t)nh * sizeof(float), "indexer weights");
+    float *score = xmalloc((size_t)compress_len * sizeof(float), "indexer scores");
+    const float *ikey = m->L[owner].ikey;
+    if (!tidy) {
+        int published = published_owner(m, layer, start_pos, t);
+        if (published >= 0) ikey = m->L[published].ikey;
+        else if (m->pub_rows > 0) { if (m->pub_before) ikey = m->pub_before; }
+        /* One position reads whatever was published last; a prefill reads its
+         * own index owner, whose keys already cover the whole chunk and are
+         * masked to each query's reach by `lens` below. A resumed prefill
+         * inherits a published pointer from the previous turn, and honouring
+         * it here would make the same position read different keys than it
+         * read when prefilled cold. */
+        else if (n == 1 && m->published_index_k) ikey = m->published_index_k;
+    }
+    for (int h = 0; h < nh; h++)
+        rope_apply(q + (size_t)h * ihd + ihd - c->rope_dim, rope, start_pos + t, c->rope_dim, 0);
+    for (int h = 0; h < nh; h++) weights[h] = w[h] * scale;
+    /* how many compressed positions this query can reach: the groups closed at or
+     * before its own position, which is one expression for prefill and decode
+     * alike -- and, for a speculative step, per row rather than per step */
+    int lens = (start_pos + t + 1) / ratio;
+    const uint8_t *keep = c->candidate_source >= 0 && c->candidate_source < layer && m->candidates
+                        ? m->candidates + (size_t)t * m->candidate_width : NULL;
+    int kw = keep ? m->candidate_width : 0;
+    if (spread) {
+        #pragma omp parallel for schedule(static)
+        for (int j = 0; j < compress_len; j++) score[j] = index_key(q, ikey, weights, nh, ihd, j, lens, keep, kw);
+    } else {
+        for (int j = 0; j < compress_len; j++) score[j] = index_key(q, ikey, weights, nh, ihd, j, lens, keep, kw);
+    }
+    if (layer == c->candidate_source)
+        candidate_blocks(c, score, compress_len, lens, m->candidates + (size_t)t * compress_len);
+    /* top-k, then back into position order: the attention kernel treats every slot
+     * independently, but keeping them sorted makes the concatenated index list
+     * readable and matches the reference's `.sort()`. */
+    int *row = out + (size_t)t * stride;   /* the compressed half of this query's list */
+    int taken = index_best(score, compress_len, topk, row);
+    for (int k = 0; k < topk; k++)
+        row[k] = (k < taken && row[k] < lens) ? row[k] + offset : -1;
+    free(weights); free(score);
+}
+
+/* Positions whose index queries are projected together and then scored in parallel:
+ * 8 MB of queries at the release's 32 heads of 128. */
+#define INDEX_ROW_BLOCK 512
+/* Fewer rows than this score their keys in parallel instead (a decode step, a verify). */
+#define INDEX_SPREAD_ROWS 8
+
 /* model.py Indexer.forward: score every compressed position this query can reach and
  * keep the best `index_topk`, in position order, shifted by `offset`. */
 static void indexer_run(Model *m, int layer, const float *x, const float *qr, int n,
@@ -2687,96 +2920,38 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
                         int *out, int stride, int topk) {
     Cfg *c = &m->c;
     Layer *l = &m->L[layer];
-    int owner = c->index_owner[layer];
-    int nh = c->index_n_heads, ihd = c->index_head_dim, ratio = c->compress_ratio[layer];
+    int nh = c->index_n_heads, ihd = c->index_head_dim;
     int tidy = getenv("V41_INDEX_OWNER") != NULL;
-    const float *rope = rope_for(m, layer);
+    /* sized before the rows run: resizing it inside them would race */
+    if (layer == c->candidate_source && (m->candidate_width != compress_len || m->candidate_rows != n)) {
+        free(m->candidates);
+        m->candidates = xmalloc((size_t)n * compress_len, "candidate mask");
+        m->candidate_width = compress_len;
+        m->candidate_rows = n;
+    }
     /* The query and weight projections for a block of positions at once (the
      * device's GEMM instead of a GEMV per position; the CPU bits are mv8's and
-     * mvb's either way), then each position scores in order as before. */
-    int block = n < MV_ROWS_MAX ? n : MV_ROWS_MAX;
+     * mvb's either way), then the block's rows score in parallel. */
+    int block = n < INDEX_ROW_BLOCK ? n : INDEX_ROW_BLOCK;
     float *qblk = xmalloc((size_t)block * nh * ihd * sizeof(float), "indexer queries");
     float *wblk = xmalloc((size_t)block * nh * sizeof(float), "indexer weights");
-    float *score = xmalloc((size_t)compress_len * sizeof(float), "indexer scores");
-    float scale = (1.0f / sqrtf((float)ihd)) * (1.0f / sqrtf((float)nh));
-
-    for (int t = 0; t < n; t++) {
-        if (t % block == 0) {
-            int rows = n - t < block ? n - t : block;
-            mv8_rows(qblk, nh * ihd, &l->idx_wq_b, qr + (size_t)t * c->q_lora, c->q_lora, rows);
-            mvb_rows(wblk, nh, &l->idx_wproj, x + (size_t)t * c->dim, c->dim, rows);
+    for (int t0 = 0; t0 < n; t0 += block) {
+        int rows = n - t0 < block ? n - t0 : block;
+        mv8_rows(qblk, nh * ihd, &l->idx_wq_b, qr + (size_t)t0 * c->q_lora, c->q_lora, rows);
+        mvb_rows(wblk, nh, &l->idx_wproj, x + (size_t)t0 * c->dim, c->dim, rows);
+        if (rows < INDEX_SPREAD_ROWS) {
+            for (int r = 0; r < rows; r++)
+                indexer_row(m, layer, n, t0 + r, start_pos, offset, compress_len, out, stride, topk, tidy, 1,
+                            qblk + (size_t)r * nh * ihd, wblk + (size_t)r * nh);
+        } else {
+            /* later rows reach more keys: dynamic chunks keep the cores even */
+            #pragma omp parallel for schedule(dynamic, 8)
+            for (int r = 0; r < rows; r++)
+                indexer_row(m, layer, n, t0 + r, start_pos, offset, compress_len, out, stride, topk, tidy, 0,
+                            qblk + (size_t)r * nh * ihd, wblk + (size_t)r * nh);
         }
-        float *q = qblk + (size_t)(t % block) * nh * ihd, *weights = wblk + (size_t)(t % block) * nh;
-        const float *ikey = m->L[owner].ikey;
-        if (!tidy) {
-            int published = published_owner(m, layer, start_pos, t);
-            if (published >= 0) ikey = m->L[published].ikey;
-            else if (m->pub_rows > 0) { if (m->pub_before) ikey = m->pub_before; }
-            /* One position reads whatever was published last; a prefill reads its
-             * own index owner, whose keys already cover the whole chunk and are
-             * masked to each query's reach by `lens` above. A resumed prefill
-             * inherits a published pointer from the previous turn, and honouring
-             * it here would make the same position read different keys than it
-             * read when prefilled cold. */
-            else if (n == 1 && m->published_index_k) ikey = m->published_index_k;
-        }
-        for (int h = 0; h < nh; h++)
-            rope_apply(q + (size_t)h * ihd + ihd - c->rope_dim, rope, start_pos + t, c->rope_dim, 0);
-        for (int h = 0; h < nh; h++) weights[h] *= scale;
-        /* how many compressed positions this query can reach: the groups closed at or
-         * before its own position, which is one expression for prefill and decode
-         * alike -- and, for a speculative step, per row rather than per step */
-        int lens = (start_pos + t + 1) / ratio;
-        for (int j = 0; j < compress_len; j++) {
-            if (j >= lens) { score[j] = -INFINITY; continue; }
-            float total = 0.0f;
-            for (int h = 0; h < nh; h++) {
-                const float *qh = q + (size_t)h * ihd;
-                const float *k = ikey + (size_t)j * ihd;
-                float dot = 0.0f;
-                for (int i = 0; i < ihd; i++) dot += qh[i] * k[i];
-                if (dot > 0.0f) total += dot * weights[h];    /* relu, then the head weight */
-            }
-            score[j] = total;
-        }
-        if (layer == c->candidate_source) {
-            if (m->candidate_width != compress_len || m->candidate_rows != n) {
-                free(m->candidates);
-                m->candidates = xmalloc((size_t)n * compress_len, "candidate mask");
-                m->candidate_width = compress_len;
-                m->candidate_rows = n;
-            }
-            candidate_blocks(c, score, compress_len, lens, m->candidates + (size_t)t * compress_len);
-        } else if (c->candidate_source >= 0 && c->candidate_source < layer && m->candidates) {
-            const uint8_t *keep = m->candidates + (size_t)t * m->candidate_width;
-            for (int j = 0; j < compress_len && j < m->candidate_width; j++)
-                if (!keep[j]) score[j] = -INFINITY;
-        }
-        /* top-k, then back into position order: the attention kernel treats every slot
-         * independently, but keeping them sorted makes the concatenated index list
-         * readable and matches the reference's `.sort()`. */
-        int *row = out + (size_t)t * stride;   /* the compressed half of this query's list */
-        for (int k = 0; k < topk; k++) row[k] = -1;
-        int taken = 0;
-        for (int k = 0; k < topk; k++) {
-            int best = -1;
-            for (int j = 0; j < compress_len; j++) {
-                if (score[j] == -INFINITY) continue;
-                int already = 0;
-                for (int u = 0; u < taken; u++) if (row[u] == j) { already = 1; break; }
-                if (already) continue;
-                if (best < 0 || score[j] > score[best]) best = j;
-            }
-            if (best < 0) break;
-            row[taken++] = best;
-        }
-        for (int a = 0; a < taken; a++)          /* insertion sort: taken <= index_topk */
-            for (int b = a + 1; b < taken; b++)
-                if (row[b] < row[a]) { int swap = row[a]; row[a] = row[b]; row[b] = swap; }
-        for (int k = 0; k < topk; k++)
-            row[k] = (k < taken && row[k] < lens) ? row[k] + offset : -1;
     }
-    free(qblk); free(wblk); free(score);
+    free(qblk); free(wblk);
 }
 
 /* wo_a is block diagonal over o_groups: each group projects only its own heads, and
@@ -2831,6 +3006,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     int ratio = c->compress_ratio[layer], owner = c->index_owner[layer];
     const float *rope = rope_for(m, layer);
     double started = now_s();
+    if (start_pos + n > m->kv_hw) m->kv_hw = start_pos + n;
 
     float *qr = xmalloc((size_t)n * c->q_lora * sizeof(float), "q latent");
     float *q = xmalloc((size_t)n * nh * hd * sizeof(float), "queries");
@@ -3041,16 +3217,23 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
 
 /* One expert's SwiGLU. The clamps are the training kernel's, and they matter: they
  * are what keeps fp4 activations in range. */
-/* silu(gate) * clamp(up), in place over `gate`, for however many rows are in it */
+/* silu(gate) * clamp(up), in place over `gate`, for however many rows are in it;
+ * element-wise, so a prompt-sized block spreads over the team */
+static inline float swiglu_one(float g, float u, float limit) {
+    if (limit > 0.0f) {
+        if (u >  limit) u =  limit;
+        if (u < -limit) u = -limit;
+        if (g >  limit) g =  limit;
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
 static void swiglu_into(const Cfg *c, float *gate, const float *up, int64_t count) {
-    for (int64_t i = 0; i < count; i++) {
-        float g = gate[i], u = up[i];
-        if (c->swiglu_limit > 0.0f) {
-            if (u >  c->swiglu_limit) u =  c->swiglu_limit;
-            if (u < -c->swiglu_limit) u = -c->swiglu_limit;
-            if (g >  c->swiglu_limit) g =  c->swiglu_limit;
-        }
-        gate[i] = (g / (1.0f + expf(-g))) * u;
+    float limit = c->swiglu_limit;
+    if (count >= 65536) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < count; i++) gate[i] = swiglu_one(gate[i], up[i], limit);
+    } else {
+        for (int64_t i = 0; i < count; i++) gate[i] = swiglu_one(gate[i], up[i], limit);
     }
 }
 
@@ -3110,7 +3293,12 @@ static void shared_ffn_rows(Model *m, Layer *l, const float *x, int rows, float 
     int dim = m->c.dim;
     float *down = xmalloc((size_t)rows * dim * sizeof(float), "shared down");
     shared_ffn_down(m, l, x, rows, down);
-    for (int64_t i = 0; i < (int64_t)rows * dim; i++) out[i] += down[i];
+    if (rows > 1) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)rows * dim; i++) out[i] += down[i];
+    } else {
+        for (int64_t i = 0; i < dim; i++) out[i] += down[i];
+    }
     free(down);
 }
 
@@ -3150,10 +3338,48 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
 }
 
 #define MOE_TOPK_MAX 64
-/* Positions routed together. Bounded so the per-chunk scratch stays a few
- * megabytes however long the prompt is, and so the experts one chunk asks for
- * stay a plausible working set for the cache. */
+/* Positions the tier's blocks route together: its device buffers are sized for this
+ * many (max_rows at the tier's start). */
 #define MOE_ROW_CHUNK 32
+
+/* V41_MOE_ROWS: positions the CPU path routes together (default 1024). Each distinct
+ * expert of a chunk is read once and multiplied for every position of it that chose
+ * it, so a prompt read every expert about once per 32 positions where the cache
+ * cannot hold a layer's experts; at 1024 it reads them about once per 1024. The
+ * cache still loads at most min(cap, MOE_ROW_CHUNK) of a chunk's experts at a time,
+ * so its working set does not grow with the chunk; the scratch does, ~120 KB a
+ * position at the release's 6 experts of 5120. */
+static int v41_moe_rows(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_MOE_ROWS");
+        n = e ? atoi(e) : 1024;
+        if (n < 1) n = 1;
+    }
+    return n;
+}
+
+/* Every position's moe_gate: rows are independent, and 384 exp/log a position on one
+ * thread add up over a prompt. One row stays outside a region (hc_rows' rule). */
+static void moe_gate_rows(Model *m, Layer *l, int E, int topk, float *scores, int rows, int *chosen,
+                          float *weights) {
+    if (rows == 1) {
+        moe_gate(m, l, E, topk, scores, chosen, weights);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < rows; r++)
+            moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
+    }
+}
+
+/* A position's routed output: its draws' weighted rows summed in rank order. */
+static void moe_sum_row(float *o, const float *contrib, int topk, int dim) {
+    memset(o, 0, (size_t)dim * sizeof(float));
+    for (int k = 0; k < topk; k++) {
+        const float *cvec = contrib + (size_t)k * dim;
+        for (int i = 0; i < dim; i++) o[i] += cvec[i];
+    }
+}
 
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the Vulkan routed-expert tier (vk_tier.c) ---------------------------------
@@ -3591,8 +3817,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
         mvb_rows(scores, E, &l->gate_w, x, dim, n);
-        for (int r = 0; r < n; r++)
-            moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
+        moe_gate_rows(m, l, E, topk, scores, n, chosen, weights);
         free(scores);
         moe_vk_block(m, l, cache, kind, layer, topk, x, n, out, chosen, weights, with_shared);
         free(chosen); free(weights);
@@ -3600,17 +3825,21 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
     }
 #endif
 
-    for (int r0 = 0; r0 < n; r0 += MOE_ROW_CHUNK) {
-        int rows = n - r0 < MOE_ROW_CHUNK ? n - r0 : MOE_ROW_CHUNK;
+    /* the tier's blocks follow the batch its device buffers were sized for */
+    int chunk_rows = v41_moe_rows();
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) chunk_rows = MOE_ROW_CHUNK;
+#endif
+    int max_rows = n < chunk_rows ? n : chunk_rows;
+    int *chosen = xmalloc((size_t)max_rows * topk * sizeof(int), "routed experts");
+    float *weights = xmalloc((size_t)max_rows * topk * sizeof(float), "routing weights");
+    for (int r0 = 0; r0 < n; r0 += chunk_rows) {
+        int rows = n - r0 < chunk_rows ? n - r0 : chunk_rows;
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
-        int chosen[MOE_ROW_CHUNK * MOE_TOPK_MAX];
-        float weights[MOE_ROW_CHUNK * MOE_TOPK_MAX];
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
         mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
-        for (int r = 0; r < rows; r++)
-            moe_gate(m, l, E, topk, scores + (size_t)r * E,
-                     chosen + r * topk, weights + r * topk);
+        moe_gate_rows(m, l, E, topk, scores, rows, chosen, weights);
         free(scores);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */
@@ -3711,18 +3940,18 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
                 m->hits += (uint64_t)(cnt - 1);
             }
         }
-        for (int r = 0; r < rows; r++) {
-            float *o = outc + (size_t)r * dim;
-            memset(o, 0, (size_t)dim * sizeof(float));
-            for (int k = 0; k < topk; k++) {
-                const float *cvec = contrib + (size_t)(r * topk + k) * dim;
-                for (int i = 0; i < dim; i++) o[i] += cvec[i];
-            }
+        if (rows > 1) {
+            #pragma omp parallel for schedule(static)
+            for (int r = 0; r < rows; r++)
+                moe_sum_row(outc + (size_t)r * dim, contrib + (size_t)r * topk * dim, topk, dim);
+        } else {
+            moe_sum_row(outc, contrib, topk, dim);
         }
         if (with_shared) shared_ffn_rows(m, l, xc, rows, outc);
         free(down); free(gathered); free(contrib);
         free(next); free(count); free(tail); free(head); free(uniq);
     }
+    free(weights); free(chosen);
 }
 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
@@ -3734,6 +3963,8 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
 
 /* --------------------------------------------------------------- engram ---- */
 
+#define ENGRAM_ROW_CHUNK 512
+
 /* model.py Engram.forward: look the n-grams up, project them into one key per residual
  * copy plus a shared value, and gate the value in by how well key and stream agree. */
 static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
@@ -3744,14 +3975,16 @@ static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
     double started = now_s();
     /* Blocked like the rest: the n-gram rows are looked up for a block of positions,
      * then eng_wkv projects the whole block in one pass. The matrix is 157 MB on the
-     * released head, which is a lot to walk once per position. */
+     * released head, too much to walk once per 32 positions; at 512 the projections
+     * take 100 KB of scratch a position. */
     int width = e->cols * e->head_dim, kv_width = dim * (hc + 1);
-    int chunk = n < MOE_ROW_CHUNK ? n : MOE_ROW_CHUNK;
+    int chunk = n < ENGRAM_ROW_CHUNK ? n : ENGRAM_ROW_CHUNK;
     float *rows = xmalloc((size_t)chunk * width * sizeof(float), "engram rows");
     float *kv_all = xmalloc((size_t)chunk * kv_width * sizeof(float), "engram kv");
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     for (int t0 = 0; t0 < n; t0 += chunk) {
         int rows_here = n - t0 < chunk ? n - t0 : chunk;
+        engram_warm(e, table, start_pos + t0, rows_here);
         for (int r = 0; r < rows_here; r++) {
             engram_hash(e, table, start_pos + t0 + r, ids);
             for (int col = 0; col < e->cols; col++) {
@@ -3998,16 +4231,81 @@ static void hc_mixes(Model *m, const float *hc_fn, const float *scale, const flo
     for (int i = 0; i < flat; i++) square += (double)stream[i] * stream[i];
     float inverse = 1.0f / sqrtf((float)(square / flat) + c->norm_eps);
     float *mixes = xmalloc((size_t)mix * sizeof(float), "hc mixes");
-    #pragma omp parallel for schedule(static)
-    for (int row = 0; row < mix; row++) {
-        const float *w = hc_fn + (size_t)row * flat;
-        float sum = 0.0f;
-        for (int i = 0; i < flat; i++) sum += w[i] * stream[i];
-        mixes[row] = sum * inverse;
+    int nested = 0;
+#ifdef _OPENMP
+    nested = omp_in_parallel();
+#endif
+    /* a prompt's rows already run in parallel (hc_rows): a region here would only
+     * build a one-thread team per row */
+    if (nested) {
+        for (int row = 0; row < mix; row++)
+            mixes[row] = v41_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int row = 0; row < mix; row++)
+            mixes[row] = v41_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
     }
     if (coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base, hc, c->hc_iters, c->hc_eps) != 0) {
         fprintf(stderr, "[hc] sinkhorn refused its arguments\n"); exit(1); }
     free(mixes);
+}
+
+/* One position into a sublayer. With `branch`, the previous sublayer's output first
+ * joins the stream (coli_hc_post from `from` into `stream`) and that sublayer's `pre`
+ * becomes this collapse's mix; then this sublayer's mixes, and the stream collapsed by
+ * `mix` and normalized into `out`. Done per row, the stream the post writes is still
+ * in cache when the mixes and the collapse read it. */
+static void hc_row(Model *m, const float *branch, const float *from, float *stream, float *mix,
+                   const WF *fn, const WF *scale, const WF *base, const WF *norm,
+                   float *pre, float *post, float *comb, float *out) {
+    Cfg *c = &m->c;
+    int hc = c->hc_mult, dim = c->dim;
+    if (branch) {
+        coli_hc_post(stream, branch, from, post, comb, hc, dim);
+        memcpy(mix, pre, (size_t)hc * sizeof(float));
+    }
+    hc_mixes(m, fn->w, scale->w, base->w, stream, pre, post, comb);
+    for (int i = 0; i < dim; i++) {
+        float sum = 0.0f;
+        for (int copy = 0; copy < hc; copy++) sum += mix[copy] * stream[(size_t)copy * dim + i];
+        out[i] = sum;
+    }
+    rms_into(out, out, norm->w, dim, c->norm_eps);
+}
+
+/* hc_row for n positions, in parallel. One row stays outside any region: libgomp
+ * builds a fresh team for a region nested in even an inactive one, and decode would
+ * pay that for every parallel loop the row runs. */
+static void hc_rows(Model *m, int n, const float *branch, const float *from, float *h, float *pre_mix,
+                    const WF *fn, const WF *scale, const WF *base, const WF *norm,
+                    float *pre, float *post, float *comb, float *out) {
+    int hc = m->c.hc_mult, dim = m->c.dim;
+    if (n == 1) {
+        hc_row(m, branch, from, h, pre_mix, fn, scale, base, norm, pre, post, comb, out);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < n; t++)
+            hc_row(m, branch ? branch + (size_t)t * dim : NULL, from ? from + (size_t)t * hc * dim : NULL,
+                   h + (size_t)t * hc * dim, pre_mix + (size_t)t * hc, fn, scale, base, norm,
+                   pre + (size_t)t * hc, post + (size_t)t * hc, comb + (size_t)t * hc * hc,
+                   out + (size_t)t * dim);
+    }
+}
+
+/* Leaving the FFN: every position's coli_hc_post into `h` from `residual`, and its
+ * `pre` kept as the next block's collapse mix, under hc_rows' one-row rule. */
+static void hc_post_rows(Model *m, int n, float *h, const float *branch, const float *residual,
+                         const float *pre, const float *post, const float *comb, float *pre_mix) {
+    int hc = m->c.hc_mult, dim = m->c.dim;
+    if (n == 1) {
+        coli_hc_post(h, branch, residual, post, comb, hc, dim);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < n; t++)
+            coli_hc_post(h + (size_t)t * hc * dim, branch + (size_t)t * dim, residual + (size_t)t * hc * dim,
+                         post + (size_t)t * hc, comb + (size_t)t * hc * hc, hc, dim);
+    }
+    memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
 }
 
 /* Run one chunk: the whole prompt on the first call, one token per call after.
@@ -4260,7 +4558,7 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
      * a cold conversation starts drafting; a resumed one starts immediately,
      * which costs a draft round's reads and can only change the acceptance
      * rate, never a token -- every draft is verified before it is emitted. */
-    if (start_pos == 0) { free(main_x); free(scratch); return 0; }
+    if (start_pos == 0 || start_pos == m->cold_tail) { free(main_x); free(scratch); return 0; }
 
     float *h = xmalloc((size_t)block * hc * dim * sizeof(float), "spec streams");
     for (int i = 0; i < block; i++) {
@@ -4412,6 +4710,39 @@ static void forward_with_image(Model *m, const int *ids, int n, float *logits,
     forward_full(m, ids, n, logits, 0, image_rows, image_at, image_h, image_w, image_mask, 0);
 }
 
+/* V41_PREFILL_CHUNK: positions per forward of a text prefill (default 8192). One
+ * forward over the whole prompt holds scratch linear in its length beside the caches
+ * (the streams alone are 160 KB a position at the release's 4 x 5120, twice). A chunk
+ * after the first is a resumed prefill, which computes what the cold one computes
+ * (tests/test_dsv41_prefix_serve.py). */
+static int v41_prefill_chunk(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_PREFILL_CHUNK");
+        n = e ? atoi(e) : 8192;
+        if (n < 2) n = 2;
+    }
+    return n;
+}
+
+/* A text prompt in V41_PREFILL_CHUNK forwards. The DSpark stages are seeded from every
+ * prompt position, and a forward's draft input holds only its own rows: each chunk but
+ * the last seeds them here, the caller seeds the last from last_start/last_rows as it
+ * does after one forward. No chunk is a single row: a one-row forward reads the index
+ * keys a decode step reads, not the prefill's. */
+static void forward_chunked(Model *m, const int *ids, int n, float *logits) {
+    int step = v41_prefill_chunk(), cold = m->pos == 0, at = 0;
+    while (at < n && !g_forward_aborted) {
+        int rows = n - at < step ? n - at : step;
+        if (n - at - rows == 1) rows++;
+        forward(m, ids + at, rows, logits);
+        at += rows;
+        if (m->spec.active && at < n && !g_forward_aborted)
+            spec_step(m, 0, m->last_start, m->last_rows, NULL, NULL);
+    }
+    m->cold_tail = cold ? m->last_start : 0;
+}
+
 /* Several positions past the prompt, with one row of logits each: what a speculative
  * step verifies its drafts with. Every piece of per-position state below -- the window
  * ring's position map, the compressor's group slots, the indexer's reach, the index
@@ -4465,6 +4796,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         fprintf(stderr, "CONTEXT_EXCEEDED %d %d\n", start_pos + n, c->max_positions);
         exit(1);
     }
+    /* the dense chain writes the compressed caches back too, not only attention_run */
+    if (start_pos + n > m->kv_hw) m->kv_hw = start_pos + n;
     if (m->engram.active) engram_push(&m->engram, ids, n, image_mask);
 
     float *h = xmalloc((size_t)n * hc * dim * sizeof(float), "residual streams");
@@ -4555,47 +4888,22 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
 
         trace("stream", layer, h + (size_t)trace_row * hc * dim, hc * dim);
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++)
-                    sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->attn_norm.w, dim, c->norm_eps);
-        }
+        /* the stream moves to `residual`, where the attention's post reads it; swapping
+         * the buffers instead of copying saves a pass over a prompt's streams */
+        float *swap = residual; residual = h; h = swap;
+        hc_rows(m, n, NULL, NULL, residual, pre_mix, &l->hc_attn_fn, &l->hc_attn_scale, &l->hc_attn_base,
+                &l->attn_norm, pre, post, comb, branch_in);
         trace("attn_in", layer, branch_in + (size_t)trace_row * dim, dim);
         trace("attn_pre", layer, pre + (size_t)trace_row * hc, hc);
         trace("attn_post", layer, post + (size_t)trace_row * hc, hc);
         trace("attn_comb", layer, comb + (size_t)trace_row * hc * hc, hc * hc);
         attention_run(m, layer, branch_in, n, start_pos, branch_out);
         trace("attn_out", layer, branch_out + (size_t)trace_row * dim, dim);
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        /* the attention's own `pre` collapses the FFN input */
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
-
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++)
-                    sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
-        }
+        /* the attention's output joins the stream in `h`, and its own `pre` collapses
+         * the FFN input; then the stream moves to `residual` for the FFN's post */
+        hc_rows(m, n, branch_out, residual, h, pre_mix, &l->hc_ffn_fn, &l->hc_ffn_scale, &l->hc_ffn_base,
+                &l->ffn_norm, pre, post, comb, branch_in);
+        swap = residual; residual = h; h = swap;
         /* Every position's FFN input is ready before any expert is read, which is
          * what lets the block share both the reads and the matmuls. */
         moe_run(m, layer, branch_in, n, branch_out);
@@ -4603,11 +4911,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
+        hc_post_rows(m, n, h, branch_out, residual, pre, post, comb, pre_mix);   /* pre_mix: the next block's */
     }
 
     prof_add(P_LAYERS, layers_t);
@@ -4677,7 +4981,7 @@ static void v41_seq_swap(Model *m, V41Seq *q) {
         V41_SWAP(float *, l->ckv, q->ckv[i]); V41_SWAP(float *, l->ikey, q->ikey[i]);
         V41_SWAP(float *, l->cstate_kv, q->cstate_kv[i]); V41_SWAP(float *, l->cstate_score, q->cstate_score[i]);
     }
-    V41_SWAP(int, m->pos, q->pos); V41_SWAP(kv_prefix, m->kvp, q->kvp);
+    V41_SWAP(int, m->pos, q->pos); V41_SWAP(int, m->kv_hw, q->kv_hw); V41_SWAP(kv_prefix, m->kvp, q->kvp);
     V41_SWAP(int32_t *, m->engram.history, q->history);
     V41_SWAP(int, m->engram.history_len, q->history_len); V41_SWAP(int, m->engram.history_cap, q->history_cap);
     V41_SWAP(const float *, m->published_index_k, q->published_index_k);
@@ -4763,47 +5067,19 @@ static void forward_rows(Model *m, const int *slots, const int *ids, int n, floa
         Layer *l = &m->L[layer];
         if (l->engram_index >= 0)
             for (int t = 0; t < n; t++) { v41_mux_bind(m, slots[t]); engram_run(m, layer, h + (size_t)t * hc * dim, 1, pos[t]); }
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++) sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->attn_norm.w, dim, c->norm_eps);
-        }
+        /* forward_full's hc steps, so a row has the bits it has there */
+        float *swap = residual; residual = h; h = swap;
+        hc_rows(m, n, NULL, NULL, residual, pre_mix, &l->hc_attn_fn, &l->hc_attn_scale, &l->hc_attn_base,
+                &l->attn_norm, pre, post, comb, branch_in);
         for (int t = 0; t < n; t++) {
             v41_mux_bind(m, slots[t]);
             attention_run(m, layer, branch_in + (size_t)t * dim, 1, pos[t], branch_out + (size_t)t * dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++) sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
-        }
+        hc_rows(m, n, branch_out, residual, h, pre_mix, &l->hc_ffn_fn, &l->hc_ffn_scale, &l->hc_ffn_base,
+                &l->ffn_norm, pre, post, comb, branch_in);
+        swap = residual; residual = h; h = swap;
         moe_run(m, layer, branch_in, n, branch_out);
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
+        hc_post_rows(m, n, h, branch_out, residual, pre, post, comb, pre_mix);
     }
     for (int t = 0; t < n; t++) {
         const float *mix = pre_mix + (size_t)t * hc;
@@ -4839,9 +5115,9 @@ static void model_reset(Model *m) {
         for (int k = 0; k < c->window; k++) l->window_pos[k] = -1;
         int ratio = c->compress_ratio[i];
         if (c->kv_source[i]) {
-            int slots = c->max_positions / (ratio > 0 ? ratio : 1);
-            memset(l->ckv, 0, (size_t)slots * c->head_dim * sizeof(float));
-            memset(l->ikey, 0, (size_t)slots * c->index_head_dim * sizeof(float));
+            size_t rows = kv_rows(c, ratio, m->kv_hw);
+            memset(l->ckv, 0, rows * c->head_dim * sizeof(float));
+            memset(l->ikey, 0, rows * c->index_head_dim * sizeof(float));
             if (ratio > 1) {
                 memset(l->cstate_kv, 0, (size_t)ratio * c->head_dim * sizeof(float));
                 for (int k = 0; k < ratio * c->head_dim; k++) l->cstate_score[k] = -INFINITY;
@@ -4852,6 +5128,8 @@ static void model_reset(Model *m) {
     m->published_index_k = NULL;
     m->shared_topk_rows = m->shared_topk_width = 0;
     m->pos = 0;
+    m->kv_hw = 0;
+    m->cold_tail = 0;
 #ifdef COLI_VULKAN
     v41c_reset(m);   /* nothing on the device describes the new sequence */
 #endif
@@ -4875,30 +5153,71 @@ static const ColiServeWireProfile v41_wire = {
 };
 
 typedef struct { float p; int id; } SampleProb;
+/* Descending probability, then ascending id: a total order, so the kept prefix is the
+ * same however it was ranked (and whatever qsort does with equal keys). */
 static int sample_desc(const void *a, const void *b) {
-    float pa = ((const SampleProb *)a)->p, pb = ((const SampleProb *)b)->p;
-    return (pb > pa) - (pa > pb);
+    const SampleProb *x = a, *y = b;
+    if (x->p != y->p) return (y->p > x->p) - (x->p > y->p);
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+#define SAMPLE_HEAD 1024   /* tokens ranked before the whole vocabulary is */
+
+/* rank[0..m) := the m best of p[0..vocab) under sample_desc, best first. A min-heap
+ * of the m kept ones, then a sort of those m only. */
+static void sample_head(const float *p, int vocab, SampleProb *rank, int m) {
+    for (int i = 0; i < vocab; i++) {
+        SampleProb v = {p[i], i};
+        int at = -1;
+        if (i < m) {
+            at = i;
+            while (at > 0 && sample_desc(&v, &rank[(at - 1) / 2]) > 0) {
+                rank[at] = rank[(at - 1) / 2];
+                at = (at - 1) / 2;
+            }
+        } else if (sample_desc(&v, &rank[0]) < 0) {
+            at = 0;
+            int kid = 1, settled = 0;
+            while (!settled && kid < m) {   /* the new root sinks below every worse kid */
+                if (kid + 1 < m && sample_desc(&rank[kid + 1], &rank[kid]) > 0) kid++;
+                if (sample_desc(&rank[kid], &v) > 0) { rank[at] = rank[kid]; at = kid; kid = 2 * at + 1; }
+                else settled = 1;
+            }
+        }
+        if (at >= 0) rank[at] = v;
+    }
+    qsort(rank, (size_t)m, sizeof(SampleProb), sample_desc);
 }
 
 static int serve_sample(const float *logits, int vocab, float temperature, float top_p) {
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
+    float *prob = xmalloc((size_t)vocab * sizeof(float), "sampling probabilities");
     float top = logits[0];
     for (int i = 1; i < vocab; i++) if (logits[i] > top) top = logits[i];
     double total = 0.0;
     for (int i = 0; i < vocab; i++) {
-        float p = expf((logits[i] - top) / temperature);
-        total += p;
-        rank[i].p = p; rank[i].id = i;
+        prob[i] = expf((logits[i] - top) / temperature);
+        total += prob[i];
     }
-    qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
     double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
-    int n = 0;
-    while (n < vocab && kept < cut) kept += rank[n++].p;
+    /* A nucleus is usually a handful of tokens, and a sort of all 129k ids per token
+     * is most of the sampler's time. The best SAMPLE_HEAD come first, in the full
+     * sort's order, so the kept prefix and its sums are the full sort's; a wider
+     * nucleus sorts everything. */
+    int m = cut < total && vocab > SAMPLE_HEAD ? SAMPLE_HEAD : vocab, n = 0;
+    if (m < vocab) sample_head(prob, vocab, rank, m);
+    while (m < vocab && n < m && kept < cut) kept += rank[n++].p;
+    if (m == vocab || kept < cut) {
+        for (int i = 0; i < vocab; i++) { rank[i].p = prob[i]; rank[i].id = i; }
+        qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
+        n = 0; kept = 0.0;
+        while (n < vocab && kept < cut) kept += rank[n++].p;
+    }
     double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
     int pick = rank[0].id;
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
-    free(rank);
+    free(prob); free(rank);
     return pick;
 }
 
@@ -5643,9 +5962,11 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
             echoed = 1;
         }
     }
-    if (!echoed && !g_forward_aborted)
-    forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
-                       image_at, image_h, image_w, image_mask);
+    if (!echoed && !g_forward_aborted && !aligned && !image_mask)
+        forward_chunked(m, ids + reuse, n_prompt - reuse, logits);
+    else if (!echoed && !g_forward_aborted)
+        forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
+                           image_at, image_h, image_w, image_mask);
     free(aligned); free(image_mask);
     g_abort_hook = NULL; g_abort_ctx = NULL;
     if (g_forward_aborted) {
@@ -6562,7 +6883,7 @@ int main(int argc, char **argv) {
 
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
     double prefill_started = now_s();
-    forward(&m, prompt, n_prompt, logits);
+    forward_chunked(&m, prompt, n_prompt, logits);
     if (m.spec.active) spec_step(&m, 0, m.last_start, m.last_rows, NULL, NULL);
     double prefill = now_s() - prefill_started;
 
