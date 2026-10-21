@@ -18,6 +18,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
 
+### Changed
+
+- DeepSeek V4.1's CPU attention reads the window ring and the compressed KV
+  cache where they live instead of copying both into one array for every layer
+  and step (`coli_sparse_attend_split` in `c/sparse_attn.h`): at 64k positions
+  that copy was 32 MB per compressed layer per decoded token. Bit-identical to
+  the copied rows (`tests/test_sparse_attn`).
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE

@@ -2871,7 +2871,9 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
     }
 
-    float *kv_all = NULL;
+    /* the compressed rows, read in place after the window's: copying both into one array
+     * would be a pass over the whole compressed cache per layer and step */
+    const float *comp_kv = window_kv;
     if (ratio) {
         /* the compressor runs before the indexer: the indexer scores the latent before
          * RoPE, and the cache write below rotates it in place */
@@ -2904,7 +2906,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         }
         if (c->index_source[layer]) {
             if (compress_len > 0 && index_topk > 0)
-                /* The offset is how many ROWS the window half occupies in kv_all, not
+                /* The offset is how many ROWS the window half occupies in the row space, not
                  * how many index columns it takes: during prefill the window half is
                  * the whole chunk (n rows) while each query lists at most `window`
                  * columns of it. model.py passes kv.size(1) here for the same reason. */
@@ -2943,13 +2945,9 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             }
         }
         free(latent); free(latent_row);
-        kv_all = xmalloc((size_t)(window_rows + compress_len) * hd * sizeof(float), "kv all");
-        memcpy(kv_all, window_kv, (size_t)window_rows * hd * sizeof(float));
-        memcpy(kv_all + (size_t)window_rows * hd, m->L[owner].ckv,
-               (size_t)compress_len * hd * sizeof(float));
+        comp_kv = m->L[owner].ckv;
     }
 
-    const float *kv_read = ratio ? kv_all : window_kv;
     /* A block of positions' heads, so the output projection can run as one block
      * too. Bounded rather than the whole chunk: at 64 heads of 512 this is 128 KB a
      * position, and a long prompt would otherwise ask for a quarter of a gigabyte
@@ -2968,9 +2966,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             }
             memcpy(l->window + (size_t)slot * hd, kv + (size_t)t * hd, (size_t)hd * sizeof(float));
             l->window_pos[slot] = pos;
-            /* kv_all holds a copy of the ring, so it takes the same write */
-            if (kv_all) memcpy(kv_all + (size_t)slot * hd, kv + (size_t)t * hd,
-                               (size_t)hd * sizeof(float));
+            /* the window half is read from the ring itself, so this write is what it sees */
             int count = 0;
             window_idxs(c, l, n, start_pos, t, idx + (size_t)t * total_idx, &count);
             for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
@@ -2979,9 +2975,9 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         float *row_heads = heads + (size_t)(t % hblock) * nh * hd;
         #pragma omp parallel for schedule(static)
         for (int h = 0; h < nh; h++)
-            sparse_attend(row_heads + (size_t)h * hd, q + (size_t)t * nh * hd + (size_t)h * hd,
-                          kv_read, row, total_idx, nh, hd, l->attn_sink.w[h], attn_scale,
-                          head_score + (size_t)h * total_idx);
+            coli_sparse_attend_split(row_heads + (size_t)h * hd, q + (size_t)t * nh * hd + (size_t)h * hd,
+                                     window_kv, window_rows, comp_kv, row, total_idx, hd, l->attn_sink.w[h],
+                                     attn_scale, head_score + (size_t)h * total_idx);
         for (int h = 0; h < nh; h++)
             rope_apply(row_heads + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 1);
         /* The projection reads the heads and writes `out`; it touches no cached
@@ -2993,7 +2989,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     }
     m->t_attn += now_s() - started;
     free(head_score); free(kv_raw);
-    free(heads); free(kv_all); free(idx); free(scratch); free(kv); free(q); free(qr);
+    free(heads); free(idx); free(scratch); free(kv); free(q); free(qr);
 }
 
 /* ------------------------------------------------------------------ MoE ---- */
