@@ -24,6 +24,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prefill, so `test_dsv41_ckpt_serve` holds each one to a cold engine's reply
   byte for byte. A `CANCEL` during a lone serve's prefill is read between
   layers. Off with `KV_SLOTS>1`.
+- `deepseek_v41`: `V41_STATE_FILE` keeps both prefix checkpoints across a
+  restart (atomic replace, fsync, mode 0600), fingerprinted by build, model,
+  `config.json`, `--ctx` and `V41_INDEX_OWNER`; a mismatch ignores the file.
 
 ### Fixed
 

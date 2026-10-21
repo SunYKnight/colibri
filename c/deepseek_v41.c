@@ -5130,6 +5130,7 @@ typedef struct {
 static V41Ckpt g_ckpt, g_roll;
 static int *g_ckpt_cold = NULL;   /* the previous cold prompt: its common prefix is a boundary */
 static int g_ckpt_cold_len = 0;
+static int g_state_dirty = 0;     /* a checkpoint changed since V41_STATE_FILE was written */
 
 static int v41_prefix_cache(void) {
     static int on = -1;
@@ -5228,6 +5229,7 @@ static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
     /* the layer, not the pointer into its ikey; -1: nothing published yet */
     k->published_layer = m->published_index_k ? m->published_index_layer : -1;
     k->valid = 1;
+    g_state_dirty = 1;
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len, k == &g_roll ? " (turn end)" : "");
 }
@@ -5271,6 +5273,156 @@ static int v41_ckpt_plan(Model *m, Tok *tokenizer, const ColiServeCommand *cmd, 
     if (at < v41_ckpt_min() || at >= n - 8) at = 0;
     if (at && g_ckpt.valid && g_ckpt.len == at && !memcmp(g_ckpt.ids, ids, (size_t)at * sizeof(int))) at = 0;
     return at;
+}
+
+/* V41_STATE_FILE=<path>: both checkpoints outlive the process, so an engine stopped to
+ * free the machine for another model resumes a long chat by reading its state instead
+ * of prefilling it again. Written after every turn that stored one (atomic replace,
+ * fsync, mode 0600: it encodes the conversation), read once at startup. The header
+ * fingerprints the build, the model directory, config.json, the cache geometry with
+ * --ctx and V41_INDEX_OWNER: a state from anything else is discarded, because it
+ * would give other answers, not slower ones. */
+#ifndef _WIN32
+#include <sys/stat.h>   /* chmod */
+#endif
+#define V41_STATE_MAGIC "COLIV41S"
+#define V41_STATE_VERSION 1u
+
+static const char *v41_state_path(void) {
+    const char *p = getenv("V41_STATE_FILE");
+    return p && *p ? p : NULL;
+}
+
+static uint64_t v41_fnv(uint64_t h, const void *data, size_t n) {
+    const unsigned char *b = (const unsigned char *)data;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static uint64_t v41_state_fingerprint(const Model *m, const char *snap) {
+    const Cfg *c = &m->c;
+    static const char build[] = __DATE__ " " __TIME__;   /* a rebuild may change the arithmetic */
+    uint64_t h = v41_fnv(1469598103934665603ULL, build, sizeof build);
+    h = v41_fnv(h, snap, strlen(snap));
+    char path[4096];
+    snprintf(path, sizeof path, "%s/config.json", snap);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) h = v41_fnv(h, buf, n);
+        fclose(f);
+    }
+    const char *owner = getenv("V41_INDEX_OWNER");
+    int geometry[7] = { c->n_layers, c->head_dim, c->index_head_dim, c->window, c->max_positions, c->hc_mult,
+                        owner && *owner && *owner != '0' };
+    h = v41_fnv(h, geometry, sizeof geometry);
+    for (int i = 0; i < c->n_layers; i++) {
+        int layer[2] = { c->compress_ratio[i], c->kv_source[i] };
+        h = v41_fnv(h, layer, sizeof layer);
+    }
+    return h;
+}
+
+/* One routine for both directions, so the reader cannot drift from the writer. */
+typedef struct { FILE *f; int writing, ok; } V41Io;
+
+static void v41_io(V41Io *io, void *p, size_t bytes) {
+    if (io->ok && bytes)
+        io->ok = (io->writing ? fwrite(p, 1, bytes, io->f) : fread(p, 1, bytes, io->f)) == bytes;
+}
+
+static void v41_state_slot(Model *m, V41Ckpt *k, V41Io *io) {
+    Cfg *c = &m->c;
+    int head[3] = { k->valid, k->len, k->published_layer };
+    v41_io(io, head, sizeof head);
+    if (!io->writing) {
+        k->valid = 0;   /* until every byte of it is in */
+        if (io->ok && head[0] && (head[1] <= 0 || head[1] > c->max_positions || head[2] < -1 ||
+                                  head[2] >= c->n_layers || !v41_ckpt_alloc(m, k, head[1])))
+            io->ok = 0;
+        if (io->ok && head[0]) { k->len = head[1]; k->published_layer = head[2]; }
+    }
+    if (!io->ok || !head[0]) return;
+    v41_io(io, k->ids, (size_t)k->len * sizeof(int));
+    for (int i = 0; i < c->n_layers; i++) {
+        void **kept[V41_CKPT_PARTS], *live[V41_CKPT_PARTS];
+        size_t bytes[V41_CKPT_PARTS];
+        v41_ckpt_parts(m, k, i, k->len, kept, live, bytes);
+        for (int p = 0; p < V41_CKPT_PARTS; p++) v41_io(io, *kept[p], bytes[p]);
+    }
+    if (!io->writing && io->ok) k->valid = 1;
+}
+
+static void v41_state_save(Model *m, const char *snap) {
+    const char *path = v41_state_path();
+    if (!path || !g_state_dirty) return;
+    g_state_dirty = 0;
+    double started = now_s();
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "[STATE] cannot write %s: %s\n", tmp, strerror(errno)); return; }
+#ifndef _WIN32
+    chmod(tmp, 0600);
+#endif
+    char magic[8];
+    memcpy(magic, V41_STATE_MAGIC, sizeof magic);
+    uint32_t version = V41_STATE_VERSION;
+    uint64_t fingerprint = v41_state_fingerprint(m, snap);
+    V41Io io = { f, 1, 1 };
+    v41_io(&io, magic, sizeof magic);
+    v41_io(&io, &version, sizeof version);
+    v41_io(&io, &fingerprint, sizeof fingerprint);
+    v41_state_slot(m, &g_roll, &io);
+    v41_state_slot(m, &g_ckpt, &io);
+    long bytes = ftell(f);
+    if (fflush(f) != 0) io.ok = 0;
+#ifndef _WIN32
+    if (io.ok && fsync(fileno(f)) != 0) io.ok = 0;   /* or a power loss may rename an empty file */
+#endif
+    if (fclose(f) != 0) io.ok = 0;
+#ifdef _WIN32
+    if (io.ok) remove(path);   /* rename() does not replace a file here */
+#endif
+    if (!io.ok || rename(tmp, path) != 0) {
+        fprintf(stderr, "[STATE] writing %s failed: %s\n", path, strerror(errno));
+        remove(tmp);
+        return;
+    }
+    fprintf(stderr, "[STATE] saved %d + %d tokens (%.1f MB) in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+            g_ckpt.valid ? g_ckpt.len : 0, bytes / 1e6, now_s() - started);
+}
+
+static void v41_state_load(Model *m, const char *snap) {
+    const char *path = v41_state_path();
+    if (!path || !v41_prefix_cache()) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno != ENOENT) fprintf(stderr, "[STATE] cannot read %s: %s\n", path, strerror(errno));
+        return;
+    }
+    double started = now_s();
+    char magic[8] = { 0 };
+    uint32_t version = 0;
+    uint64_t fingerprint = 0;
+    V41Io io = { f, 0, 1 };
+    v41_io(&io, magic, sizeof magic);
+    v41_io(&io, &version, sizeof version);
+    v41_io(&io, &fingerprint, sizeof fingerprint);
+    const char *why = NULL;
+    if (!io.ok || memcmp(magic, V41_STATE_MAGIC, sizeof magic)) why = "not a state file";
+    else if (version != V41_STATE_VERSION) why = "another format version";
+    else if (fingerprint != v41_state_fingerprint(m, snap)) why = "another build, model, --ctx or index owner";
+    else {
+        v41_state_slot(m, &g_roll, &io);
+        v41_state_slot(m, &g_ckpt, &io);
+        if (!io.ok) { g_roll.valid = g_ckpt.valid = 0; why = "truncated or damaged"; }
+    }
+    fclose(f);
+    if (why) fprintf(stderr, "[STATE] ignoring %s: %s\n", path, why);
+    else fprintf(stderr, "[STATE] loaded %d + %d tokens in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+                 g_ckpt.valid ? g_ckpt.len : 0, now_s() - started);
 }
 
 /* Control frames a lone serve's prefill reads between layers, as its decode loop
@@ -5626,6 +5778,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
     coli_serve_stdio_init();
     int eos_ids[8];
     int n_eos = serve_eos(m, snap, eos_ids, 8);
+    v41_state_load(m, snap);
     /* CAPS between READY and STAT: the gateway reads it in the handshake, so it
      * knows the served modalities before the first request. m->vision is NULL
      * for a text-only container and for a VL config whose tower is missing. */
@@ -5818,6 +5971,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
+        /* Before DONE: a front end that switches models may stop the engine as soon
+         * as the client has its answer, and a save still running then is lost. */
+        v41_state_save(m, snap);
         double wall = now_s() - turn_started;
         uint64_t turn_hits = m->hits - hits0, turn_miss = m->miss - miss0;
         ColiServeDone done = {
@@ -5840,6 +5996,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         coli_serve_command_dispose(&command);
     }
     free(ids); free(logits);
+    v41_state_save(m, snap);
 }
 
 /* ----------------------------------------------------------------- main ---- */
