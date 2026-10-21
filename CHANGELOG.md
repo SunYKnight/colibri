@@ -35,6 +35,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   (untouched pages cost no RAM) and a reset clears only the rows the
   sequence wrote, so a large `CTX` costs what a conversation uses (tiny
   fixture at 262144 positions: 204 -> 56 MB RSS, same tokens).
+- DeepSeek V4.1, sampling: top-p ranks the best 1024 tokens with a heap and
+  sorts the whole 129k vocabulary only when the nucleus is wider; the pick is
+  the full sort's for the same `rand()` draw (`tests/test_dsv41_sample`).
+  Equal probabilities now rank by token id, so the order no longer depends
+  on the C library's `qsort`.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where

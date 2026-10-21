@@ -5060,30 +5060,71 @@ static const ColiServeWireProfile v41_wire = {
 };
 
 typedef struct { float p; int id; } SampleProb;
+/* Descending probability, then ascending id: a total order, so the kept prefix is the
+ * same however it was ranked (and whatever qsort does with equal keys). */
 static int sample_desc(const void *a, const void *b) {
-    float pa = ((const SampleProb *)a)->p, pb = ((const SampleProb *)b)->p;
-    return (pb > pa) - (pa > pb);
+    const SampleProb *x = a, *y = b;
+    if (x->p != y->p) return (y->p > x->p) - (x->p > y->p);
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+#define SAMPLE_HEAD 1024   /* tokens ranked before the whole vocabulary is */
+
+/* rank[0..m) := the m best of p[0..vocab) under sample_desc, best first. A min-heap
+ * of the m kept ones, then a sort of those m only. */
+static void sample_head(const float *p, int vocab, SampleProb *rank, int m) {
+    for (int i = 0; i < vocab; i++) {
+        SampleProb v = {p[i], i};
+        int at = -1;
+        if (i < m) {
+            at = i;
+            while (at > 0 && sample_desc(&v, &rank[(at - 1) / 2]) > 0) {
+                rank[at] = rank[(at - 1) / 2];
+                at = (at - 1) / 2;
+            }
+        } else if (sample_desc(&v, &rank[0]) < 0) {
+            at = 0;
+            int kid = 1, settled = 0;
+            while (!settled && kid < m) {   /* the new root sinks below every worse kid */
+                if (kid + 1 < m && sample_desc(&rank[kid + 1], &rank[kid]) > 0) kid++;
+                if (sample_desc(&rank[kid], &v) > 0) { rank[at] = rank[kid]; at = kid; kid = 2 * at + 1; }
+                else settled = 1;
+            }
+        }
+        if (at >= 0) rank[at] = v;
+    }
+    qsort(rank, (size_t)m, sizeof(SampleProb), sample_desc);
 }
 
 static int serve_sample(const float *logits, int vocab, float temperature, float top_p) {
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
+    float *prob = xmalloc((size_t)vocab * sizeof(float), "sampling probabilities");
     float top = logits[0];
     for (int i = 1; i < vocab; i++) if (logits[i] > top) top = logits[i];
     double total = 0.0;
     for (int i = 0; i < vocab; i++) {
-        float p = expf((logits[i] - top) / temperature);
-        total += p;
-        rank[i].p = p; rank[i].id = i;
+        prob[i] = expf((logits[i] - top) / temperature);
+        total += prob[i];
     }
-    qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
     double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
-    int n = 0;
-    while (n < vocab && kept < cut) kept += rank[n++].p;
+    /* A nucleus is usually a handful of tokens, and a sort of all 129k ids per token
+     * is most of the sampler's time. The best SAMPLE_HEAD come first, in the full
+     * sort's order, so the kept prefix and its sums are the full sort's; a wider
+     * nucleus sorts everything. */
+    int m = cut < total && vocab > SAMPLE_HEAD ? SAMPLE_HEAD : vocab, n = 0;
+    if (m < vocab) sample_head(prob, vocab, rank, m);
+    while (m < vocab && n < m && kept < cut) kept += rank[n++].p;
+    if (m == vocab || kept < cut) {
+        for (int i = 0; i < vocab; i++) { rank[i].p = prob[i]; rank[i].id = i; }
+        qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
+        n = 0; kept = 0.0;
+        while (n < vocab && kept < cut) kept += rank[n++].p;
+    }
     double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
     int pick = rank[0].id;
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
-    free(rank);
+    free(prob); free(rank);
     return pick;
 }
 
