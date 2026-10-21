@@ -29,6 +29,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   router runs in each layer's device frame (`COLI_VK_DSV41_ROUTER`) instead of
   a submission of its own per layer, and `V41_STATS` adds `[v41] decode:` and
   `[v41] VRAM tier in decode:` lines.
+- deepseek_v41: on a discrete GPU the head's device copy is checked after its
+  upload (the free device memory it took, its first GEMV's speed) and made again
+  when it landed outside VRAM (`COLI_VK_DSV41_HEAD_RETRY`): after a 2358-token
+  prompt it ran at 92 ms a token, PCIe speed. Between prompts the expert tier's
+  staging slots go and their room holds more resident experts for decode
+  (`COLI_VK_TIER_LEND`, on for a device with memory of its own); the next
+  prompt takes it back. Decode on a Radeon RX 6900 XT, 63 tokens after a
+  2358-token prompt: 26.4 -> 21.5 s, the head 5.80 -> 0.18 s, the decode
+  routes the tier took 12.3% -> 17.3%.
 
 ## [2.0.0] - 2026-10-06
 

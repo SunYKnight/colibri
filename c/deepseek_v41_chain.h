@@ -834,7 +834,27 @@ static int v41c_head_on(void) {
     return v && coli_vk_dense() && !g_v41_partial;
 }
 static int g_v41c_head_retry;                 /* room may have come back: try the upload again */
-static unsigned long long g_v41c_head_parks, g_v41c_head_ups, g_v41c_heads;
+static int g_v41c_head_tries;                 /* copies outside VRAM since the last prompt */
+static int g_v41c_head_fresh;                 /* the copy is new: its first GEMV says where it is */
+static unsigned long long g_v41c_head_parks, g_v41c_head_ups, g_v41c_heads, g_v41c_head_off;
+/* COLI_VK_DSV41_HEAD_RETRY: copies that landed outside VRAM given up and made again after a
+ * prompt before one is kept wherever it lands (0: never checked) */
+static int v41c_head_retries(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_VK_DSV41_HEAD_RETRY"); v = e && *e ? atoi(e) : 4; if (v < 0) v = 0; }
+    return v;
+}
+/* The check applies to a head of 256 MB or more on a discrete GPU: a device that shares the
+ * RAM has no VRAM to miss, and a small head's GEMV is too short to time. */
+static int v41c_head_checked(const Model *m) {
+    return (double)m->head.O * m->head.I * 2 >= 256e6 && !coli_vk_device_shares_ram() &&
+           g_v41c_head_tries < v41c_head_retries();
+}
+/* the copy back to the driver, and the weight pool's spare block with it */
+static void v41c_head_drop(VkEntry *e) {
+    coli_vk_tensor_free(e->t); e->t = NULL;
+    coli_vk_weights_trim();
+}
 /* A prompt chunk's scratch (rows at ctx) that the free device memory does not hold beside
  * the head's copy: the copy goes, and the weight pool's spare block with it. */
 static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
@@ -845,8 +865,7 @@ static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
     g_v41c_count = -1; ch->wcap = wcap;
     double used = 0, bud = 0;
     if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + (double)((size_t)512 << 20)) return;
-    coli_vk_tensor_free(e->t); e->t = NULL;
-    coli_vk_weights_trim();
+    v41c_head_drop(e);
     g_v41c_head_parks++;
 }
 /* Every buffer of a forward's scratch back to the driver (vkc_free waits for the frames
@@ -864,7 +883,7 @@ static void v41c_scratch_free(V41Chain *ch) {
 static void v41c_trim(V41Chain *ch) {
     if (!v41c_head_on() || ch->d) return;
     v41c_scratch_free(ch);
-    g_v41c_head_retry = 1;
+    g_v41c_head_retry = 1; g_v41c_head_tries = 0;
 }
 /* The head for `rows` normed final rows x (packed) into logits on the device: chain_gemv's
  * bf16 rows, a GEMV whatever the rows (a verify's rows get a decode step's bits). 0: not
@@ -880,13 +899,27 @@ static int v41c_head(Model *m, const float *x, int rows, float *logits) {
         if (e->refused && !g_v41c_head_retry) return 0;
         g_v41c_head_retry = 0;
         v41_dho_host(m->head.w);
+        double hb = (double)m->head.O * m->head.I * 2, u0 = 0, b0 = 0, u1 = 0, b1 = 0;
+        int check = v41c_head_checked(m) && coli_vk_mem_budget(&u0, &b0);
         e->refused = !coli_vk_tensor_ensure(&e->t, m->head.w, NULL, 11, m->head.I, m->head.O, 0);
         if (e->refused) return 0;
         g_v41c_head_ups++;
+        /* The device's free memory falls by the copy's size when the copy is in VRAM. Made just
+         * after a long prompt's scratch went back, a copy can land in system memory, read over
+         * PCIe for the run: the head took 92 ms a token after a 2358-row prompt, 3 ms after a
+         * 250-row one, on a Radeon RX 6900 XT. That copy goes; the next forward makes it again. */
+        double fell = check && coli_vk_mem_budget(&u1, &b1) ? ((b0 - u0) - (b1 - u1)) * 1e9 : -1.0;
+        if (fell >= 0.0 && fell < 0.5 * hb) {
+            v41c_head_drop(e);
+            g_v41c_head_tries++; g_v41c_head_off++; g_v41c_head_retry = 1;
+            return 0;
+        }
+        g_v41c_head_fresh = 1;
     }
     if (!vkc_reserve(&ch->hx, (size_t)rows * c->dim * sizeof(float), VKC_DEV) ||
         !vkc_reserve(&ch->lg, (size_t)rows * c->vocab * sizeof(float), VKC_DOWN)) return 0;
     vkc_gemm_rows(0);
+    double t0 = now_s();
     int ok = vkc_begin() && vkc_write(ch->hx, 0, x, (size_t)rows * c->dim * sizeof(float)) &&
              vkc_matmul(e->t, ch->hx, 0, ch->lg, 0, rows) && vkc_submit(1);
     vkc_gemm_rows(-1);
@@ -898,6 +931,13 @@ static int v41c_head(Model *m, const float *x, int rows, float *logits) {
     }
     memcpy(logits, vkc_ptr(ch->lg), (size_t)rows * c->vocab * sizeof(float));
     g_v41c_heads++;
+    /* The same check by the first GEMV's speed, where the budget did not tell: a discrete
+     * card reads its VRAM at 200 GB/s and more, system memory over PCIe at 30 GB/s at most. */
+    if (g_v41c_head_fresh && v41c_head_checked(m) && (double)m->head.O * m->head.I * 2 / (now_s() - t0) < 30e9) {
+        v41c_head_drop(e);
+        g_v41c_head_tries++; g_v41c_head_off++; g_v41c_head_retry = 1;
+    }
+    g_v41c_head_fresh = 0;
     return 1;
 }
 /* The router in the layer's frame, its scores down beside the FFN input: moe_run_at reads
@@ -1488,10 +1528,10 @@ static void v41c_report(void) {
                         "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
                 st.dev_bytes / 1048576.0);
-        if (!d && (g_v41c_heads || g_v41c_head_parks))
+        if (!d && (g_v41c_heads || g_v41c_head_parks || g_v41c_head_off))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu "
-                            "times for a prompt's scratch)\n", v41c_name(ch), g_v41c_heads, g_v41c_head_ups,
-                    g_v41c_head_parks);
+                            "times for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch),
+                    g_v41c_heads, g_v41c_head_ups, g_v41c_head_parks, g_v41c_head_off);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);

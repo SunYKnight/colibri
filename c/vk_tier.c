@@ -189,6 +189,7 @@ static struct {
     unsigned long long rep_routed, rep_served;
     /* streaming (big prefill steps; see "streaming" below) */
     int st_ok, st_slots, st_n, st_per, st_half, st_rows_env, gemm_rows, st_par;
+    int st_lent, lends;                   /* slots' worth of residents lent to decode (vkt_stream_lend); times */
     VStage *st;
     double bw_up, cpu_row_ms;             /* measured: bytes per ms into a slot; CPU ms per (row, expert) */
     int big, big_fail, big_n, big_taken, said_fwd;
@@ -1044,9 +1045,53 @@ int vkt_step_rows(int S, int block) {
     return S < block ? S : block;
 }
 
+/* Decode streams nothing: between prompts the slots' room holds residents (vkt_stream_lend),
+ * and the next streaming step takes it back, the coldest residents out, before the slots are
+ * made again. */
+static void st_reclaim(void) {
+    if (!T.st_lent) return;
+    T.dmax[0] -= T.st_lent; T.max_resident -= T.st_lent; T.st_lent = 0;
+    size_t n = (size_t)T.c.layers * T.c.experts;
+    for (int over = T.dres[0] + T.dque[0] - T.dmax[0]; over > 0; over--) {
+        size_t at = n; uint64_t lo = UINT64_MAX;
+        for (size_t i = 0; i < n; i++) {
+            const VSlot *v = &T.s[i];
+            if (v->state != VS_RESIDENT || place_of(v) != 0 || kind_of((int)(i / (size_t)T.c.experts))) continue;
+            uint64_t s = score(v);
+            if (s < lo) { lo = s; at = i; }
+        }
+        if (at == n) break;
+        if (T.nevict == T.cevict) {
+            int nc = T.cevict ? 2 * T.cevict : 64, *e = realloc(T.evict, (size_t)nc * sizeof(int));
+            if (!e) break;
+            T.evict = e; T.cevict = nc;
+        }
+        T.s[at].state = VS_EVICT; T.resident--; T.dres[0]--; T.evictions++;
+        T.evict[T.nevict++] = (int)at;
+    }
+    pthread_mutex_lock(&T.mx); T.evict_pending = T.nevict; pthread_mutex_unlock(&T.mx);
+    quiesce();
+}
+/* Not where the host pool holds every expert (T.full: a device resident's eviction would
+ * drop that copy), nor beside a second device; on a device that shares the RAM only when
+ * asked (COLI_VK_TIER_LEND=1): measured on a discrete GPU alone. */
+void vkt_stream_lend(void) {
+    static int on = -1;   /* 0 off, 1 asked for, 2 unset: a device of its own */
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_LEND"); on = e && *e ? *e != '0' : 2; }
+    if (!on || (on == 2 && T.uma) || !T.on || !T.st || T.inflight || T.st_lent || T.d2 || T.full) return;
+    for (int i = 0; i < T.st_n; i++) {
+        VStage *v = &T.st[i];
+        if (v->ex) coli_vk_xb_expert_free(v->ex);
+        else for (int k = 0; k < 3; k++) if (v->t[k]) coli_vk_tensor_free(v->t[k]);
+    }
+    free(T.st); T.st = NULL;
+    T.st_lent = T.st_n; T.st_n = 0; T.lends++;
+    T.dmax[0] += T.st_lent; T.max_resident += T.st_lent;
+}
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
     if (T.st) return T.st_n >= 2;
+    st_reclaim();
     T.st = calloc((size_t)T.st_slots, sizeof(VStage));
     if (!T.st) { T.st_ok = 0; return 0; }
     int H = T.c.hidden, F = T.c.inter, n = 0;
@@ -2817,6 +2862,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
             char hc[32];
             fprintf(stderr, ", %llu host pool experts copied into the slots (%s)", T.pc_experts, human(T.pc_bytes, hc, sizeof hc));
         }
+        if (T.lends) fprintf(stderr, ", the slots lent to decode residents after %d prompts", T.lends);
     }
     if (T.dmax[2]) {
         ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);

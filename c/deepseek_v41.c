@@ -4574,6 +4574,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
     }
 
+#ifdef COLI_VULKAN
+    if (n > 1 && !spec_batch && !xt_cuda()) vkt_stream_lend();   /* the steps after a prompt stream nothing */
+#endif
     /* the last block's FFN mix collapses the stream one final time */
     int t0 = rows_out ? 0 : n - 1;
     for (int t = t0; t < n; t++) {

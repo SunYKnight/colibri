@@ -2752,7 +2752,12 @@ engine has them. For a step of at least `COLI_VK_TIER_GEMM_ROWS` rows (16),
   beside them (64 slots of Qwen3.6's 7200 residents). The conversion into a slot is the
   tier's own byte work (`convert`). A group the engine loaded together converts in
   parallel, one expert per thread; a lone one converts with its rows split over the
-  threads (`COLI_VK_TIER_STREAM_PAR=0` keeps it on the engine thread).
+  threads (`COLI_VK_TIER_STREAM_PAR=0` keeps it on the engine thread). Between prompts
+  an engine may lend them (`vkt_stream_lend`, deepseek_v41 after each prompt): the slots
+  go and the budget holds as many more residents for the decode steps, which stream
+  nothing; the next streaming step evicts the coldest residents back to the budget's
+  count before it makes the slots again (`COLI_VK_TIER_LEND`; on a Radeon RX 6900 XT,
+  152 to 216 residents in decode for DeepSeek V4.1 Flash).
 - **The host pool's experts through the slots too.** A resident of the host pool is not
   cold, so a big step's GEMMs read it in place over PCIe, a GGUF's block types at about 4
   GB/s; on GLM-5.3, where a layer's step routes 100 to 140 of them, those reads were most
