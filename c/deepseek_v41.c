@@ -877,24 +877,26 @@ static void wb_row_f32(const WB *e, int64_t id, float *out) {
     for (int i = 0; i < e->I; i++) out[i] = bf16_to_f32(row[i]);
 }
 
+/* One output of mvb_cpu: one eight-lane chain in index order, then the tail. */
+static inline float mvb_dot(const uint16_t *row, const float *x, int I) {
+    float sum = 0.0f;
+    int i = 0;
+#if defined(__AVX2__)
+    /* The lm head is [vocab, dim] in bf16: 129280 x 5120 is 662 million
+     * multiply-adds for one token, and it runs once per position. */
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 8 <= I; i += 8)
+        acc = _mm256_fmadd_ps(bf16_decode8(row + i), _mm256_loadu_ps(x + i), acc);
+    sum = hsum256(acc);
+#endif
+    for (; i < I; i++) sum += bf16_to_f32(row[i]) * x[i];
+    return sum;
+}
+
 static void mvb_cpu(float *y, const WB *w, const float *x) {
     int I = w->I;
     #pragma omp parallel for schedule(static)
-    for (int o = 0; o < w->O; o++) {
-        const uint16_t *row = w->w + (size_t)o * I;
-        float sum = 0.0f;
-        int i = 0;
-#if defined(__AVX2__)
-        /* The lm head is [vocab, dim] in bf16: 129280 x 5120 is 662 million
-         * multiply-adds for one token, and it runs once per position. */
-        __m256 acc = _mm256_setzero_ps();
-        for (; i + 8 <= I; i += 8)
-            acc = _mm256_fmadd_ps(bf16_decode8(row + i), _mm256_loadu_ps(x + i), acc);
-        sum = hsum256(acc);
-#endif
-        for (; i < I; i++) sum += bf16_to_f32(row[i]) * x[i];
-        y[o] = sum;
-    }
+    for (int o = 0; o < w->O; o++) y[o] = mvb_dot(w->w + (size_t)o * I, x, I);
 }
 static void mvb(float *y, const WB *w, const float *x) {
     if (w->gx) { V41_CU(y, w->O, w->g, w->gt, w->O, w->I, x, w->I, 1) v41_gx_rows(y, w->O, w->g, w->gt, w->O, w->I, x, w->I, 1); return; }
@@ -905,15 +907,45 @@ static void mvb(float *y, const WB *w, const float *x) {
     mvb_cpu(y, w, x);
 }
 /* mvb for `rows` positions: one call on the device (an S-row GEMM instead of a GEMV
- * per position), the one-position kernel row by row on the CPU, so the CPU bits are
- * mvb's. A prefill site that projected token by token calls this once instead. */
+ * per position). On the CPU each weight row is read once for a block of positions
+ * instead of once per position (the router's gate, the compressor's and the indexer's
+ * bf16 matrices, every prompt position otherwise), and each position's sum is
+ * mvb_dot's: the same chain whatever the block, so the bits are mvb's. */
 static void mvb_rows(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
     if (w->gx) { V41_CU(y, ystride, w->g, w->gt, w->O, w->I, x, xstride, rows) v41_gx_rows(y, ystride, w->g, w->gt, w->O, w->I, x, xstride, rows); return; }
 #ifdef COLI_VULKAN
     if (vk_mul(11, w->w, NULL, w->O, w->I, y, ystride, x, xstride, rows)) return;
     v41_dho_host(w->w);
 #endif
-    for (int r = 0; r < rows; r++) mvb_cpu(y + (size_t)r * ystride, w, x + (size_t)r * xstride);
+    int I = w->I, O = w->O, block = mv_block_rows(I);
+    for (int r0 = 0; r0 < rows; r0 += block) {
+        int nr = rows - r0 < block ? rows - r0 : block;
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            const uint16_t *row = w->w + (size_t)o * I;
+            int r = 0;
+#if defined(__AVX2__)
+            /* four positions a pass, each its own chain as in mvb_dot (no tail when I % 8 == 0) */
+            for (; r + 4 <= nr && I % 8 == 0; r += 4) {
+                const float *x0 = x + (size_t)(r0 + r) * xstride, *x1 = x0 + xstride, *x2 = x1 + xstride,
+                            *x3 = x2 + xstride;
+                __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                for (int i = 0; i < I; i += 8) {
+                    __m256 wv = bf16_decode8(row + i);
+                    a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + i), a0);
+                    a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + i), a1);
+                    a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + i), a2);
+                    a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + i), a3);
+                }
+                y[(size_t)(r0 + r) * ystride + o] = hsum256(a0);
+                y[(size_t)(r0 + r + 1) * ystride + o] = hsum256(a1);
+                y[(size_t)(r0 + r + 2) * ystride + o] = hsum256(a2);
+                y[(size_t)(r0 + r + 3) * ystride + o] = hsum256(a3);
+            }
+#endif
+            for (; r < nr; r++) y[(size_t)(r0 + r) * ystride + o] = mvb_dot(row, x + (size_t)(r0 + r) * xstride, I);
+        }
+    }
 }
 
 /* ------------------------------------------------------------- engram ------ */

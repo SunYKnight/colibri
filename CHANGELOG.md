@@ -13,6 +13,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prompt, a DSpark verify, a decode step, the multiplexed rows of
   `KV_SLOTS`) takes the same arithmetic for a row, so a row's bits do not
   depend on its batch (`tests/serve_mux_check.py`).
+- DeepSeek V4.1, CPU prefill: `mvb_rows` (the router's gate, the compressor's
+  and the indexer's bf16 matrices) reads each weight row once per block of
+  positions instead of once per position; each position's sum is `mvb`'s.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where
