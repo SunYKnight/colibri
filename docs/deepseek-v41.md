@@ -360,6 +360,10 @@ and costs the contention. Anything that tries again has to start from that.
 | variable | default | what it does |
 |---|---|---|
 | `COLI_KV_PREFIX` | **off on this engine** | `1` reuses the previous turn's state when the new prompt begins with what that state was built from, instead of re-reading the transcript. Off by default here and on nowhere else: see "Reusing a turn" below for what it costs. |
+| `V41_PREFIX_CACHE` | 1 | `0` turns off the prefix checkpoints (see "Checkpoints of prefilled text" below). Off by itself with `KV_SLOTS>1`. |
+| `V41_CKPT_ROLL` | 1 | `0` keeps only the system-prefix checkpoint, not the state at the end of the last prompt. |
+| `V41_CKPT_MIN` | 512 | the shortest prefix, in tokens (at least 64), worth a checkpoint. |
+| `V41_STATE_FILE` | unset | a path that keeps both checkpoints across a restart (see below). |
 | `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. Off by default because `coli chat` shows the engine's stderr next to the answer. |
 | `V41_READ_DEPTH` | 8 | expert tensors read at once when a step misses the cache (see above). `1` restores the serial read the engine used to do, for an A/B. |
 | `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated read-only copies of the checkpoint on other drives; expert reads split across the primary and every replica (see above). `SNAP_MIRROR` is the legacy alias. |
@@ -457,6 +461,32 @@ forward past position 0, which a resumed prefill overflows; `spec_step` decided
 0, so a resumed prefill fell into the drafting path with no draft buffer; and the
 record follows the speculative rollback, so it never claims rows the caches gave
 back.
+
+### Checkpoints of prefilled text
+
+The live state holds generated positions; a copy of the state taken at a boundary of
+prefilled text does not, and restoring it is the resumed prefill above: exact. Two
+such copies are kept (`V41_PREFIX_CACHE`, on unless `KV_SLOTS>1`): one at the end of
+the last prompt (`V41_CKPT_ROLL`), which the next turn of a chat starts with even when
+the client re-renders the reply, and one at the system prefix, taken on the way
+through a cold prefill at the gateway's hint (the bytes before the first user or
+assistant marker, the optional 8th `SUBMIT` field as on V4) or at the common prefix
+of two cold prompts. A copy is the window rings and their positions, the compressed
+rows and index keys that hold
+data, the compressor's partial groups and the last publishing layer; the engram history
+is rebuilt from the ids, and the dense chain's device copies are re-mirrored from the
+host (`v41c_reset`). Prompt logprobs and image turns never use them.
+`tests/test_dsv41_ckpt_serve.py` holds every restore to a cold engine's reply, byte for
+byte. Each copy costs RAM for the positions it holds, as the live state does.
+With `V41_STATE_FILE` both copies are written after every turn that stored one
+(atomic replace, fsync, mode 0600) and read at startup, so an engine stopped to free
+the machine for another model resumes the chat without prefilling it again; a file
+from another build, model directory, `config.json`, `--ctx` or `V41_INDEX_OWNER` is
+ignored.
+
+A `CANCEL` (or the end of stdin) is read during the prefill of a lone serve without
+prompt logprobs, before the dense chain's frames and between the layers the CPU runs,
+and drops the state. The chain's own frames finish once begun.
 
 ## How it is tested
 

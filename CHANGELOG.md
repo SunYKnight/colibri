@@ -17,6 +17,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   fetch, immediate admission into the per-layer LRU, 128-row prompt blocks in
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
+- `deepseek_v41`: prefix checkpoints of prefilled text (`V41_PREFIX_CACHE`,
+  `V41_CKPT_ROLL`, `V41_CKPT_MIN`): the state at the end of the last prompt and
+  at the system prefix (the gateway now sends V4.1 the same prefix hint as V4),
+  restored instead of prefilling that prefix again. A restore is a resumed
+  prefill, so `test_dsv41_ckpt_serve` holds each one to a cold engine's reply
+  byte for byte. A `CANCEL` during a lone serve's prefill is read between
+  layers. Off with `KV_SLOTS>1`.
+- `deepseek_v41`: `V41_STATE_FILE` keeps both prefix checkpoints across a
+  restart (atomic replace, fsync, mode 0600), fingerprinted by build, model,
+  `config.json`, `--ctx` and `V41_INDEX_OWNER`; a mismatch ignores the file.
 
 ### Fixed
 
