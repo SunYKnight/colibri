@@ -948,6 +948,39 @@ static void mvb_rows(float *y, int ystride, const WB *w, const float *x, int xst
     }
 }
 
+/* An f32 dot whose bits do not depend on who calls it: the hyper-connection mixes and
+ * the indexer's scores take it whatever the batch, the nesting or the thread count, so
+ * a row's bits never depend on what it was batched with (serve_mux_check.py holds each
+ * request to its bits when served alone). Four accumulators and the tail through a
+ * masked load, all of it intrinsics: two plain C loops can compile to different
+ * roundings (one contracted to FMA, the other not), and a row that took one in a batch
+ * and the other alone would then differ. */
+static float v41_dot(const float *w, const float *x, int flat) {
+#if defined(__AVX2__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= flat; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),      _mm256_loadu_ps(x + i),      a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),  _mm256_loadu_ps(x + i + 8),  a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16), _mm256_loadu_ps(x + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24), _mm256_loadu_ps(x + i + 24), a3);
+    }
+    for (; i + 8 <= flat; i += 8)
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
+    if (i < flat) {
+        __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(flat - i), lanes);
+        a1 = _mm256_fmadd_ps(_mm256_maskload_ps(w + i, mask), _mm256_maskload_ps(x + i, mask), a1);
+    }
+    return hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < flat; i++) sum += w[i] * x[i];
+    return sum;
+#endif
+}
+
 /* ------------------------------------------------------------- engram ------ */
 
 /* One n-gram memory. The table itself never enters RAM: `lookup` reads the row it
@@ -2642,6 +2675,46 @@ static int compressor_run(Model *m, int layer, const float *x, int n, int start_
     return produced;
 }
 
+/* a ranks below b: a lower score, or the same score at a later position, so that equal
+ * scores keep the earliest position */
+static int index_worse(const float *score, int a, int b) {
+    return score[a] < score[b] || (score[a] == score[b] && a > b);
+}
+
+static int int_ascending(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+/* The `topk` best scores other than -inf, by score then earliest position, in position
+ * order; returns how many. A min-heap of the kept ones: one pass over the keys, where
+ * taking the best remaining key `topk` times is len * topk per query. */
+static int index_best(const float *score, int len, int topk, int *row) {
+    int taken = 0;
+    for (int j = 0; j < len; j++) {
+        if (score[j] == -INFINITY) continue;
+        int at = -1;
+        if (taken < topk) {
+            at = taken++;
+            while (at > 0 && index_worse(score, j, row[(at - 1) / 2])) {
+                row[at] = row[(at - 1) / 2];
+                at = (at - 1) / 2;
+            }
+        } else if (taken > 0 && index_worse(score, row[0], j)) {
+            at = 0;
+            int kid = 1, settled = 0;
+            while (!settled && kid < taken) {   /* the new root sinks below every worse kid */
+                if (kid + 1 < taken && index_worse(score, row[kid + 1], row[kid])) kid++;
+                if (index_worse(score, row[kid], j)) { row[at] = row[kid]; at = kid; kid = 2 * at + 1; }
+                else settled = 1;
+            }
+        }
+        if (at >= 0) row[at] = j;
+    }
+    qsort(row, (size_t)taken, sizeof(int), int_ascending);
+    return taken;
+}
+
 /* model.py select_candidate_blocks, one query row. `keep` is `width` bytes. */
 static void candidate_blocks(const Cfg *c, const float *score, int width, int lens, uint8_t *keep) {
     int block = c->candidate_block_size;
@@ -2657,14 +2730,13 @@ static void candidate_blocks(const Cfg *c, const float *score, int width, int le
     if (last >= 0 && last < blocks) best[last] = INFINITY;   /* the newest block is pinned in */
     int wanted = c->candidate_topk_blocks < blocks ? c->candidate_topk_blocks : blocks;
     memset(keep, 0, (size_t)width);
-    for (int pick = 0; pick < wanted; pick++) {
-        int chosen = -1;
-        for (int b = 0; b < blocks; b++)
-            if (best[b] > -INFINITY && (chosen < 0 || best[b] > best[chosen])) chosen = b;
-        if (chosen < 0) break;
-        for (int i = chosen * block; i < (chosen + 1) * block && i < width; i++) keep[i] = 1;
-        best[chosen] = -INFINITY;
-    }
+    /* the `wanted` best blocks, earliest first among equals: index_best's order */
+    for (int b = 0; b < blocks; b++) if (!(best[b] > -INFINITY)) best[b] = -INFINITY;   /* NaN: never picked */
+    int *chosen = xmalloc((size_t)(wanted > 0 ? wanted : 1) * sizeof(int), "candidate blocks");
+    int taken = index_best(best, blocks, wanted, chosen);
+    for (int k = 0; k < taken; k++)
+        for (int i = chosen[k] * block; i < (chosen[k] + 1) * block && i < width; i++) keep[i] = 1;
+    free(chosen);
     free(best);
 }
 
@@ -2689,6 +2761,86 @@ static int published_owner(const Model *m, int layer, int start_pos, int t) {
     return -1;
 }
 
+/* One compressed position's index score for a query: relu per head, then the head
+ * weight. v41_dot and fmaf, so a key scores the same in a decode step, a DSpark verify
+ * and a prompt row. */
+static float index_score(const float *q, const float *key, const float *weights, int nh, int ihd) {
+    float total = 0.0f;
+    for (int h = 0; h < nh; h++) {
+        float dot = v41_dot(q + (size_t)h * ihd, key, ihd);
+        if (dot > 0.0f) total = fmaf(dot, weights[h], total);
+    }
+    return total;
+}
+
+/* Key j's score for a query that reaches `lens` keys. Past the candidate source a key
+ * outside the kept blocks would be masked to -inf after scoring, so it is not scored:
+ * past 16k positions that is most of them. */
+static inline float index_key(const float *q, const float *ikey, const float *weights, int nh, int ihd, int j,
+                              int lens, const uint8_t *keep, int kw) {
+    return j < lens && !(j < kw && !keep[j]) ? index_score(q, ikey + (size_t)j * ihd, weights, nh, ihd)
+                                             : -INFINITY;
+}
+
+/* One query of indexer_run, row t, from its projected query and head weights (q and w:
+ * row t's; q is rotated here, in place). `spread`: the keys in parallel, for a step of
+ * few rows; otherwise the caller runs rows in parallel. */
+static void indexer_row(Model *m, int layer, int n, int t, int start_pos, int offset, int compress_len,
+                        int *out, int stride, int topk, int tidy, int spread, float *q, const float *w) {
+    Cfg *c = &m->c;
+    int owner = c->index_owner[layer];
+    int nh = c->index_n_heads, ihd = c->index_head_dim, ratio = c->compress_ratio[layer];
+    const float *rope = rope_for(m, layer);
+    float scale = (1.0f / sqrtf((float)ihd)) * (1.0f / sqrtf((float)nh));
+    float *weights = xmalloc((size_t)nh * sizeof(float), "indexer weights");
+    float *score = xmalloc((size_t)compress_len * sizeof(float), "indexer scores");
+    const float *ikey = m->L[owner].ikey;
+    if (!tidy) {
+        int published = published_owner(m, layer, start_pos, t);
+        if (published >= 0) ikey = m->L[published].ikey;
+        else if (m->pub_rows > 0) { if (m->pub_before) ikey = m->pub_before; }
+        /* One position reads whatever was published last; a prefill reads its
+         * own index owner, whose keys already cover the whole chunk and are
+         * masked to each query's reach by `lens` below. A resumed prefill
+         * inherits a published pointer from the previous turn, and honouring
+         * it here would make the same position read different keys than it
+         * read when prefilled cold. */
+        else if (n == 1 && m->published_index_k) ikey = m->published_index_k;
+    }
+    for (int h = 0; h < nh; h++)
+        rope_apply(q + (size_t)h * ihd + ihd - c->rope_dim, rope, start_pos + t, c->rope_dim, 0);
+    for (int h = 0; h < nh; h++) weights[h] = w[h] * scale;
+    /* how many compressed positions this query can reach: the groups closed at or
+     * before its own position, which is one expression for prefill and decode
+     * alike -- and, for a speculative step, per row rather than per step */
+    int lens = (start_pos + t + 1) / ratio;
+    const uint8_t *keep = c->candidate_source >= 0 && c->candidate_source < layer && m->candidates
+                        ? m->candidates + (size_t)t * m->candidate_width : NULL;
+    int kw = keep ? m->candidate_width : 0;
+    if (spread) {
+        #pragma omp parallel for schedule(static)
+        for (int j = 0; j < compress_len; j++) score[j] = index_key(q, ikey, weights, nh, ihd, j, lens, keep, kw);
+    } else {
+        for (int j = 0; j < compress_len; j++) score[j] = index_key(q, ikey, weights, nh, ihd, j, lens, keep, kw);
+    }
+    if (layer == c->candidate_source)
+        candidate_blocks(c, score, compress_len, lens, m->candidates + (size_t)t * compress_len);
+    /* top-k, then back into position order: the attention kernel treats every slot
+     * independently, but keeping them sorted makes the concatenated index list
+     * readable and matches the reference's `.sort()`. */
+    int *row = out + (size_t)t * stride;   /* the compressed half of this query's list */
+    int taken = index_best(score, compress_len, topk, row);
+    for (int k = 0; k < topk; k++)
+        row[k] = (k < taken && row[k] < lens) ? row[k] + offset : -1;
+    free(weights); free(score);
+}
+
+/* Positions whose index queries are projected together and then scored in parallel:
+ * 8 MB of queries at the release's 32 heads of 128. */
+#define INDEX_ROW_BLOCK 512
+/* Fewer rows than this score their keys in parallel instead (a decode step, a verify). */
+#define INDEX_SPREAD_ROWS 8
+
 /* model.py Indexer.forward: score every compressed position this query can reach and
  * keep the best `index_topk`, in position order, shifted by `offset`. */
 static void indexer_run(Model *m, int layer, const float *x, const float *qr, int n,
@@ -2696,96 +2848,38 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
                         int *out, int stride, int topk) {
     Cfg *c = &m->c;
     Layer *l = &m->L[layer];
-    int owner = c->index_owner[layer];
-    int nh = c->index_n_heads, ihd = c->index_head_dim, ratio = c->compress_ratio[layer];
+    int nh = c->index_n_heads, ihd = c->index_head_dim;
     int tidy = getenv("V41_INDEX_OWNER") != NULL;
-    const float *rope = rope_for(m, layer);
+    /* sized before the rows run: resizing it inside them would race */
+    if (layer == c->candidate_source && (m->candidate_width != compress_len || m->candidate_rows != n)) {
+        free(m->candidates);
+        m->candidates = xmalloc((size_t)n * compress_len, "candidate mask");
+        m->candidate_width = compress_len;
+        m->candidate_rows = n;
+    }
     /* The query and weight projections for a block of positions at once (the
      * device's GEMM instead of a GEMV per position; the CPU bits are mv8's and
-     * mvb's either way), then each position scores in order as before. */
-    int block = n < MV_ROWS_MAX ? n : MV_ROWS_MAX;
+     * mvb's either way), then the block's rows score in parallel. */
+    int block = n < INDEX_ROW_BLOCK ? n : INDEX_ROW_BLOCK;
     float *qblk = xmalloc((size_t)block * nh * ihd * sizeof(float), "indexer queries");
     float *wblk = xmalloc((size_t)block * nh * sizeof(float), "indexer weights");
-    float *score = xmalloc((size_t)compress_len * sizeof(float), "indexer scores");
-    float scale = (1.0f / sqrtf((float)ihd)) * (1.0f / sqrtf((float)nh));
-
-    for (int t = 0; t < n; t++) {
-        if (t % block == 0) {
-            int rows = n - t < block ? n - t : block;
-            mv8_rows(qblk, nh * ihd, &l->idx_wq_b, qr + (size_t)t * c->q_lora, c->q_lora, rows);
-            mvb_rows(wblk, nh, &l->idx_wproj, x + (size_t)t * c->dim, c->dim, rows);
+    for (int t0 = 0; t0 < n; t0 += block) {
+        int rows = n - t0 < block ? n - t0 : block;
+        mv8_rows(qblk, nh * ihd, &l->idx_wq_b, qr + (size_t)t0 * c->q_lora, c->q_lora, rows);
+        mvb_rows(wblk, nh, &l->idx_wproj, x + (size_t)t0 * c->dim, c->dim, rows);
+        if (rows < INDEX_SPREAD_ROWS) {
+            for (int r = 0; r < rows; r++)
+                indexer_row(m, layer, n, t0 + r, start_pos, offset, compress_len, out, stride, topk, tidy, 1,
+                            qblk + (size_t)r * nh * ihd, wblk + (size_t)r * nh);
+        } else {
+            /* later rows reach more keys: dynamic chunks keep the cores even */
+            #pragma omp parallel for schedule(dynamic, 8)
+            for (int r = 0; r < rows; r++)
+                indexer_row(m, layer, n, t0 + r, start_pos, offset, compress_len, out, stride, topk, tidy, 0,
+                            qblk + (size_t)r * nh * ihd, wblk + (size_t)r * nh);
         }
-        float *q = qblk + (size_t)(t % block) * nh * ihd, *weights = wblk + (size_t)(t % block) * nh;
-        const float *ikey = m->L[owner].ikey;
-        if (!tidy) {
-            int published = published_owner(m, layer, start_pos, t);
-            if (published >= 0) ikey = m->L[published].ikey;
-            else if (m->pub_rows > 0) { if (m->pub_before) ikey = m->pub_before; }
-            /* One position reads whatever was published last; a prefill reads its
-             * own index owner, whose keys already cover the whole chunk and are
-             * masked to each query's reach by `lens` above. A resumed prefill
-             * inherits a published pointer from the previous turn, and honouring
-             * it here would make the same position read different keys than it
-             * read when prefilled cold. */
-            else if (n == 1 && m->published_index_k) ikey = m->published_index_k;
-        }
-        for (int h = 0; h < nh; h++)
-            rope_apply(q + (size_t)h * ihd + ihd - c->rope_dim, rope, start_pos + t, c->rope_dim, 0);
-        for (int h = 0; h < nh; h++) weights[h] *= scale;
-        /* how many compressed positions this query can reach: the groups closed at or
-         * before its own position, which is one expression for prefill and decode
-         * alike -- and, for a speculative step, per row rather than per step */
-        int lens = (start_pos + t + 1) / ratio;
-        for (int j = 0; j < compress_len; j++) {
-            if (j >= lens) { score[j] = -INFINITY; continue; }
-            float total = 0.0f;
-            for (int h = 0; h < nh; h++) {
-                const float *qh = q + (size_t)h * ihd;
-                const float *k = ikey + (size_t)j * ihd;
-                float dot = 0.0f;
-                for (int i = 0; i < ihd; i++) dot += qh[i] * k[i];
-                if (dot > 0.0f) total += dot * weights[h];    /* relu, then the head weight */
-            }
-            score[j] = total;
-        }
-        if (layer == c->candidate_source) {
-            if (m->candidate_width != compress_len || m->candidate_rows != n) {
-                free(m->candidates);
-                m->candidates = xmalloc((size_t)n * compress_len, "candidate mask");
-                m->candidate_width = compress_len;
-                m->candidate_rows = n;
-            }
-            candidate_blocks(c, score, compress_len, lens, m->candidates + (size_t)t * compress_len);
-        } else if (c->candidate_source >= 0 && c->candidate_source < layer && m->candidates) {
-            const uint8_t *keep = m->candidates + (size_t)t * m->candidate_width;
-            for (int j = 0; j < compress_len && j < m->candidate_width; j++)
-                if (!keep[j]) score[j] = -INFINITY;
-        }
-        /* top-k, then back into position order: the attention kernel treats every slot
-         * independently, but keeping them sorted makes the concatenated index list
-         * readable and matches the reference's `.sort()`. */
-        int *row = out + (size_t)t * stride;   /* the compressed half of this query's list */
-        for (int k = 0; k < topk; k++) row[k] = -1;
-        int taken = 0;
-        for (int k = 0; k < topk; k++) {
-            int best = -1;
-            for (int j = 0; j < compress_len; j++) {
-                if (score[j] == -INFINITY) continue;
-                int already = 0;
-                for (int u = 0; u < taken; u++) if (row[u] == j) { already = 1; break; }
-                if (already) continue;
-                if (best < 0 || score[j] > score[best]) best = j;
-            }
-            if (best < 0) break;
-            row[taken++] = best;
-        }
-        for (int a = 0; a < taken; a++)          /* insertion sort: taken <= index_topk */
-            for (int b = a + 1; b < taken; b++)
-                if (row[b] < row[a]) { int swap = row[a]; row[a] = row[b]; row[b] = swap; }
-        for (int k = 0; k < topk; k++)
-            row[k] = (k < taken && row[k] < lens) ? row[k] + offset : -1;
     }
-    free(qblk); free(wblk); free(score);
+    free(qblk); free(wblk);
 }
 
 /* wo_a is block diagonal over o_groups: each group projects only its own heads, and
@@ -3974,38 +4068,6 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
 
 /* -------------------------------------------------------------- forward ---- */
 
-/* One mix row's dot with the stream. Every hc_mixes call takes this path whatever the
- * batch, the nesting or the thread count, so a row's bits never depend on what it was
- * batched with: serve_mux_check.py holds each request to its bits when served alone.
- * Four accumulators, and the tail through a masked load, all of it intrinsics: two
- * plain C loops can compile to different roundings (one contracted to FMA, the other
- * not), and a row that took one in a batch and the other alone would then differ. */
-static float hc_mix_dot(const float *w, const float *x, int flat) {
-#if defined(__AVX2__)
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-    int i = 0;
-    for (; i + 32 <= flat; i += 32) {
-        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),      _mm256_loadu_ps(x + i),      a0);
-        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),  _mm256_loadu_ps(x + i + 8),  a1);
-        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16), _mm256_loadu_ps(x + i + 16), a2);
-        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24), _mm256_loadu_ps(x + i + 24), a3);
-    }
-    for (; i + 8 <= flat; i += 8)
-        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
-    if (i < flat) {
-        __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(flat - i), lanes);
-        a1 = _mm256_fmadd_ps(_mm256_maskload_ps(w + i, mask), _mm256_maskload_ps(x + i, mask), a1);
-    }
-    return hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
-#else
-    float sum = 0.0f;
-    for (int i = 0; i < flat; i++) sum += w[i] * x[i];
-    return sum;
-#endif
-}
-
 /* The mix coefficients a sublayer computes are used by the NEXT one (model.py
  * Block.forward): attention collapses with what the previous block's FFN produced,
  * the FFN with what this attention produced. Keeping `pre` out of coli_hc_pre is
@@ -4026,11 +4088,11 @@ static void hc_mixes(Model *m, const float *hc_fn, const float *scale, const flo
      * build a one-thread team per row */
     if (nested) {
         for (int row = 0; row < mix; row++)
-            mixes[row] = hc_mix_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
+            mixes[row] = v41_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
     } else {
         #pragma omp parallel for schedule(static)
         for (int row = 0; row < mix; row++)
-            mixes[row] = hc_mix_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
+            mixes[row] = v41_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
     }
     if (coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base, hc, c->hc_iters, c->hc_eps) != 0) {
         fprintf(stderr, "[hc] sinkhorn refused its arguments\n"); exit(1); }

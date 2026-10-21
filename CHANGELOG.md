@@ -16,6 +16,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - DeepSeek V4.1, CPU prefill: `mvb_rows` (the router's gate, the compressor's
   and the indexer's bf16 matrices) reads each weight row once per block of
   positions instead of once per position; each position's sum is `mvb`'s.
+- DeepSeek V4.1, CPU indexer: a prompt's rows score in parallel (512 at a
+  time), the top-k and the candidate blocks come from a heap instead of
+  `topk` scans of every key, and past the candidate source a key outside the
+  kept blocks is not scored. A key's score is the same arithmetic in a
+  decode step, a DSpark verify and a prompt row.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where
