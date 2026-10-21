@@ -3126,16 +3126,23 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
 
 /* One expert's SwiGLU. The clamps are the training kernel's, and they matter: they
  * are what keeps fp4 activations in range. */
-/* silu(gate) * clamp(up), in place over `gate`, for however many rows are in it */
+/* silu(gate) * clamp(up), in place over `gate`, for however many rows are in it;
+ * element-wise, so a prompt-sized block spreads over the team */
+static inline float swiglu_one(float g, float u, float limit) {
+    if (limit > 0.0f) {
+        if (u >  limit) u =  limit;
+        if (u < -limit) u = -limit;
+        if (g >  limit) g =  limit;
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
 static void swiglu_into(const Cfg *c, float *gate, const float *up, int64_t count) {
-    for (int64_t i = 0; i < count; i++) {
-        float g = gate[i], u = up[i];
-        if (c->swiglu_limit > 0.0f) {
-            if (u >  c->swiglu_limit) u =  c->swiglu_limit;
-            if (u < -c->swiglu_limit) u = -c->swiglu_limit;
-            if (g >  c->swiglu_limit) g =  c->swiglu_limit;
-        }
-        gate[i] = (g / (1.0f + expf(-g))) * u;
+    float limit = c->swiglu_limit;
+    if (count >= 65536) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < count; i++) gate[i] = swiglu_one(gate[i], up[i], limit);
+    } else {
+        for (int64_t i = 0; i < count; i++) gate[i] = swiglu_one(gate[i], up[i], limit);
     }
 }
 
@@ -3195,7 +3202,12 @@ static void shared_ffn_rows(Model *m, Layer *l, const float *x, int rows, float 
     int dim = m->c.dim;
     float *down = xmalloc((size_t)rows * dim * sizeof(float), "shared down");
     shared_ffn_down(m, l, x, rows, down);
-    for (int64_t i = 0; i < (int64_t)rows * dim; i++) out[i] += down[i];
+    if (rows > 1) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)rows * dim; i++) out[i] += down[i];
+    } else {
+        for (int64_t i = 0; i < dim; i++) out[i] += down[i];
+    }
     free(down);
 }
 
@@ -3235,10 +3247,48 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
 }
 
 #define MOE_TOPK_MAX 64
-/* Positions routed together. Bounded so the per-chunk scratch stays a few
- * megabytes however long the prompt is, and so the experts one chunk asks for
- * stay a plausible working set for the cache. */
+/* Positions the tier's blocks route together: its device buffers are sized for this
+ * many (max_rows at the tier's start). */
 #define MOE_ROW_CHUNK 32
+
+/* V41_MOE_ROWS: positions the CPU path routes together (default 1024). Each distinct
+ * expert of a chunk is read once and multiplied for every position of it that chose
+ * it, so a prompt read every expert about once per 32 positions where the cache
+ * cannot hold a layer's experts; at 1024 it reads them about once per 1024. The
+ * cache still loads at most min(cap, MOE_ROW_CHUNK) of a chunk's experts at a time,
+ * so its working set does not grow with the chunk; the scratch does, ~120 KB a
+ * position at the release's 6 experts of 5120. */
+static int v41_moe_rows(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_MOE_ROWS");
+        n = e ? atoi(e) : 1024;
+        if (n < 1) n = 1;
+    }
+    return n;
+}
+
+/* Every position's moe_gate: rows are independent, and 384 exp/log a position on one
+ * thread add up over a prompt. One row stays outside a region (hc_rows' rule). */
+static void moe_gate_rows(Model *m, Layer *l, int E, int topk, float *scores, int rows, int *chosen,
+                          float *weights) {
+    if (rows == 1) {
+        moe_gate(m, l, E, topk, scores, chosen, weights);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < rows; r++)
+            moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
+    }
+}
+
+/* A position's routed output: its draws' weighted rows summed in rank order. */
+static void moe_sum_row(float *o, const float *contrib, int topk, int dim) {
+    memset(o, 0, (size_t)dim * sizeof(float));
+    for (int k = 0; k < topk; k++) {
+        const float *cvec = contrib + (size_t)k * dim;
+        for (int i = 0; i < dim; i++) o[i] += cvec[i];
+    }
+}
 
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the Vulkan routed-expert tier (vk_tier.c) ---------------------------------
@@ -3676,8 +3726,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
         mvb_rows(scores, E, &l->gate_w, x, dim, n);
-        for (int r = 0; r < n; r++)
-            moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
+        moe_gate_rows(m, l, E, topk, scores, n, chosen, weights);
         free(scores);
         moe_vk_block(m, l, cache, kind, layer, topk, x, n, out, chosen, weights, with_shared);
         free(chosen); free(weights);
@@ -3685,17 +3734,21 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
     }
 #endif
 
-    for (int r0 = 0; r0 < n; r0 += MOE_ROW_CHUNK) {
-        int rows = n - r0 < MOE_ROW_CHUNK ? n - r0 : MOE_ROW_CHUNK;
+    /* the tier's blocks follow the batch its device buffers were sized for */
+    int chunk_rows = v41_moe_rows();
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) chunk_rows = MOE_ROW_CHUNK;
+#endif
+    int max_rows = n < chunk_rows ? n : chunk_rows;
+    int *chosen = xmalloc((size_t)max_rows * topk * sizeof(int), "routed experts");
+    float *weights = xmalloc((size_t)max_rows * topk * sizeof(float), "routing weights");
+    for (int r0 = 0; r0 < n; r0 += chunk_rows) {
+        int rows = n - r0 < chunk_rows ? n - r0 : chunk_rows;
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
-        int chosen[MOE_ROW_CHUNK * MOE_TOPK_MAX];
-        float weights[MOE_ROW_CHUNK * MOE_TOPK_MAX];
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
         mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
-        for (int r = 0; r < rows; r++)
-            moe_gate(m, l, E, topk, scores + (size_t)r * E,
-                     chosen + r * topk, weights + r * topk);
+        moe_gate_rows(m, l, E, topk, scores, rows, chosen, weights);
         free(scores);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */
@@ -3796,18 +3849,18 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
                 m->hits += (uint64_t)(cnt - 1);
             }
         }
-        for (int r = 0; r < rows; r++) {
-            float *o = outc + (size_t)r * dim;
-            memset(o, 0, (size_t)dim * sizeof(float));
-            for (int k = 0; k < topk; k++) {
-                const float *cvec = contrib + (size_t)(r * topk + k) * dim;
-                for (int i = 0; i < dim; i++) o[i] += cvec[i];
-            }
+        if (rows > 1) {
+            #pragma omp parallel for schedule(static)
+            for (int r = 0; r < rows; r++)
+                moe_sum_row(outc + (size_t)r * dim, contrib + (size_t)r * topk * dim, topk, dim);
+        } else {
+            moe_sum_row(outc, contrib, topk, dim);
         }
         if (with_shared) shared_ffn_rows(m, l, xc, rows, outc);
         free(down); free(gathered); free(contrib);
         free(next); free(count); free(tail); free(head); free(uniq);
     }
+    free(weights); free(chosen);
 }
 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {

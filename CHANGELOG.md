@@ -21,6 +21,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `topk` scans of every key, and past the candidate source a key outside the
   kept blocks is not scored. A key's score is the same arithmetic in a
   decode step, a DSpark verify and a prompt row.
+- `V41_MOE_ROWS` (default 1024): DeepSeek V4.1's CPU path routes a prompt's
+  experts 1024 positions at a time instead of 32, so each distinct expert is
+  read once per 1024 positions where the cache cannot hold a layer's experts
+  (tiny fixture, 160 tokens, cap 2: 292 -> 112 expert reads, same bits).
+  Routing, SwiGLU, the routed sums and the shared expert's add run in
+  parallel over a prompt's rows. The expert tier's blocks stay at 32.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where
