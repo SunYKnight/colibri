@@ -293,6 +293,21 @@ int  vkt_stream_prefetch(int layer, int S);
 /* The longest batch or streamed sub-batch on the device in ms (its timestamps), since the
  * last call with reset: one submission each, what a driver's job timeout measures. */
 double vkt_peak_ms(int reset);
+/* Streaming, optional: a prompt is through and the steps after it (decode) stream nothing:
+ * the staging slots go and their room holds that many more residents, the coldest of which
+ * go again at the next streaming step, before the slots are made again. The engine calls it
+ * with nothing in flight. COLI_VK_TIER_LEND=0: the slots stay; unset: on for a device with
+ * memory of its own (not beside a second device, nor where the host pool holds every
+ * expert). */
+void vkt_stream_lend(void);
+/* Device bytes the next streaming step will take for its slots (not made yet, or lent, less
+ * the room the residents they were lent to hold already): free device memory seen before a
+ * prompt is not all free for it. 0 when they are there. */
+size_t vkt_stream_room(void);
+/* The lending taken back (the residents it let in go again, the coldest first) while the
+ * slots stay unmade until the next streaming step: the engine wants that room for itself
+ * (deepseek_v41's head). Nothing in flight. */
+void vkt_stream_unlend(void);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -402,6 +417,9 @@ static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(vo
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
+static inline void vkt_stream_lend(void){}
+static inline size_t vkt_stream_room(void){return 0;}
+static inline void vkt_stream_unlend(void){}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

@@ -1840,10 +1840,10 @@ layer:
 
 | | deepseek_v41 (DeepSeek V4.1 Flash) |
 |---|---|
-| device, frame A1 | the previous layer's FFN branch (the routed sum plus the shared expert) written back into the streams; on an engram layer the engram (`eng_wkv` over the n-gram rows the host looked up, the gate into each stream); on a DSpark target layer the streams' mean for the draft head; the attention site's mix, split with Sinkhorn, collapse and norm; the attention: `wq_a`, its norm, `wq_b`, `wkv`, its norm, RoPE on interleaved pairs, the new rows into the window ring; on a kv_source layer the compressor's rolling group, the pooled latent's norm, the index keys and the compressed rows' RoPE; on an index source the indexer (its queries and RoPE, `weights_proj`, the scores against the keys the CPU would read, the candidate blocks, the top-k); the sparse attention with the sink over the window and the selection, the inverse RoPE, the grouped `wo_a`, `wo_b`; the write back; the FFN site's mix, collapse and norm |
-| host | `moe_run_at` without the shared expert: the router and the routed experts (the tier's batch and the CPU's share); an engram layer's n-gram rows are looked up (on disk) as its frame is recorded |
+| device, frame A1 | the previous layer's FFN branch (the routed sum plus the shared expert) written back into the streams; on an engram layer the engram (`eng_wkv` over the n-gram rows the host looked up, the gate into each stream); on a DSpark target layer the streams' mean for the draft head; the attention site's mix, split with Sinkhorn, collapse and norm; the attention: `wq_a`, its norm, `wq_b`, `wkv`, its norm, RoPE on interleaved pairs, the new rows into the window ring; on a kv_source layer the compressor's rolling group, the pooled latent's norm, the index keys and the compressed rows' RoPE; on an index source the indexer (its queries and RoPE, `weights_proj`, the scores against the keys the CPU would read, the candidate blocks, the top-k); the sparse attention with the sink over the window and the selection, the inverse RoPE, the grouped `wo_a`, `wo_b`; the write back; the FFN site's mix, collapse and norm; with every layer on the device and `COLI_VK_DENSE` on, the router's GEMV (`COLI_VK_DSV41_ROUTER`) |
+| host | `moe_run_at` without the shared expert: the routed experts (the tier's batch and the CPU's share), and the router where the frame did not run it; an engram layer's n-gram rows are looked up (on disk) as its frame is recorded |
 | device, frame A2 (not waited for) | the shared expert (clamped SwiGLU) |
-| after the last layer | the final streams and the last site's mix back to the host, which collapses them and runs the final norm and the head as before |
+| after the last layer | the final streams and the last site's mix back to the host, which collapses them and runs the final norm; the head in a frame of its own on the device with every layer there and `COLI_VK_DENSE` on (`COLI_VK_DSV41_HEAD`: a prompt's scratch goes back after the prompt and the head's copy makes way before one it would not fit beside), else on the host as before |
 
 **The state.** The host's stays canonical. What a forward changes there, the window ring
 and its position map, the compressed rows and index keys, the compressor's group and the
@@ -1851,7 +1851,8 @@ published index keys, is written back once the forward's last frame is through, 
 as the CPU would have left it, a speculative verify's undo rows included. The device
 mirrors the window ring (window + chunk rows, so a chunk never overwrites a row one of
 its earlier rows still reads) behind a watermark, each kv_source layer's compressed rows
-and index keys behind one of their own (grown in powers of two), and takes the
+and index keys behind one of their own (grown in powers of two up to 16384 positions'
+worth, then in steps of that, uploaded again from the host's rows at each), and takes the
 compressor's group up at every forward. Every host write lowers the watermarks: a CPU
 forward, a rejected draft, a reset. The index keys each layer scores follow the engine's
 published-key rule (the released behaviour; per row on a verify) and `V41_INDEX_OWNER=1`.
@@ -2837,7 +2838,12 @@ engine has them. For a step of at least `COLI_VK_TIER_GEMM_ROWS` rows (16),
   beside them (64 slots of Qwen3.6's 7200 residents). The conversion into a slot is the
   tier's own byte work (`convert`). A group the engine loaded together converts in
   parallel, one expert per thread; a lone one converts with its rows split over the
-  threads (`COLI_VK_TIER_STREAM_PAR=0` keeps it on the engine thread).
+  threads (`COLI_VK_TIER_STREAM_PAR=0` keeps it on the engine thread). Between prompts
+  an engine may lend them (`vkt_stream_lend`, deepseek_v41 after each prompt): the slots
+  go and the budget holds as many more residents for the decode steps, which stream
+  nothing; the next streaming step evicts the coldest residents back to the budget's
+  count before it makes the slots again (`COLI_VK_TIER_LEND`; on a Radeon RX 6900 XT,
+  152 to 216 residents in decode for DeepSeek V4.1 Flash).
 - **The host pool's experts through the slots too.** A resident of the host pool is not
   cold, so a big step's GEMMs read it in place over PCIe, a GGUF's block types at about 4
   GB/s; on GLM-5.3, where a layer's step routes 100 to 140 of them, those reads were most

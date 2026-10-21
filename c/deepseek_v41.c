@@ -3478,6 +3478,9 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
     free(down); free(gathered); free(uniq);
 }
 
+/* A decode step's routed experts (a one-row block of the backbone) and those the tier took:
+ * the turn's tier line is mostly the prompt's; decode is where the tier's size shows. */
+static uint64_t g_vkt_dec_routes, g_vkt_dec_dev;
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
  * history row and no EMAP mark, as on the CPU path) */
 static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, int layer, int topk, const float *xc,
@@ -3488,6 +3491,10 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
+    if (backbone && rows == 1) {
+        g_vkt_dec_routes += (uint64_t)draws;
+        for (int d = 0; d < draws; d++) g_vkt_dec_dev += taken[d];
+    }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
@@ -3802,9 +3809,10 @@ static int cluster_worker_run(const char *snap, int port) {
  * A cache too small to hold one position's experts keeps the old path: there the
  * slots genuinely cannot all be live at once. */
 /* with_shared 0: the routed experts only (the dense chain runs the shared expert on the
- * device and adds it there, in the same place of the sum). */
+ * device and adds it there, in the same place of the sum). gate: the router's scores of
+ * the n rows when the caller has them (the dense chain's frame computed them), else NULL. */
 static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int layer,
-                       int E, int topk, const float *x, int n, float *out, int with_shared) {
+                       int E, int topk, const float *x, int n, float *out, int with_shared, const float *gate) {
     Cfg *c = &m->c;
     int dim = c->dim;
     if (topk > MOE_TOPK_MAX) {
@@ -3816,7 +3824,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int *chosen = xmalloc((size_t)n * topk * sizeof(int), "routing");
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, x, dim, n);
+        if (gate) memcpy(scores, gate, (size_t)n * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, x, dim, n);
         moe_gate_rows(m, l, E, topk, scores, n, chosen, weights);
         free(scores);
         moe_vk_block(m, l, cache, kind, layer, topk, x, n, out, chosen, weights, with_shared);
@@ -3838,7 +3847,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
+        if (gate) memcpy(scores, gate + (size_t)r0 * E, (size_t)rows * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
         moe_gate_rows(m, l, E, topk, scores, rows, chosen, weights);
         free(scores);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -3957,7 +3967,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
     double pt = prof_t(n);
     moe_run_at(m, &m->L[layer], &m->cache[layer], "layers", layer,
-               m->c.n_routed, m->c.n_activated, x, n, out, 1);
+               m->c.n_routed, m->c.n_activated, x, n, out, 1, NULL);
     prof_add(P_MOE, pt);
 }
 
@@ -4617,7 +4627,7 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
             rms_into(branch_in + (size_t)i * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
         }
         moe_run_at(m, l, &sp->cache[stage], "mtp", stage, c->spec_routed, c->spec_activated,
-                   branch_in, block, branch_out, 1);
+                   branch_in, block, branch_out, 1, NULL);
         for (int i = 0; i < block; i++)
             coli_hc_post(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
                          residual + (size_t)i * hc * dim, post + (size_t)i * hc,
@@ -4756,6 +4766,8 @@ static void forward_batch(Model *m, const int *ids, int n, float *logits) {
 #ifdef COLI_VULKAN
 #include "deepseek_v41_chain.h"   /* the layers as a dense chain on the device (COLI_VK_CHAIN) */
 #endif
+/* seconds in the head's multiply: the 129,280 x 5120 bf16 head reads 1.32 GB every token */
+static double g_t_head;
 
 static void forward_full(Model *m, const int *ids, int n, float *logits, int spec_batch,
                          const float *image_rows, int image_at, int image_h, int image_w,
@@ -4916,8 +4928,12 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 
     prof_add(P_LAYERS, layers_t);
 
+#ifdef COLI_VULKAN
+    if (n > 1 && !spec_batch && !xt_cuda()) vkt_stream_lend();   /* the steps after a prompt stream nothing */
+#endif
     /* the last block's FFN mix collapses the stream one final time */
-    for (int t = rows_out ? 0 : n - 1; t < n; t++) {
+    int t0 = rows_out ? 0 : n - 1;
+    for (int t = t0; t < n; t++) {
         const float *mix = pre_mix + (size_t)t * hc;
         for (int i = 0; i < dim; i++) {
             float sum = 0.0f;
@@ -4926,9 +4942,17 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             collapsed[i] = sum;
         }
         if (t == n - 1) trace("final", -1, collapsed, dim);
-        rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
-        mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
+        rms_into(branch_in + (size_t)(t - t0) * dim, collapsed, m->norm.w, dim, c->norm_eps);
     }
+    double head0 = now_s();
+#ifdef COLI_VULKAN
+    int head_done = v41c_head(m, branch_in, n - t0, logits);
+#else
+    int head_done = 0;
+#endif
+    for (int t = t0; !head_done && t < n; t++)
+        mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in + (size_t)(t - t0) * dim);
+    g_t_head += now_s() - head0;
     trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
 #ifdef COLI_VULKAN
     {   /* DUMP=<path>: every logits row this forward computed, for the Vulkan gates */
@@ -6206,6 +6230,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         uint64_t prefill_bytes = m->expert_bytes - ebytes0;
         double prefill_disk = m->t_disk - disk0;
         double prefill_expert = m->t_expert - expert0, prefill_wall = now_s() - turn_started;
+        double prefill_attn = m->t_attn - attn0, prefill_engram = m->t_engram - engram0, prefill_head = g_t_head;
+        uint64_t prefill_miss = m->miss - miss0, prefill_fwd = m->forwards;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        uint64_t dec_routes0 = g_vkt_dec_routes, dec_dev0 = g_vkt_dec_dev;
+#endif
 
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
         char piece[512];
@@ -6329,6 +6358,29 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                         g_prof[P_LAYERS] - g_prof[P_ATTN] - g_prof[P_ENGRAM] - g_prof[P_MOE]);
                 memset(g_prof, 0, sizeof g_prof);
             }
+            /* The steps after the prompt alone (each sum less what it held when the prompt
+             * ended): a long prompt's share is most of the turn's. Under the dense chain
+             * `attention` is the wait for a layer's device frame, its projections and mHC
+             * included. */
+            uint64_t dec_fwd = m->forwards - prefill_fwd;
+            double d_wall = now_s() - turn_started - prefill_wall, d_dk = seconds - prefill_disk;
+            double d_ex = m->t_expert - expert0 - prefill_expert, d_at = m->t_attn - attn0 - prefill_attn;
+            double d_hd = g_t_head - prefill_head, d_en = m->t_engram - engram0 - prefill_engram;
+            if (dec_fwd)
+                fprintf(stderr, "[v41] decode: %llu forwards in %.2fs (%.1f ms each) | disk %.2f | "
+                                "expert matmul %.2f | attention %.2f | head %.2f | engram %.2f | other %.2f | "
+                                "%llu misses, %.1f MB\n",
+                        (unsigned long long)dec_fwd, d_wall, 1e3 * d_wall / (double)dec_fwd, d_dk, d_ex, d_at, d_hd,
+                        d_en, d_wall - d_dk - d_ex - d_at - d_hd - d_en,
+                        (unsigned long long)(m->miss - miss0 - prefill_miss),
+                        (double)(turn_bytes - prefill_bytes) / 1e6);
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+            uint64_t dec_routes = g_vkt_dec_routes - dec_routes0, dec_dev = g_vkt_dec_dev - dec_dev0;
+            if (dec_routes)
+                fprintf(stderr, "[v41] VRAM tier in decode: %llu of %llu routes (%.1f%%)\n",
+                        (unsigned long long)dec_dev, (unsigned long long)dec_routes,
+                        100.0 * (double)dec_dev / (double)dec_routes);
+#endif
         }
         if (stats && m->spec.active && m->spec.proposed > proposed0)
             fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn\n",

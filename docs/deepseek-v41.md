@@ -364,7 +364,7 @@ and costs the contention. Anything that tries again has to start from that.
 | `V41_CKPT_ROLL` | 1 | `0` keeps only the system-prefix checkpoint, not the state at the end of the last prompt. |
 | `V41_CKPT_MIN` | 512 | the shortest prefix, in tokens (at least 64), worth a checkpoint. |
 | `V41_STATE_FILE` | unset | a path that keeps both checkpoints across a restart (see below). |
-| `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. Off by default because `coli chat` shows the engine's stderr next to the answer. |
+| `V41_STATS` | off | per-turn accounting on stderr: the n-gram cache, the expert bytes and their rate, and how many drafts were accepted. `[v41] decode:` splits the wall clock of the steps after the prompt alone (disk, expert matmul, attention, head, engram, other) with their expert misses; with the dense chain `attention` is the wait for each layer's device frame, its projections and mHC included. `[v41] VRAM tier in decode:` is the share of a decode step's routed experts the expert tier took. Off by default because `coli chat` shows the engine's stderr next to the answer. |
 | `V41_PROF` | unset | set, with `V41_STATS`: a `[v41] decode profile (s):` line per turn, the seconds of each region of the one-position forwards (decode without DSpark): the q/kv projections, compressor, index keys, indexer, attention kernel, output projection, attention in total, engram, MoE, the CPU layers in total, and what the named regions leave of them (the hyper-connections, mostly). Prompt rows are not counted; with the dense chain only the layers it leaves to the CPU are. |
 | `V41_READ_DEPTH` | 8 | expert tensors read at once when a step misses the cache (see above). `1` restores the serial read the engine used to do, for an A/B. |
 | `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated read-only copies of the checkpoint on other drives; expert reads split across the primary and every replica (see above). `SNAP_MIRROR` is the legacy alias. |
@@ -415,8 +415,10 @@ correctness; no speed has been measured).
 ([vulkan.md](vulkan.md#deepseek-v41-flash-and-deepseek-v4-on-the-chain)): the streams,
 the attention with its window ring, compressor and indexer, the engram's projection and
 gate, the mHC sites and the shared expert on the device, one host round trip per layer
-for the router and the routed experts; the host's state stays canonical (written back
-after every forward), so rollbacks, prefix reuse and a lost device need nothing extra.
+for the routed experts; with every layer there and `COLI_VK_DENSE` on, the router runs
+in the layer's frame and the head in a frame of its own (`COLI_VK_DSV41_ROUTER`,
+`COLI_VK_DSV41_HEAD`). The host's state stays canonical (written back after every
+forward), so rollbacks, prefix reuse and a lost device need nothing extra.
 The sparse attention reads each listed kv row once per group of heads and a prompt's
 `wo_a` runs tiled (`chain_dsattn.comp`, `chain_hgemm.comp`:
 [vulkan.md](vulkan.md#deepseek-v41-flash-and-deepseek-v4s-attention-vkc_dsv4)).

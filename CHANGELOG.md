@@ -123,6 +123,50 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   row. On a Radeon RX 6900 XT (2358-token prompt; a v2.0.0-based build) it fell
   from 17.5 s to 1.68 s of device time. `COLI_VK_DSV41_WOA=0` keeps the GEMV.
 
+### Changed
+
+- deepseek_v41: with every layer on the dense chain and `COLI_VK_DENSE` on, the
+  head runs on the device during decode through the chain's GEMV
+  (`COLI_VK_DSV41_HEAD`). After a 2358-token prompt the per-matrix path found
+  the room taken by the prompt's chunk scratch and kept the head on the CPU for
+  the run (6.6 s of 64 tokens on a Radeon RX 6900 XT). A prompt's scratch now
+  goes back after the prompt and the head makes way before the next one. The
+  router runs in each layer's device frame (`COLI_VK_DSV41_ROUTER`) instead of
+  a submission of its own per layer, and `V41_STATS` adds `[v41] decode:` and
+  `[v41] VRAM tier in decode:` lines.
+- deepseek_v41: on a discrete GPU the head's device copy is checked after its
+  upload (the free device memory it took, its first GEMV's speed) and made again
+  when it landed outside VRAM (`COLI_VK_DSV41_HEAD_RETRY`): after a 2358-token
+  prompt it ran at 92 ms a token, PCIe speed. Between prompts the expert tier's
+  staging slots go and their room holds more resident experts for decode
+  (`COLI_VK_TIER_LEND`, on for a device with memory of its own); the next
+  prompt takes it back. Decode on a Radeon RX 6900 XT, 63 tokens after a
+  2358-token prompt: 26.4 -> 21.5 s, the head 5.80 -> 0.18 s, the decode
+  routes the tier took 12.3% -> 17.3%.
+- deepseek_v41: before a prompt the head's device copy stays only when the
+  prompt's scratch and the tier's streaming slots still to be made fit beside
+  it (`vkt_stream_room`: slots not made yet, or lent and not taken by
+  residents). Kept on that room, the copy overcommitted VRAM: one tier batch of
+  the second 8192-row prompt of a long one took 460-510 ms on a Radeon RX 6900
+  XT (20 ms elsewhere). The run's head line says how often it stayed.
+- deepseek_v41: the chain's compressed rows and index keys grow in steps of
+  16384 positions past that size instead of doubling: at 65536 positions the
+  doubled mirrors left up to 0.4 GiB unused on V4.1 Flash, in device memory a
+  prompt chunk's scratch also wanted.
+- deepseek_v41: with the driver's budget (VK_EXT_memory_budget) the chain keeps
+  its KV mirrors whole only while they fit the free memory beside the index
+  keys, a 256-row chunk's device scratch, the tier's streaming slots still to
+  be made and a spare (512 MiB, a quarter of a smaller budget); each prompt's
+  chunk rows come from the free memory then, and a refused scratch retries
+  with a quarter of the rows. Lines: `KV mirrors for N positions: ...`, `a
+  chunk at N positions: ...` (when rows are cut), `device memory at N
+  positions: ...` after each prompt.
+- deepseek_v41: on a discrete GPU the head's device copy goes up after a prompt
+  only into free device memory with 256 MiB to spare (past the driver's budget
+  it, or what it displaced, is read over PCIe), and ahead of the resident
+  experts the tier's streaming slots were lent to: the lending is taken back
+  (`vkt_stream_unlend`) when the lent room not yet filled does not fit beside it.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE
