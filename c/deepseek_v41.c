@@ -378,6 +378,22 @@ static double now_s(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+/* V41_PROF=1 (with V41_STATS): seconds per region of the one-position forwards (decode
+ * without DSpark), one line per turn: V41_STATS and PROF give a turn's attention, expert
+ * and engram seconds, prompt included, but not which part of the attention it was. The
+ * layers' remainder (hyper-connections, mostly) is what the named regions leave. */
+enum { P_PROJ, P_COMP, P_IKEY, P_INDEX, P_ATTEND, P_OUT, P_ATTN, P_ENGRAM, P_MOE, P_LAYERS, P_N };
+static const char *g_prof_name[P_N] = { "q/kv proj", "compressor", "index keys", "indexer", "attend", "out proj",
+                                        "attention", "engram", "moe", "layers" };
+static double g_prof[P_N];
+static int v41_prof(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_PROF") != NULL;
+    return on;
+}
+static inline double prof_t(int n) { return n == 1 && v41_prof() ? now_s() : 0.0; }
+static inline void prof_add(int region, double t0) { if (t0 > 0.0) g_prof[region] += now_s() - t0; }
+
 static void *xmalloc(size_t bytes, const char *what) {
     void *p = malloc(bytes ? bytes : 1);
     if (!p) { fprintf(stderr, "OOM allocating %s (%zu bytes)\n", what, bytes); exit(1); }
@@ -2825,12 +2841,14 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
     /* One pass of each matrix for the whole block of positions, rather than one
      * pass per position: wq_b alone is 42 MB, and during prefill this is the
      * difference between reading it once and reading it once per prompt token. */
+    double pt = prof_t(n);
     mv8_rows(scratch, c->q_lora, &l->wq_a, x, dim, n);
     for (int t = 0; t < n; t++)
         rms_into(qr + (size_t)t * c->q_lora, scratch + (size_t)t * c->q_lora,
                  l->q_norm.w, c->q_lora, c->norm_eps);
     mv8_rows(q, nh * hd, &l->wq_b, qr, c->q_lora, n);
     mv8_rows(kv_raw, hd, &l->wkv, x, dim, n);
+    prof_add(P_PROJ, pt);
     for (int t = 0; t < n; t++) {
         for (int h = 0; h < nh; h++)
             rope_apply(q + (size_t)t * nh * hd + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 0);
@@ -2878,7 +2896,9 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
         for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
     }
 
-    float *kv_all = NULL;
+    /* the compressed rows, read in place after the window's: copying both into one array
+     * would be a pass over the whole compressed cache per layer and step */
+    const float *comp_kv = window_kv;
     if (ratio) {
         /* the compressor runs before the indexer: the indexer scores the latent before
          * RoPE, and the cache write below rotates it in place */
@@ -2889,7 +2909,10 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             int room = n / (ratio ? ratio : 1) + 1;
             latent = xmalloc((size_t)room * hd * sizeof(float), "latents");
             latent_row = xmalloc((size_t)room * sizeof(int), "latent rows");
+            pt = prof_t(n);
             produced = compressor_run(m, layer, x, n, start_pos, latent, latent_row);
+            prof_add(P_COMP, pt);
+            pt = prof_t(n);
             if (produced) {
                 /* index keys first, from the un-rotated latent. A latent rotates at the
                  * FIRST position of the group it pools, which is its row times the
@@ -2908,10 +2931,12 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
                 m->published_index_k = l->ikey;
                 m->published_index_layer = layer;
             }
+            prof_add(P_IKEY, pt);
         }
         if (c->index_source[layer]) {
+            pt = prof_t(n);
             if (compress_len > 0 && index_topk > 0)
-                /* The offset is how many ROWS the window half occupies in kv_all, not
+                /* The offset is how many ROWS the window half occupies in the row space, not
                  * how many index columns it takes: during prefill the window half is
                  * the whole chunk (n rows) while each query lists at most `window`
                  * columns of it. model.py passes kv.size(1) here for the same reason. */
@@ -2920,6 +2945,7 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             else
                 for (int t = 0; t < n; t++)
                     for (int k = window_width; k < total_idx; k++) idx[(size_t)t * total_idx + k] = -1;
+            prof_add(P_INDEX, pt);
             /* publish for the layers between here and the next index source */
             if (m->shared_topk_rows != n || m->shared_topk_width != index_topk) {
                 free(m->shared_topk);
@@ -2950,13 +2976,9 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             }
         }
         free(latent); free(latent_row);
-        kv_all = xmalloc((size_t)(window_rows + compress_len) * hd * sizeof(float), "kv all");
-        memcpy(kv_all, window_kv, (size_t)window_rows * hd * sizeof(float));
-        memcpy(kv_all + (size_t)window_rows * hd, m->L[owner].ckv,
-               (size_t)compress_len * hd * sizeof(float));
+        comp_kv = m->L[owner].ckv;
     }
 
-    const float *kv_read = ratio ? kv_all : window_kv;
     /* A block of positions' heads, so the output projection can run as one block
      * too. Bounded rather than the whole chunk: at 64 heads of 512 this is 128 KB a
      * position, and a long prompt would otherwise ask for a quarter of a gigabyte
@@ -2975,32 +2997,44 @@ static void attention_run(Model *m, int layer, const float *x, int n, int start_
             }
             memcpy(l->window + (size_t)slot * hd, kv + (size_t)t * hd, (size_t)hd * sizeof(float));
             l->window_pos[slot] = pos;
-            /* kv_all holds a copy of the ring, so it takes the same write */
-            if (kv_all) memcpy(kv_all + (size_t)slot * hd, kv + (size_t)t * hd,
-                               (size_t)hd * sizeof(float));
+            /* the window half is read from the ring itself, so this write is what it sees */
             int count = 0;
             window_idxs(c, l, n, start_pos, t, idx + (size_t)t * total_idx, &count);
             for (int k = count; k < window_width; k++) idx[(size_t)t * total_idx + k] = -1;
         }
         const int *row = idx + (size_t)t * total_idx;
         float *row_heads = heads + (size_t)(t % hblock) * nh * hd;
-        #pragma omp parallel for schedule(static)
-        for (int h = 0; h < nh; h++)
-            sparse_attend(row_heads + (size_t)h * hd, q + (size_t)t * nh * hd + (size_t)h * hd,
-                          kv_read, row, total_idx, nh, hd, l->attn_sink.w[h], attn_scale,
-                          head_score + (size_t)h * total_idx);
+        pt = prof_t(n);
+        /* each thread takes a run of heads and reads every kv row once for all of them (MQA) */
+        #pragma omp parallel
+        {
+#ifdef _OPENMP
+            int nt = omp_get_num_threads(), id = omp_get_thread_num();
+#else
+            int nt = 1, id = 0;
+#endif
+            int h0 = (int)((int64_t)nh * id / nt), h1 = (int)((int64_t)nh * (id + 1) / nt);
+            if (h0 < h1)
+                coli_sparse_attend_heads(row_heads, q + (size_t)t * nh * hd, window_kv, window_rows, comp_kv,
+                                         row, total_idx, hd, l->attn_sink.w, attn_scale,
+                                         head_score + (size_t)h0 * total_idx, h0, h1);
+        }
         for (int h = 0; h < nh; h++)
             rope_apply(row_heads + (size_t)h * hd + hd - rd, rope, start_pos + t, rd, 1);
+        prof_add(P_ATTEND, pt);
         /* The projection reads the heads and writes `out`; it touches no cached
          * state, so it waits until the block is full and then runs once for it. */
         if (t % hblock == hblock - 1 || t == n - 1) {
             int first = t - (t % hblock);
+            pt = prof_t(n);
             attn_project_out_rows(m, l, heads, t - first + 1, out + (size_t)first * dim);
+            prof_add(P_OUT, pt);
         }
     }
     m->t_attn += now_s() - started;
+    if (n == 1 && v41_prof()) g_prof[P_ATTN] += now_s() - started;
     free(head_score); free(kv_raw);
-    free(heads); free(kv_all); free(idx); free(scratch); free(kv); free(q); free(qr);
+    free(heads); free(idx); free(scratch); free(kv); free(q); free(qr);
 }
 
 /* ------------------------------------------------------------------ MoE ---- */
@@ -3692,8 +3726,10 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
 }
 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
+    double pt = prof_t(n);
     moe_run_at(m, &m->L[layer], &m->cache[layer], "layers", layer,
                m->c.n_routed, m->c.n_activated, x, n, out, 1);
+    prof_add(P_MOE, pt);
 }
 
 /* --------------------------------------------------------------- engram ---- */
@@ -3758,6 +3794,7 @@ static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
     trace("engram", layer, h + (size_t)(n - 1) * hc * dim, hc * dim);
     free(kv_all); free(rows);
     m->t_engram += now_s() - started;
+    if (n == 1 && v41_prof()) g_prof[P_ENGRAM] += now_s() - started;
 }
 
 /* --------------------------------------------------------------- vision ---- */
@@ -4499,6 +4536,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 #else
     int chained = 0;
 #endif
+    double layers_t = prof_t(n);
     for (int layer = chained; layer < c->n_layers; layer++) {
         if (g_abort_hook && g_abort_hook(g_abort_ctx)) { g_forward_aborted = 1; goto aborted; }
         Layer *l = &m->L[layer];
@@ -4571,6 +4609,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          comb + (size_t)t * hc * hc, hc, dim);
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
     }
+
+    prof_add(P_LAYERS, layers_t);
 
     /* the last block's FFN mix collapses the stream one final time */
     for (int t = rows_out ? 0 : n - 1; t < n; t++) {
@@ -5961,6 +6001,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
              * that was registered but never read from would look like a win in
              * every number except the one that matters. */
             if (turn_bytes) mirror_report(mir_bytes0, mir_reads0);
+            if (v41_prof()) {
+                fprintf(stderr, "[v41] decode profile (s):");
+                for (int r = 0; r < P_N; r++) fprintf(stderr, " %s %.2f |", g_prof_name[r], g_prof[r]);
+                fprintf(stderr, " hc and rest %.2f\n",
+                        g_prof[P_LAYERS] - g_prof[P_ATTN] - g_prof[P_ENGRAM] - g_prof[P_MOE]);
+                memset(g_prof, 0, sizeof g_prof);
+            }
         }
         if (stats && m->spec.active && m->spec.proposed > proposed0)
             fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn\n",

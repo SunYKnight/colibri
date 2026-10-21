@@ -27,6 +27,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - `deepseek_v41`: `V41_STATE_FILE` keeps both prefix checkpoints across a
   restart (atomic replace, fsync, mode 0600), fingerprinted by build, model,
   `config.json`, `--ctx` and `V41_INDEX_OWNER`; a mismatch ignores the file.
+- `V41_PROF=1` (with `V41_STATS`): DeepSeek V4.1 prints a per-turn decode
+  profile, the seconds of each part of the one-position forwards (attention's
+  projections, compressor, index keys, indexer, kernel and output projection;
+  engram; MoE; the rest of the CPU layers). The PROF line's attention seconds
+  include the prompt and do not say which part of the attention they were.
+
+### Changed
+
+- DeepSeek V4.1's CPU attention reads the window ring and the compressed KV
+  cache where they live instead of copying both into one array for every layer
+  and step (`coli_sparse_attend_split` in `c/sparse_attn.h`): at 64k positions
+  that copy was 32 MB per compressed layer per decoded token. Bit-identical to
+  the copied rows (`tests/test_sparse_attn`).
+- DeepSeek V4.1's CPU attention reads each kv row once per run of heads
+  (`coli_sparse_attend_heads`): the model is MQA, and one call per head
+  streamed the same rows from L3 once for each of the 64 heads. Each thread
+  takes a run of heads; the result equals the per-head kernel bit for bit.
 
 ### Fixed
 

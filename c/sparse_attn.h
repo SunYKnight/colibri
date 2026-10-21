@@ -26,6 +26,7 @@
 #ifndef COLI_SPARSE_ATTN_H
 #define COLI_SPARSE_ATTN_H
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -43,15 +44,17 @@ static inline float coli_sa_hsum(__m256 v) {
 }
 #endif
 
-/* The reading of the kernel, one multiply at a time. Kept because it is what the
- * vector path is checked against, and because a machine without AVX2 runs it. */
-static inline void coli_sparse_attend_scalar(float *out, const float *q, const float *kv,
-                                             const int *idx, int count, int hd,
-                                             float sink, float scale, float *score) {
+/* Row r of the list's row space: rows below `rows0` are kv0's and the rest kv1's, so a window ring
+ * and a compressed cache are read where they live instead of being copied into one array per call. */
+#define COLI_SA_ROW(r) ((r) < rows0 ? kv0 + (size_t)(r) * hd : kv1 + (size_t)((r) - rows0) * hd)
+
+static inline void coli_sparse_attend_split_scalar(float *out, const float *q, const float *kv0, int rows0,
+                                                   const float *kv1, const int *idx, int count, int hd,
+                                                   float sink, float scale, float *score) {
     float best = -1e30f;
     for (int j = 0; j < count; j++) {
         if (idx[j] < 0) { score[j] = -INFINITY; continue; }
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         float dot = 0.0f;
         for (int i = 0; i < hd; i++) dot += q[i] * k[i];
         score[j] = dot * scale;
@@ -63,60 +66,148 @@ static inline void coli_sparse_attend_scalar(float *out, const float *q, const f
         if (!(score[j] > -INFINITY)) continue;
         float weight = expf(score[j] - best);
         denom += weight;
-        const float *k = kv + (size_t)idx[j] * hd;
+        const float *k = COLI_SA_ROW(idx[j]);
         for (int i = 0; i < hd; i++) out[i] += weight * k[i];
     }
     for (int i = 0; i < hd; i++) out[i] /= denom;
 }
 
-static inline void coli_sparse_attend(float *out, const float *q, const float *kv,
-                                      const int *idx, int count, int hd,
-                                      float sink, float scale, float *score) {
+/* The reading of the kernel, one multiply at a time. Kept because it is what the
+ * vector path is checked against, and because a machine without AVX2 runs it. */
+static inline void coli_sparse_attend_scalar(float *out, const float *q, const float *kv,
+                                             const int *idx, int count, int hd,
+                                             float sink, float scale, float *score) {
+    coli_sparse_attend_split_scalar(out, q, kv, INT_MAX, kv, idx, count, hd, sink, scale, score);
+}
+
+#if defined(__AVX2__)
+/* The vector kernel's steps, shared by the one-head and the multi-head kernels so
+ * that both run the same instructions on every row. */
+static inline float coli_sa_dot(const float *q, const float *k, int hd) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= hd; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i),      _mm256_loadu_ps(k + i),      a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 8),  _mm256_loadu_ps(k + i + 8),  a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 16), _mm256_loadu_ps(k + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 24), _mm256_loadu_ps(k + i + 24), a3);
+    }
+    for (; i + 8 <= hd; i += 8)
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i), _mm256_loadu_ps(k + i), a0);
+    float dot = coli_sa_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+    for (; i < hd; i++) dot += q[i] * k[i];
+    return dot;
+}
+
+static inline void coli_sa_zero(float *out, int hd) {
+    int i = 0;
+    for (; i + 8 <= hd; i += 8) _mm256_storeu_ps(out + i, _mm256_setzero_ps());
+    for (; i < hd; i++) out[i] = 0.0f;
+}
+
+static inline void coli_sa_axpy(float *out, float weight, const float *k, int hd) {
+    __m256 w = _mm256_set1_ps(weight);
+    int i = 0;
+    for (; i + 8 <= hd; i += 8)
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(w, _mm256_loadu_ps(k + i),
+                                                  _mm256_loadu_ps(out + i)));
+    for (; i < hd; i++) out[i] += weight * k[i];
+}
+
+static inline void coli_sa_divide(float *out, float denom, int hd) {
+    __m256 d = _mm256_set1_ps(denom);
+    int i = 0;
+    for (; i + 8 <= hd; i += 8)
+        _mm256_storeu_ps(out + i, _mm256_div_ps(_mm256_loadu_ps(out + i), d));
+    for (; i < hd; i++) out[i] /= denom;
+}
+#endif
+
+static inline void coli_sparse_attend_split(float *out, const float *q, const float *kv0, int rows0,
+                                            const float *kv1, const int *idx, int count, int hd,
+                                            float sink, float scale, float *score) {
 #if !defined(__AVX2__)
-    coli_sparse_attend_scalar(out, q, kv, idx, count, hd, sink, scale, score);
+    coli_sparse_attend_split_scalar(out, q, kv0, rows0, kv1, idx, count, hd, sink, scale, score);
 #else
     float best = -1e30f;
     for (int j = 0; j < count; j++) {
         if (idx[j] < 0) { score[j] = -INFINITY; continue; }
-        const float *k = kv + (size_t)idx[j] * hd;
-        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-        int i = 0;
-        for (; i + 32 <= hd; i += 32) {
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i),      _mm256_loadu_ps(k + i),      a0);
-            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 8),  _mm256_loadu_ps(k + i + 8),  a1);
-            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 16), _mm256_loadu_ps(k + i + 16), a2);
-            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i + 24), _mm256_loadu_ps(k + i + 24), a3);
-        }
-        for (; i + 8 <= hd; i += 8)
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + i), _mm256_loadu_ps(k + i), a0);
-        float dot = coli_sa_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
-        for (; i < hd; i++) dot += q[i] * k[i];
-        score[j] = dot * scale;
+        score[j] = coli_sa_dot(q, COLI_SA_ROW(idx[j]), hd) * scale;
         if (score[j] > best) best = score[j];
     }
     float denom = expf(sink - best);
-    int i = 0;
-    for (; i + 8 <= hd; i += 8) _mm256_storeu_ps(out + i, _mm256_setzero_ps());
-    for (; i < hd; i++) out[i] = 0.0f;
+    coli_sa_zero(out, hd);
     for (int j = 0; j < count; j++) {
         if (!(score[j] > -INFINITY)) continue;
         float weight = expf(score[j] - best);
         denom += weight;
-        const float *k = kv + (size_t)idx[j] * hd;
-        __m256 w = _mm256_set1_ps(weight);
-        i = 0;
-        for (; i + 8 <= hd; i += 8)
-            _mm256_storeu_ps(out + i, _mm256_fmadd_ps(w, _mm256_loadu_ps(k + i),
-                                                      _mm256_loadu_ps(out + i)));
-        for (; i < hd; i++) out[i] += weight * k[i];
+        coli_sa_axpy(out, weight, COLI_SA_ROW(idx[j]), hd);
     }
-    __m256 d = _mm256_set1_ps(denom);
-    i = 0;
-    for (; i + 8 <= hd; i += 8)
-        _mm256_storeu_ps(out + i, _mm256_div_ps(_mm256_loadu_ps(out + i), d));
-    for (; i < hd; i++) out[i] /= denom;
+    coli_sa_divide(out, denom, hd);
 #endif
 }
+
+static inline void coli_sparse_attend(float *out, const float *q, const float *kv,
+                                      const int *idx, int count, int hd,
+                                      float sink, float scale, float *score) {
+    coli_sparse_attend_split(out, q, kv, INT_MAX, kv, idx, count, hd, sink, scale, score);
+}
+
+/* coli_sparse_attend_split for heads [h0, h1) at once, key-major: each kv row is read
+ * once for a group of heads instead of once per head. MQA makes every head read the
+ * same rows, so per-head calls stream the whole list from L3 once per head. Each
+ * head's scores, exponentials and running sums are the same steps in the same order
+ * as coli_sparse_attend_split, so the result is identical bit for bit. q/out are
+ * [heads][hd] (indexed by the absolute head), sinks [heads]; score holds
+ * (h1 - h0) * count floats. */
+static inline void coli_sparse_attend_heads(float *out, const float *q, const float *kv0, int rows0,
+                                            const float *kv1, const int *idx, int count, int hd,
+                                            const float *sinks, float scale, float *score, int h0, int h1) {
+#if !defined(__AVX2__)
+    for (int h = h0; h < h1; h++)
+        coli_sparse_attend_split(out + (size_t)h * hd, q + (size_t)h * hd, kv0, rows0, kv1, idx, count, hd,
+                                 sinks[h], scale, score + (size_t)(h - h0) * count);
+#else
+    /* four heads' outputs (8 KB at hd 512) stay in L1 beside the row they read */
+    enum { HB = 4 };
+    for (int hb = h0; hb < h1; hb += HB) {
+        int nb = h1 - hb < HB ? h1 - hb : HB;
+        float *sc = score + (size_t)(hb - h0) * count;
+        float best[HB], denom[HB];
+        for (int b = 0; b < nb; b++) best[b] = -1e30f;
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) {
+                for (int b = 0; b < nb; b++) sc[(size_t)b * count + j] = -INFINITY;
+                continue;
+            }
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nb; b++) {
+                float s = coli_sa_dot(q + (size_t)(hb + b) * hd, k, hd) * scale;
+                sc[(size_t)b * count + j] = s;
+                if (s > best[b]) best[b] = s;
+            }
+        }
+        for (int b = 0; b < nb; b++) {
+            denom[b] = expf(sinks[hb + b] - best[b]);
+            coli_sa_zero(out + (size_t)(hb + b) * hd, hd);
+        }
+        for (int j = 0; j < count; j++) {
+            if (idx[j] < 0) continue;
+            const float *k = COLI_SA_ROW(idx[j]);
+            for (int b = 0; b < nb; b++) {
+                float s = sc[(size_t)b * count + j];
+                if (!(s > -INFINITY)) continue;
+                float weight = expf(s - best[b]);
+                denom[b] += weight;
+                coli_sa_axpy(out + (size_t)(hb + b) * hd, weight, k, hd);
+            }
+        }
+        for (int b = 0; b < nb; b++) coli_sa_divide(out + (size_t)(hb + b) * hd, denom[b], hd);
+    }
+#endif
+}
+
+#undef COLI_SA_ROW
 
 #endif /* COLI_SPARSE_ATTN_H */
