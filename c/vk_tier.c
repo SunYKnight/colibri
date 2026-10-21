@@ -1088,6 +1088,15 @@ void vkt_stream_lend(void) {
     T.st_lent = T.st_n; T.st_n = 0; T.lends++;
     T.dmax[0] += T.st_lent; T.max_resident += T.st_lent;
 }
+/* Lent, the residents that took the slots' room hold its memory already (the driver counts
+ * it as used), and the next streaming step evicts them and makes the slots in their place:
+ * only the room they left empty is still to come. */
+size_t vkt_stream_room(void) {
+    if (!T.on || !T.st_ok || T.st) return 0;
+    int held = T.st_lent ? T.dres[0] + T.dque[0] - (T.dmax[0] - T.st_lent) : 0;
+    int make = T.st_slots - (held > 0 ? held : 0);
+    return make > 0 ? (size_t)make * T.exp_bytes : 0;
+}
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
     if (T.st) return T.st_n >= 2;

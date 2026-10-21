@@ -297,6 +297,10 @@ int  vkt_stream_prefetch(int layer, int S);
  * memory of its own (not beside a second device, nor where the host pool holds every
  * expert). */
 void vkt_stream_lend(void);
+/* Device bytes the next streaming step will take for its slots (not made yet, or lent, less
+ * the room the residents they were lent to hold already): free device memory seen before a
+ * prompt is not all free for it. 0 when they are there. */
+size_t vkt_stream_room(void);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -406,6 +410,7 @@ static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(vo
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
 static inline void vkt_stream_lend(void){}
+static inline size_t vkt_stream_room(void){return 0;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

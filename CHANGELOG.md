@@ -38,6 +38,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prompt takes it back. Decode on a Radeon RX 6900 XT, 63 tokens after a
   2358-token prompt: 26.4 -> 21.5 s, the head 5.80 -> 0.18 s, the decode
   routes the tier took 12.3% -> 17.3%.
+- deepseek_v41: before a prompt the head's device copy stays only when the
+  prompt's scratch and the tier's streaming slots still to be made fit beside
+  it (`vkt_stream_room`: slots not made yet, or lent and not taken by
+  residents). Kept on that room, the copy overcommitted VRAM: one tier batch of
+  the second 8192-row prompt of a long one took 460-510 ms on a Radeon RX 6900
+  XT (20 ms elsewhere). The run's head line says how often it stayed.
 
 ## [2.0.0] - 2026-10-06
 

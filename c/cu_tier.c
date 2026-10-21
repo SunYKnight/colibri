@@ -128,6 +128,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_step_rows cut_step_rows
 #define vkt_stream_prefetch cut_stream_prefetch
 #define vkt_stream_lend cut_stream_lend
+#define vkt_stream_room cut_stream_room
 #define vkt_wanted cut_wanted
 #define vkt_wants cut_wants
 #define vkt_warm_report cut_warm_report

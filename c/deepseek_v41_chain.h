@@ -836,7 +836,7 @@ static int v41c_head_on(void) {
 static int g_v41c_head_retry;                 /* room may have come back: try the upload again */
 static int g_v41c_head_tries;                 /* copies outside VRAM since the last prompt */
 static int g_v41c_head_fresh;                 /* the copy is new: its first GEMV says where it is */
-static unsigned long long g_v41c_head_parks, g_v41c_head_ups, g_v41c_heads, g_v41c_head_off;
+static unsigned long long g_v41c_head_parks, g_v41c_head_kept, g_v41c_head_ups, g_v41c_heads, g_v41c_head_off;
 /* COLI_VK_DSV41_HEAD_RETRY: copies that landed outside VRAM given up and made again after a
  * prompt before one is kept wherever it lands (0: never checked) */
 static int v41c_head_retries(void) {
@@ -856,15 +856,19 @@ static void v41c_head_drop(VkEntry *e) {
     coli_vk_weights_trim();
 }
 /* A prompt chunk's scratch (rows at ctx) that the free device memory does not hold beside
- * the head's copy: the copy goes, and the weight pool's spare block with it. */
+ * the head's copy: the copy goes, and the weight pool's spare block with it. The tier's
+ * streaming slots count too: lent to residents after the last prompt (or not made yet),
+ * their room looks free here, and the prompt's first streaming step makes them again; a
+ * head kept on that room overcommitted VRAM, and a tier batch of the second 8192-row
+ * prompt of a long one took 460-510 ms on a Radeon RX 6900 XT against 20 elsewhere. */
 static void v41c_head_room(V41Chain *ch, Model *m, int rows, int ctx) {
     VkEntry *e = m->head.w && !m->head.gx ? vk_find(m->head.w, 11, m->head.O, m->head.I) : NULL;
     if (!v41c_head_on() || ch->d || !e || !e->t) return;
     size_t wcap = ch->wcap;
     g_v41c_count = 0; v41c_scratch(ch, m, rows, ctx); long long need = g_v41c_count;
     g_v41c_count = -1; ch->wcap = wcap;
-    double used = 0, bud = 0;
-    if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= (double)need + (double)((size_t)512 << 20)) return;
+    double used = 0, bud = 0, beside = (double)need + (double)vkt_stream_room() + (double)((size_t)512 << 20);
+    if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 >= beside) { g_v41c_head_kept++; return; }
     v41c_head_drop(e);
     g_v41c_head_parks++;
 }
@@ -1530,8 +1534,9 @@ static void v41c_report(void) {
                 st.dev_bytes / 1048576.0);
         if (!d && (g_v41c_heads || g_v41c_head_parks || g_v41c_head_off))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu "
-                            "times for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch),
-                    g_v41c_heads, g_v41c_head_ups, g_v41c_head_parks, g_v41c_head_off);
+                            "times for a prompt's scratch and the tier's slots, kept beside %llu prompts; %llu "
+                            "copies outside VRAM made again)\n", v41c_name(ch), g_v41c_heads, g_v41c_head_ups,
+                    g_v41c_head_parks, g_v41c_head_kept, g_v41c_head_off);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);
