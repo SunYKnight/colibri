@@ -3281,14 +3281,16 @@ family_deepseek_chain() {
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1
   COLI_VK_CHAIN=2 $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 COLI_VK_CHAIN_ROWS=3
-  # the turn's decode lines (V41_STATS); on a device capped below a prompt's scratch beside
-  # the head, the head given up for each prompt and back for its decode steps, the turns'
-  # tokens still the CPU's
+  # the turn's decode lines (V41_STATS); on a 40 MiB device where the tier's streaming slots,
+  # lent after each prompt and not filled (the fixture's 48 experts are all resident), are
+  # too many to make again beside the head (the chain's own scratch is far below the spare),
+  # the head given up for each prompt and back for its decode steps, the turns' tokens
+  # still the CPU's
   CHAIN_SERVE_EXPECT='(?s)\[v41\] decode: .*\[v41\] VRAM tier in decode: ' \
     $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 V41_STATS=1
   CHAIN_SERVE_EXPECT='the head on the device for [1-9][0-9]* forwards \([1-9][0-9]* uploads; given up [1-9]' \
     $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0 COLI_VK_DENSE=1 COLI_VK_DEVICE_CAP_MB=40 \
-    COLI_VK_TIER_RESERVE_GB=0.001
+    COLI_VK_TIER_RESERVE_GB=0.001 COLI_VK_TIER_STREAM_ROWS=1 COLI_VK_TIER_LEND=1 COLI_VK_TIER_STREAM_SLOTS=2000
   # every prompt streams (COLI_VK_TIER_STREAM_ROWS=1) and lends its 4 slots to decode
   # residents (COLI_VK_TIER_LEND=1: Lavapipe shares the RAM) in a budget below the fixture's
   # experts: residents fill the lent room (resident = budget), and a second lending means

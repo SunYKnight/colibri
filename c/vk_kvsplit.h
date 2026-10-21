@@ -190,9 +190,10 @@ static size_t vkc_dev_avail(void) {
 /* vkc_kv_plan_need: the same with the whole mirrors' bytes given (need_bytes; 0: nl * cap
  * * row_bytes), for layers whose caches differ (DeepSeek's compressed rows, one ratio a
  * layer): the decision compares those bytes with the budget, the tables cover cap
- * positions and the split keeps the same rows in every layer. */
+ * positions and the split keeps the same rows in every layer. held may be less what the
+ * engine needs beside the mirrors that is not allocated yet (negative when that is more). */
 static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t row_bytes, int cap, int chunk, int selects,
-                            size_t held, size_t need_bytes) {
+                            long long held, size_t need_bytes) {
     vkc_kv_free(ks);
     ks->engine = engine;
     if (nl < 1 || cap < 1 || !row_bytes) return 1;
@@ -206,7 +207,8 @@ static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t r
         if (forced >= cap) return 1;
         rows = forced;
     } else {
-        size_t avail = vkc_dev_avail() + held;
+        long long free_now = (long long)vkc_dev_avail() + held;
+        size_t avail = free_now > 0 ? (size_t)free_now : 0;
         size_t room = avail / 10 * 8;          /* a fifth for scratch, frames and the rest */
         if (need <= room) return 1;
         rows = (long)(room / ((size_t)nl * row_bytes));
@@ -261,7 +263,7 @@ static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t r
 }
 static int vkc_kv_plan(VkcKvSplit *ks, const char *engine, int nl, size_t row_bytes, int cap, int chunk, int selects,
                        size_t held) {
-    return vkc_kv_plan_need(ks, engine, nl, row_bytes, cap, chunk, selects, held, 0);
+    return vkc_kv_plan_need(ks, engine, nl, row_bytes, cap, chunk, selects, (long long)held, 0);
 }
 
 /* A slot for a block of layer li: a free one, else the oldest block behind the window

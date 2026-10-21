@@ -48,6 +48,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   16384 positions past that size instead of doubling: at 65536 positions the
   doubled mirrors left up to 0.4 GiB unused on V4.1 Flash, in device memory a
   prompt chunk's scratch also wanted.
+- deepseek_v41: with the driver's budget (VK_EXT_memory_budget) the chain keeps
+  its KV mirrors whole only while they fit the free memory beside the index
+  keys, a 256-row chunk's device scratch, the tier's streaming slots still to
+  be made and a spare (512 MiB, a quarter of a smaller budget); each prompt's
+  chunk rows come from the free memory then, and a refused scratch retries
+  with a quarter of the rows. Lines: `KV mirrors for N positions: ...`, `a
+  chunk at N positions: ...` (when rows are cut), `device memory at N
+  positions: ...` after each prompt.
 
 ## [2.0.0] - 2026-10-06
 
