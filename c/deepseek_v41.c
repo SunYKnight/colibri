@@ -3942,6 +3942,38 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
 
 /* -------------------------------------------------------------- forward ---- */
 
+/* One mix row's dot with the stream. Every hc_mixes call takes this path whatever the
+ * batch, the nesting or the thread count, so a row's bits never depend on what it was
+ * batched with: serve_mux_check.py holds each request to its bits when served alone.
+ * Four accumulators, and the tail through a masked load, all of it intrinsics: two
+ * plain C loops can compile to different roundings (one contracted to FMA, the other
+ * not), and a row that took one in a batch and the other alone would then differ. */
+static float hc_mix_dot(const float *w, const float *x, int flat) {
+#if defined(__AVX2__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= flat; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),      _mm256_loadu_ps(x + i),      a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),  _mm256_loadu_ps(x + i + 8),  a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16), _mm256_loadu_ps(x + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24), _mm256_loadu_ps(x + i + 24), a3);
+    }
+    for (; i + 8 <= flat; i += 8)
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
+    if (i < flat) {
+        __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(flat - i), lanes);
+        a1 = _mm256_fmadd_ps(_mm256_maskload_ps(w + i, mask), _mm256_maskload_ps(x + i, mask), a1);
+    }
+    return hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < flat; i++) sum += w[i] * x[i];
+    return sum;
+#endif
+}
+
 /* The mix coefficients a sublayer computes are used by the NEXT one (model.py
  * Block.forward): attention collapses with what the previous block's FFN produced,
  * the FFN with what this attention produced. Keeping `pre` out of coli_hc_pre is
@@ -3954,16 +3986,81 @@ static void hc_mixes(Model *m, const float *hc_fn, const float *scale, const flo
     for (int i = 0; i < flat; i++) square += (double)stream[i] * stream[i];
     float inverse = 1.0f / sqrtf((float)(square / flat) + c->norm_eps);
     float *mixes = xmalloc((size_t)mix * sizeof(float), "hc mixes");
-    #pragma omp parallel for schedule(static)
-    for (int row = 0; row < mix; row++) {
-        const float *w = hc_fn + (size_t)row * flat;
-        float sum = 0.0f;
-        for (int i = 0; i < flat; i++) sum += w[i] * stream[i];
-        mixes[row] = sum * inverse;
+    int nested = 0;
+#ifdef _OPENMP
+    nested = omp_in_parallel();
+#endif
+    /* a prompt's rows already run in parallel (hc_rows): a region here would only
+     * build a one-thread team per row */
+    if (nested) {
+        for (int row = 0; row < mix; row++)
+            mixes[row] = hc_mix_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int row = 0; row < mix; row++)
+            mixes[row] = hc_mix_dot(hc_fn + (size_t)row * flat, stream, flat) * inverse;
     }
     if (coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base, hc, c->hc_iters, c->hc_eps) != 0) {
         fprintf(stderr, "[hc] sinkhorn refused its arguments\n"); exit(1); }
     free(mixes);
+}
+
+/* One position into a sublayer. With `branch`, the previous sublayer's output first
+ * joins the stream (coli_hc_post from `from` into `stream`) and that sublayer's `pre`
+ * becomes this collapse's mix; then this sublayer's mixes, and the stream collapsed by
+ * `mix` and normalized into `out`. Done per row, the stream the post writes is still
+ * in cache when the mixes and the collapse read it. */
+static void hc_row(Model *m, const float *branch, const float *from, float *stream, float *mix,
+                   const WF *fn, const WF *scale, const WF *base, const WF *norm,
+                   float *pre, float *post, float *comb, float *out) {
+    Cfg *c = &m->c;
+    int hc = c->hc_mult, dim = c->dim;
+    if (branch) {
+        coli_hc_post(stream, branch, from, post, comb, hc, dim);
+        memcpy(mix, pre, (size_t)hc * sizeof(float));
+    }
+    hc_mixes(m, fn->w, scale->w, base->w, stream, pre, post, comb);
+    for (int i = 0; i < dim; i++) {
+        float sum = 0.0f;
+        for (int copy = 0; copy < hc; copy++) sum += mix[copy] * stream[(size_t)copy * dim + i];
+        out[i] = sum;
+    }
+    rms_into(out, out, norm->w, dim, c->norm_eps);
+}
+
+/* hc_row for n positions, in parallel. One row stays outside any region: libgomp
+ * builds a fresh team for a region nested in even an inactive one, and decode would
+ * pay that for every parallel loop the row runs. */
+static void hc_rows(Model *m, int n, const float *branch, const float *from, float *h, float *pre_mix,
+                    const WF *fn, const WF *scale, const WF *base, const WF *norm,
+                    float *pre, float *post, float *comb, float *out) {
+    int hc = m->c.hc_mult, dim = m->c.dim;
+    if (n == 1) {
+        hc_row(m, branch, from, h, pre_mix, fn, scale, base, norm, pre, post, comb, out);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < n; t++)
+            hc_row(m, branch ? branch + (size_t)t * dim : NULL, from ? from + (size_t)t * hc * dim : NULL,
+                   h + (size_t)t * hc * dim, pre_mix + (size_t)t * hc, fn, scale, base, norm,
+                   pre + (size_t)t * hc, post + (size_t)t * hc, comb + (size_t)t * hc * hc,
+                   out + (size_t)t * dim);
+    }
+}
+
+/* Leaving the FFN: every position's coli_hc_post into `h` from `residual`, and its
+ * `pre` kept as the next block's collapse mix, under hc_rows' one-row rule. */
+static void hc_post_rows(Model *m, int n, float *h, const float *branch, const float *residual,
+                         const float *pre, const float *post, const float *comb, float *pre_mix) {
+    int hc = m->c.hc_mult, dim = m->c.dim;
+    if (n == 1) {
+        coli_hc_post(h, branch, residual, post, comb, hc, dim);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < n; t++)
+            coli_hc_post(h + (size_t)t * hc * dim, branch + (size_t)t * dim, residual + (size_t)t * hc * dim,
+                         post + (size_t)t * hc, comb + (size_t)t * hc * hc, hc, dim);
+    }
+    memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
 }
 
 /* Run one chunk: the whole prompt on the first call, one token per call after.
@@ -4507,47 +4604,22 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
 
         trace("stream", layer, h + (size_t)trace_row * hc * dim, hc * dim);
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++)
-                    sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->attn_norm.w, dim, c->norm_eps);
-        }
+        /* the stream moves to `residual`, where the attention's post reads it; swapping
+         * the buffers instead of copying saves a pass over a prompt's streams */
+        float *swap = residual; residual = h; h = swap;
+        hc_rows(m, n, NULL, NULL, residual, pre_mix, &l->hc_attn_fn, &l->hc_attn_scale, &l->hc_attn_base,
+                &l->attn_norm, pre, post, comb, branch_in);
         trace("attn_in", layer, branch_in + (size_t)trace_row * dim, dim);
         trace("attn_pre", layer, pre + (size_t)trace_row * hc, hc);
         trace("attn_post", layer, post + (size_t)trace_row * hc, hc);
         trace("attn_comb", layer, comb + (size_t)trace_row * hc * hc, hc * hc);
         attention_run(m, layer, branch_in, n, start_pos, branch_out);
         trace("attn_out", layer, branch_out + (size_t)trace_row * dim, dim);
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        /* the attention's own `pre` collapses the FFN input */
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
-
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++)
-                    sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
-        }
+        /* the attention's output joins the stream in `h`, and its own `pre` collapses
+         * the FFN input; then the stream moves to `residual` for the FFN's post */
+        hc_rows(m, n, branch_out, residual, h, pre_mix, &l->hc_ffn_fn, &l->hc_ffn_scale, &l->hc_ffn_base,
+                &l->ffn_norm, pre, post, comb, branch_in);
+        swap = residual; residual = h; h = swap;
         /* Every position's FFN input is ready before any expert is read, which is
          * what lets the block share both the reads and the matmuls. */
         moe_run(m, layer, branch_in, n, branch_out);
@@ -4555,11 +4627,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
+        hc_post_rows(m, n, h, branch_out, residual, pre, post, comb, pre_mix);   /* pre_mix: the next block's */
     }
 
     /* the last block's FFN mix collapses the stream one final time */
@@ -4712,47 +4780,19 @@ static void forward_rows(Model *m, const int *slots, const int *ids, int n, floa
         Layer *l = &m->L[layer];
         if (l->engram_index >= 0)
             for (int t = 0; t < n; t++) { v41_mux_bind(m, slots[t]); engram_run(m, layer, h + (size_t)t * hc * dim, 1, pos[t]); }
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++) sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->attn_norm.w, dim, c->norm_eps);
-        }
+        /* forward_full's hc steps, so a row has the bits it has there */
+        float *swap = residual; residual = h; h = swap;
+        hc_rows(m, n, NULL, NULL, residual, pre_mix, &l->hc_attn_fn, &l->hc_attn_scale, &l->hc_attn_base,
+                &l->attn_norm, pre, post, comb, branch_in);
         for (int t = 0; t < n; t++) {
             v41_mux_bind(m, slots[t]);
             attention_run(m, layer, branch_in + (size_t)t * dim, 1, pos[t], branch_out + (size_t)t * dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
-        for (int t = 0; t < n; t++) {
-            hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
-                     h + (size_t)t * hc * dim, pre + (size_t)t * hc,
-                     post + (size_t)t * hc, comb + (size_t)t * hc * hc);
-            const float *mix = pre_mix + (size_t)t * hc;
-            for (int i = 0; i < dim; i++) {
-                float sum = 0.0f;
-                for (int copy = 0; copy < hc; copy++) sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-                collapsed[i] = sum;
-            }
-            rms_into(branch_in + (size_t)t * dim, collapsed, l->ffn_norm.w, dim, c->norm_eps);
-        }
+        hc_rows(m, n, branch_out, residual, h, pre_mix, &l->hc_ffn_fn, &l->hc_ffn_scale, &l->hc_ffn_base,
+                &l->ffn_norm, pre, post, comb, branch_in);
+        swap = residual; residual = h; h = swap;
         moe_run(m, layer, branch_in, n, branch_out);
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
-        memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
+        hc_post_rows(m, n, h, branch_out, residual, pre, post, comb, pre_mix);
     }
     for (int t = 0; t < n; t++) {
         const float *mix = pre_mix + (size_t)t * hc;

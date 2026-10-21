@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- DeepSeek V4.1, CPU prefill: the hyper-connection steps run a prompt's rows
+  in parallel, each row's post, mixes and collapse back to back while its
+  stream is in cache, and a mix row's dot in vector lanes. Every forward (a
+  prompt, a DSpark verify, a decode step, the multiplexed rows of
+  `KV_SLOTS`) takes the same arithmetic for a row, so a row's bits do not
+  depend on its batch (`tests/serve_mux_check.py`).
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where
