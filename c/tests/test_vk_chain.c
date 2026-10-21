@@ -7,9 +7,9 @@
  *   matmul   GEMV (chain_gemv.comp's vectorized one and qmatmul.comp's) and tiled
  *            GEMM, int8 rows, int4-g64, f32, bf16, offsets the device can bind and
  *            offsets it cannot (through the frame's temporaries); fp8 e4m3 (DeepSeek
- *            V4.1's dense weights) on chain_gemv.comp at the model's shapes, every
- *            code against quant.h's E4M3_LUT, a verify's rows each with a one-row
- *            call's bits
+ *            V4.1's dense weights) on chain_gemv.comp and chain_hgemv.comp's rows at
+ *            the model's shapes, every code against quant.h's E4M3_LUT, a verify's
+ *            rows each with a one-row call's bits
  *   norm     zero-centred, plain, no weight, L2; heads with a gate between them, a
  *            weight slice per stream, in place
  *   rope     rotate-half from a host table, heads at a stride
@@ -2996,10 +2996,69 @@ static void test_fp8_gemv(int O, int I) {
     vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(ref);
 }
+/* chain_hgemv.comp's fp8 rows (mode 2): H heads of n rows hstride apart from hoff, x on
+ * quads inside wider rows, a gate or none; S = 1..4 against the sums in double within
+ * 2e-5 of the largest |y|, S = 4's rows each with a one-row call's bits, mode 0
+ * (COLI_VK_CHAIN_HGEMV_FP8=0) against the same sums */
+static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate) {
+    int gs = 32, ng = (I + gs - 1) / gs, SM = 4, O = (H - 1) * hstride + hoff + n + 1;
+    int xoff = 4, xseg = I + 4, xrow = H * xseg + 8, yseg = n + 3, yrow = H * yseg + 1;
+    size_t ny = (size_t)SM * yrow;
+    uint8_t *q = malloc((size_t)O * I);
+    float *sc = malloc((size_t)O * ng * sizeof *sc), *x = fvec(xoff + (size_t)SM * xrow, 1.f);
+    float *g = fvec((size_t)SM * H * n, 2.f);
+    float *ref = calloc(ny, sizeof *ref);
+    fp8_fill(q, (size_t)O * I, sc, (size_t)O * ng);
+    for (int s = 0; s < SM; s++) for (int h = 0; h < H; h++) for (int o = 0; o < n; o++) {
+        int row = h * hstride + hoff + o;
+        const float *xs = x + xoff + (size_t)s * xrow + (size_t)h * xseg;
+        double a = 0;
+        for (int i = 0; i < I; i++)
+            a += (double)xs[i] * E4M3_LUT[q[(size_t)row * I + i]] * sc[(size_t)row * ng + i / gs];
+        ref[(size_t)s * yrow + h * yseg + o] = gate ? (float)a * sigm(g[(size_t)s * H * n + h * n + o]) : (float)a;
+    }
+    ColiVkTensor *t = NULL;
+    if (!coli_vk_tensor_ensure(&t, q, sc, 12, I, O, gs)) {
+        CHECK(0, "fp8 hgemv: upload"); free(q); free(sc); free(x); free(g); free(ref); return; }
+    VkcBuf *xb = up(x, xoff + (size_t)SM * xrow), *gb = up(g, (size_t)SM * H * n);
+    VkcBuf *ya = vkc_buf(ny * 4, VKC_DOWN), *y1 = vkc_buf(ny * 4, VKC_DOWN);
+    VkcHgemv p = {0, SM, H, n, hstride, hoff, xoff, xrow, xseg, 0, yrow, yseg, 0, H * n, gate};
+    unsigned long long fast = 0;
+    double emax = 0;
+    for (int S = 1; S <= SM; S++) {
+        VkcHgemv ps = p; ps.S = S;
+        VkcStats s0, s1; vkc_stats(&s0);
+        int ok = vkc_begin() && vkc_zero(ya, 0, ny) && vkc_mla_hgemv(t, xb, ya, gb, &ps) && vkc_submit(1);
+        vkc_stats(&s1); fast += s1.fp8_gemvs - s0.fp8_gemvs;
+        double e = relerr(vkc_ptr(ya), ref, (size_t)S * yrow, 0);
+        if (e > emax) emax = e;
+        CHECK(ok && e < 2e-5, "fp8 hgemv H %d n %d I %d S %d: ok %d err %.2e", H, n, I, S, ok, e);
+    }
+    int ok = vkc_begin() && vkc_zero(y1, 0, ny);
+    for (int r = 0; r < SM; r++) {
+        VkcHgemv p1 = p; p1.S = 1; p1.x_off = xoff + r * xrow; p1.y_off = r * yrow; p1.g_off = r * H * n;
+        ok = ok && vkc_mla_hgemv(t, xb, y1, gb, &p1);
+    }
+    ok = ok && vkc_submit(1);
+    CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4),
+          "fp8 hgemv H %d n %d I %d: a row's bits depend on the rows beside it", H, n, I);
+    CHECK(fast == (unsigned long long)SM, "fp8 hgemv H %d n %d I %d: %llu of %d calls on mode 2", H, n, I, fast, SM);
+    setenv("COLI_VK_CHAIN_HGEMV_FP8", "0", 1);
+    VkcStats s0, s1; vkc_stats(&s0);
+    ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
+    vkc_stats(&s1);
+    unsetenv("COLI_VK_CHAIN_HGEMV_FP8");
+    double e0 = relerr(vkc_ptr(y1), ref, ny, 0);
+    CHECK(ok && e0 < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
+          "fp8 hgemv H %d n %d I %d, COLI_VK_CHAIN_HGEMV_FP8=0: ok %d err %.2e", H, n, I, ok, e0);
+    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0\n", H, n, I, emax, e0);
+    vkc_free(xb); vkc_free(gb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
+    free(q); free(sc); free(x); free(g); free(ref);
+}
 /* Every e4m3 code through each fp8 path: row o holds code o at column o % 32 (every
  * byte of a 16-byte step) among zeros, x all ones, scales 1, so y[o] is the decoded
  * code: E4M3_LUT's value for the finite codes (zero's sign aside), NaN for 0x7F/0xFF.
- * chain_gemv.comp and qmatmul.comp. */
+ * chain_gemv.comp, qmatmul.comp, chain_hgemv.comp modes 2 and 0. */
 static void test_fp8_codes(void) {
     int O = 256, I = 32;
     uint8_t *q = calloc((size_t)O * I, 1);
@@ -3009,13 +3068,16 @@ static void test_fp8_codes(void) {
     ColiVkTensor *t = NULL;
     if (!coli_vk_tensor_ensure(&t, q, sc, 12, I, O, 32)) { CHECK(0, "fp8 codes: upload"); free(q); free(sc); return; }
     VkcBuf *xb = up(x, I), *yb = vkc_buf((size_t)O * 4, VKC_DOWN);
-    static const char *const name[2] = {"chain_gemv", "qmatmul"};
-    for (int k = 0; k < 2; k++) {
-        if (k) setenv("COLI_VK_CHAIN_GEMV_FP8", "0", 1);
+    static const char *const name[4] = {"chain_gemv", "qmatmul", "chain_hgemv mode 2", "chain_hgemv mode 0"};
+    for (int k = 0; k < 4; k++) {
+        const char *knob = k < 2 ? "COLI_VK_CHAIN_GEMV_FP8" : "COLI_VK_CHAIN_HGEMV_FP8";
+        if (k & 1) setenv(knob, "0", 1);
+        VkcHgemv p = {0, 1, 1, O, O, 0, 0, I, I, 0, O, O, 0, 0, 0};
         VkcStats s0, s1; vkc_stats(&s0);
-        int ok = vkc_begin() && vkc_matmul(t, xb, 0, yb, 0, 1) && vkc_submit(1);
+        int ok = vkc_begin() && (k < 2 ? vkc_matmul(t, xb, 0, yb, 0, 1) : vkc_mla_hgemv(t, xb, yb, NULL, &p)) &&
+                 vkc_submit(1);
         vkc_stats(&s1);
-        unsetenv("COLI_VK_CHAIN_GEMV_FP8");
+        unsetenv(knob);
         const float *y = vkc_ptr(yb);
         int wrong = 0, first = -1;
         for (int o = 0; o < O; o++) {
@@ -3028,7 +3090,7 @@ static void test_fp8_codes(void) {
               "fp8 codes on %s: ok %d, %d codes wrong (first 0x%02x), %llu fp8 GEMVs", name[k], ok, wrong, first & 0xff,
               s1.fp8_gemvs - s0.fp8_gemvs);
     }
-    printf("  fp8 codes: all 256 as E4M3_LUT on chain_gemv and qmatmul\n");
+    printf("  fp8 codes: all 256 as E4M3_LUT on chain_gemv, qmatmul, chain_hgemv modes 2 and 0\n");
     vkc_free(xb); vkc_free(yb); coli_vk_tensor_free(t);
     free(q); free(sc);
 }
@@ -3971,7 +4033,6 @@ int main(int argc, char **argv) {
         test_verify_rows(12, 2048, 300); test_verify_rows(12, 20480, 40); test_verify_rows(12, 4096, 24);
         int fs[6][2] = {{32768, 1280}, {5120, 8192}, {1280, 5120}, {24, 20480}, {1000, 4096}, {37, 1040}};
         for (int k = 0; k < 6; k++) test_fp8_gemv(fs[k][0], fs[k][1]);
-        test_fp8_codes();
         rng = keep;
         printf("fp8 gemv done\n");
     }
@@ -4088,6 +4149,14 @@ int main(int argc, char **argv) {
     else {
         int hf[9] = {1, 2, 4, 5, 7, 10, 11, 12, 13};
         for (int k = 0; k < 9; k++) if (hf[k] != 7) { test_hgemv(hf[k], 0); test_hgemv(hf[k], 1); }
+        {   /* fp8 rows on chain_hgemv mode 2: wo_a (8 groups x 1024 rows x 4096), gated heads
+             * apart in the tensor, a partial scale group with an odd number of steps */
+            unsigned keep = rng;
+            test_fp8_hgemv(8, 1024, 4096, 1024, 0, 0); test_fp8_hgemv(3, 70, 256, 79, 5, 1);
+            test_fp8_hgemv(2, 33, 1040, 40, 3, 0);
+            test_fp8_codes();
+            rng = keep;
+        }
         test_mla_rows();
         printf("mla ops done\n");
         /* H Q R V K q_lora D S pos kv_start style split list gate fq fkv fo */

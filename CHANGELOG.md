@@ -23,9 +23,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - Vulkan chain: fp8 e4m3 decode matrices (fmt 12, DeepSeek V4.1/V4's dense
   weights) run on `chain_gemv.comp` (16 bytes a lane, an exact bit-operation
   e4m3 decode, a verify's rows sharing each weight load) instead of
-  `qmatmul.comp`'s word-a-lane `ldexp` GEMV, which on an RX 6900 XT read them
-  at 80-100 GB/s, about 75 ms of a DeepSeek V4.1 decode token.
-  `COLI_VK_CHAIN_GEMV_FP8=0` keeps `qmatmul.comp`.
+  `qmatmul.comp`'s word-a-lane `ldexp` GEMV, and `vkc_mla_hgemv`'s fp8 rows
+  (`wo_a`) on `chain_hgemv.comp` mode 2 (x staged once a workgroup, 16 bytes a
+  lane) instead of a byte a lane. On an RX 6900 XT the fp8 GEMVs had taken
+  about 75 ms and `wo_a` 17 ms of a DeepSeek V4.1 decode token.
+  `COLI_VK_CHAIN_GEMV_FP8=0` and `COLI_VK_CHAIN_HGEMV_FP8=0` keep the old shaders.
 
 ## [2.0.0] - 2026-10-06
 

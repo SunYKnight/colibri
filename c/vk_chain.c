@@ -146,6 +146,7 @@ typedef struct {
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
+    VkPipeline hgemv4; int hgemv4_xs;   /* chain_hgemv.comp mode 2 (fp8 rows), its x staging in vec4s */
     /* chain_attn_flash.comp: the attention core on the matrix units for prompt chunks,
      * one pipeline per (head dim, query heads per kv head) */
     VkShaderModule mod_fa; VkPipeline fa[VKC_FA_MAX]; int fa_hd[VKC_FA_MAX], fa_gq[VKC_FA_MAX], nfa;
@@ -619,6 +620,18 @@ int vkc_init(void) {
         if (f && (KC.mmod[i] = load_module(KC.core.spv_path, mla_file[i]))) KC.mpipe[i] = make_pipe(KC.mmod[i], NULL);
     }
     KC.mla_ok = KC.mpipe[PM_MLA] && KC.mpipe[PM_HGEMV] && KC.mpipe[PM_DSA];
+    /* vkc_mla_hgemv's fp8 rows (chain_hgemv.comp mode 2), x staged in up to 4 Ki floats
+     * beside mode 1's 1 Ki */
+    if (KC.mpipe[PM_HGEMV]) {
+        int xs = ((int)kc_shared_limit() - 4096) / 16;
+        if (xs > 1024) xs = 1024;
+        if (xs >= 256) {
+            int32_t v = xs;
+            VkSpecializationMapEntry me = {0, 0, 4};
+            VkSpecializationInfo si = {1, &me, 4, &v};
+            if ((KC.hgemv4 = make_pipe(KC.mmod[PM_HGEMV], &si))) KC.hgemv4_xs = xs;
+        }
+    }
     /* the attention core on the matrix units (vkc_attn_flash_rows): cooperative matrices at
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
@@ -1861,10 +1874,26 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
     if ((f == 4 || f == 7 || f == 12 || f == 13) && ti.gs < 1) return 0;
     if ((int64_t)(p->H - 1) * p->hstride + p->hoff + p->n > (int64_t)ti.O) return 0;   /* the rows exist */
     struct { int mode, fmt, I, rowWords, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
-             g_off, g_row, has_gate; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n, p->hstride, p->hoff,
-             p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
+             g_off, g_row, has_gate, rpw, lpr; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n,
+             p->hstride, p->hoff, p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row,
+             gate && p->has_gate, 64, 4};
     VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1), B(pc.has_gate ? gate : NULL, 0)};
     if (p->trans) return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1);
+    /* fp8 rows on mode 2 unless COLI_VK_CHAIN_HGEMV_FP8=0: lanes a row by the row's length
+     * alone, as chain_gemv's, so a verify's rows get a decode step's bits; rows a workgroup
+     * to spread its x staging while enough of them fill the device */
+    const char *e8 = f == 12 ? getenv("COLI_VK_CHAIN_HGEMV_FP8") : NULL;
+    while (pc.lpr < 64 && pc.lpr * 16 < ti.rowWords / 4) pc.lpr *= 2;
+    while (pc.rpw > 16 && (int64_t)p->H * ((p->n + pc.rpw - 1) / pc.rpw) < 512) pc.rpw /= 2;
+    if (f == 12 && KC.hgemv4 && !(e8 && *e8 == '0') && ti.gs >= 16 && !(ti.gs & (ti.gs - 1)) &&
+        ti.rowWords % 4 == 0 && ti.I % 4 == 0 && ti.I <= 4 * KC.hgemv4_xs && p->x_off % 4 == 0 &&
+        p->x_row % 4 == 0 && p->x_seg % 4 == 0 && (p->n + pc.rpw - 1) / pc.rpw <= 65535) {
+        pc.mode = 2;
+        int ok = record(KC.hgemv4, bd, 5, &pc, sizeof pc, (uint32_t)((p->n + pc.rpw - 1) / pc.rpw), (uint32_t)p->S,
+                        (uint32_t)p->H);
+        KC.st.fp8_gemvs += ok;
+        return ok;
+    }
     /* rows: a subgroup each, grid-stride (at least four subgroups a workgroup) */
     int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;
     if (wg > 4096) wg = 4096;
@@ -3149,6 +3178,7 @@ void vkc_shutdown(void) {
     for (int i = 0; i < KC.nkdarec; i++) vkDestroyPipeline(KC.dev, KC.kdarec[i], NULL);
     for (int i = 0; i < KC.nkdar; i++) if (KC.kdar[i]) vkDestroyPipeline(KC.dev, KC.kdar[i], NULL);
     if (KC.mod_kdar) vkDestroyShaderModule(KC.dev, KC.mod_kdar, NULL);
+    if (KC.hgemv4) vkDestroyPipeline(KC.dev, KC.hgemv4, NULL);
     for (int i = 0; i < PM_N; i++) {
         if (KC.mpipe[i]) vkDestroyPipeline(KC.dev, KC.mpipe[i], NULL);
         if (KC.mmod[i]) vkDestroyShaderModule(KC.dev, KC.mmod[i], NULL);

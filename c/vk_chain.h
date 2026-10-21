@@ -262,7 +262,11 @@ int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p);
  * trans 0: y[s][h][o] = W[row o] . x[s][h][0..I), o < n (has_gate: times
  *          sigmoid(gate[g_off + s*g_row + h*n + o]));
  * trans 1: y[s][h][i] = sum_d W[row d][i] * x[s][h][d], d < n, i < I.
- * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg. */
+ * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg.
+ * fp8 rows (fmt 12, trans 0) take chain_hgemv.comp's mode 2 where its scale groups are a
+ * power of two from 16, x's offsets, strides and I are multiples of 4 and I fits its
+ * staging (4096 floats where shared memory allows): a row's lanes follow I alone, so its
+ * sums never depend on S (COLI_VK_CHAIN_HGEMV_FP8=0: mode 0). */
 typedef struct { int trans, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg, g_off, g_row, has_gate; } VkcHgemv;
 int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p);
 /* chain_dsa.comp mode 0: row s (position pos_base + s) scores its pos_base+s+1 positions
@@ -847,7 +851,7 @@ typedef struct {
     unsigned long long copy_grids;     /* region lists copied by one dispatch (chain_copy2d, vkc_copy_regions) */
     unsigned long long grp_coop;       /* grouped expert GEMMs on the matrix units (qmatmul_grp_qc, qmatmul_grp*_bdc) */
     unsigned long long gemv_xg;        /* decode GEMVs whose row is past the staging: x from its buffer (chain_gemv.comp XG) */
-    unsigned long long fp8_gemvs;      /* fp8 decode GEMVs through chain_gemv.comp */
+    unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long attn_dec;       /* decode attentions split over their positions' blocks (chain_attn_dec.comp) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
 } VkcStats;
