@@ -56,6 +56,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   with a quarter of the rows. Lines: `KV mirrors for N positions: ...`, `a
   chunk at N positions: ...` (when rows are cut), `device memory at N
   positions: ...` after each prompt.
+- deepseek_v41: on a discrete GPU the head's device copy goes up after a prompt
+  only into free device memory with 256 MiB to spare (past the driver's budget
+  it, or what it displaced, is read over PCIe), and ahead of the resident
+  experts the tier's streaming slots were lent to: the lending is taken back
+  (`vkt_stream_unlend`) when the lent room not yet filled does not fit beside it.
 
 ## [2.0.0] - 2026-10-06
 

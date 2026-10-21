@@ -34,6 +34,7 @@ int  cut_step_rows(int S, int block);
 int  cut_stream_prefetch(int layer, int S);
 void cut_stream_lend(void);
 size_t cut_stream_room(void);
+void cut_stream_unlend(void);
 int  cut_devices(void);
 int  cut_layers(void);
 int  cut_ram_first(int layer, int eid);
@@ -84,6 +85,7 @@ static inline int  cut_step_rows(int S,int b){return S<b?S:b;}
 static inline int  cut_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
 static inline void cut_stream_lend(void){}
 static inline size_t cut_stream_room(void){return 0;}
+static inline void cut_stream_unlend(void){}
 static inline int  cut_devices(void){return 0;}
 static inline int  cut_layers(void){return 0;}
 static inline int  cut_ram_first(int l,int e){(void)l;(void)e;return 0;}

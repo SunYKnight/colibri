@@ -1016,6 +1016,17 @@ static int v41c_head(Model *m, const float *x, int rows, float *logits) {
         v41_dho_host(m->head.w);
         double hb = (double)m->head.O * m->head.I * 2, u0 = 0, b0 = 0, u1 = 0, b1 = 0;
         int check = v41c_head_checked(m) && coli_vk_mem_budget(&u0, &b0);
+        /* Only into free memory and 256 MiB: past the driver's budget the copy, or what it
+         * displaced, is read over PCIe (the CPU keeps the head until the next prompt). The head
+         * comes before the residents the tier's slots were lent to (it is read whole every
+         * decode step, 0.1 s a token on the CPU): when the lent room they have not filled yet
+         * does not fit beside it, the lending is taken back. */
+        double fu = 0, fb = 0;
+        if (hb >= 256e6 && !coli_vk_device_shares_ram() && coli_vk_mem_budget(&fu, &fb)) {
+            double fr = (fb - fu) * 1e9, keep = hb + (double)((size_t)256 << 20);
+            if (fr < keep + (double)vkt_stream_room()) vkt_stream_unlend();
+            if (fr < keep) { e->refused = 1; return 0; }
+        }
         e->refused = !coli_vk_tensor_ensure(&e->t, m->head.w, NULL, 11, m->head.I, m->head.O, 0);
         if (e->refused) return 0;
         g_v41c_head_ups++;

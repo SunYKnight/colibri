@@ -1088,6 +1088,9 @@ void vkt_stream_lend(void) {
     T.st_lent = T.st_n; T.st_n = 0; T.lends++;
     T.dmax[0] += T.st_lent; T.max_resident += T.st_lent;
 }
+void vkt_stream_unlend(void) {
+    if (T.on && T.st_lent && !T.inflight) st_reclaim();
+}
 /* Lent, the residents that took the slots' room hold its memory already (the driver counts
  * it as used), and the next streaming step evicts them and makes the slots in their place:
  * only the room they left empty is still to come. */

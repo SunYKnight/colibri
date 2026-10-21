@@ -301,6 +301,10 @@ void vkt_stream_lend(void);
  * the room the residents they were lent to hold already): free device memory seen before a
  * prompt is not all free for it. 0 when they are there. */
 size_t vkt_stream_room(void);
+/* The lending taken back (the residents it let in go again, the coldest first) while the
+ * slots stay unmade until the next streaming step: the engine wants that room for itself
+ * (deepseek_v41's head). Nothing in flight. */
+void vkt_stream_unlend(void);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -411,6 +415,7 @@ static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
 static inline void vkt_stream_lend(void){}
 static inline size_t vkt_stream_room(void){return 0;}
+static inline void vkt_stream_unlend(void){}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}
