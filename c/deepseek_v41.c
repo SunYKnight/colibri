@@ -1485,6 +1485,9 @@ typedef struct {
      * speculative step keeps only the prefix that verified, and the next draft has to
      * seed the stages with exactly the positions that were committed */
     int last_start, last_rows;
+    /* where the last chunk of a cold prompt in V41_PREFILL_CHUNK forwards began (0:
+     * none): the first decode step after it declines to draft, as after one forward */
+    int cold_tail;
     /* Whether THIS forward's rows may be rolled back, i.e. whether it is the
      * speculative verify batch. The per-layer undo buffers (ring_save,
      * cstate_save_*) are sized for one draft block and nothing else, because
@@ -4511,7 +4514,7 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
      * a cold conversation starts drafting; a resumed one starts immediately,
      * which costs a draft round's reads and can only change the acceptance
      * rate, never a token -- every draft is verified before it is emitted. */
-    if (start_pos == 0) { free(main_x); free(scratch); return 0; }
+    if (start_pos == 0 || start_pos == m->cold_tail) { free(main_x); free(scratch); return 0; }
 
     float *h = xmalloc((size_t)block * hc * dim * sizeof(float), "spec streams");
     for (int i = 0; i < block; i++) {
@@ -4661,6 +4664,38 @@ static void forward_with_image(Model *m, const int *ids, int n, float *logits,
                                const float *image_rows, int image_at, int image_h, int image_w,
                                const uint8_t *image_mask) {
     forward_full(m, ids, n, logits, 0, image_rows, image_at, image_h, image_w, image_mask, 0);
+}
+
+/* V41_PREFILL_CHUNK: positions per forward of a text prefill (default 8192). One
+ * forward over the whole prompt holds scratch linear in its length beside the caches
+ * (the streams alone are 160 KB a position at the release's 4 x 5120, twice). A chunk
+ * after the first is a resumed prefill, which computes what the cold one computes
+ * (tests/test_dsv41_prefix_serve.py). */
+static int v41_prefill_chunk(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_PREFILL_CHUNK");
+        n = e ? atoi(e) : 8192;
+        if (n < 2) n = 2;
+    }
+    return n;
+}
+
+/* A text prompt in V41_PREFILL_CHUNK forwards. The DSpark stages are seeded from every
+ * prompt position, and a forward's draft input holds only its own rows: each chunk but
+ * the last seeds them here, the caller seeds the last from last_start/last_rows as it
+ * does after one forward. No chunk is a single row: a one-row forward reads the index
+ * keys a decode step reads, not the prefill's. */
+static void forward_chunked(Model *m, const int *ids, int n, float *logits) {
+    int step = v41_prefill_chunk(), cold = m->pos == 0, at = 0;
+    while (at < n) {
+        int rows = n - at < step ? n - at : step;
+        if (n - at - rows == 1) rows++;
+        forward(m, ids + at, rows, logits);
+        at += rows;
+        if (m->spec.active && at < n) spec_step(m, 0, m->last_start, m->last_rows, NULL, NULL);
+    }
+    m->cold_tail = cold ? m->last_start : 0;
 }
 
 /* Several positions past the prompt, with one row of logits each: what a speculative
@@ -5042,6 +5077,7 @@ static void model_reset(Model *m) {
     m->shared_topk_rows = m->shared_topk_width = 0;
     m->pos = 0;
     m->kv_hw = 0;
+    m->cold_tail = 0;
 #ifdef COLI_VULKAN
     v41c_reset(m);   /* nothing on the device describes the new sequence */
 #endif
@@ -5511,9 +5547,11 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
             echoed = 1;
         }
     }
-    if (!echoed)
-    forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
-                       image_at, image_h, image_w, image_mask);
+    if (!echoed && !aligned && !image_mask)
+        forward_chunked(m, ids + reuse, n_prompt - reuse, logits);
+    else if (!echoed)
+        forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
+                           image_at, image_h, image_w, image_mask);
     free(aligned); free(image_mask);
     if (cmd->pin) {
         coli_pin_pool_init(&g_pins, c->vocab);
@@ -6409,7 +6447,7 @@ int main(int argc, char **argv) {
 
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
     double prefill_started = now_s();
-    forward(&m, prompt, n_prompt, logits);
+    forward_chunked(&m, prompt, n_prompt, logits);
     if (m.spec.active) spec_step(&m, 0, m.last_start, m.last_rows, NULL, NULL);
     double prefill = now_s() - prefill_started;
 

@@ -1393,15 +1393,23 @@ jobs:
       - name: "A prompt longer than one block, so the block boundary is crossed"
         run: |
           cd c
-          # Attention projects a block of positions at a time and the MoE routes one,
-          # both capped at 32. The default fixture's prompt is eight tokens and never
-          # reaches that cap, so a forty-token one is built as well: it crosses the
-          # boundary in both, and has to stay token-exact anyway.
+          # Attention projects a block of positions at a time (32) and the CPU MoE
+          # routes one (V41_MOE_ROWS, 1024). The default fixture's prompt is eight
+          # tokens and never reaches either, so a forty-token one is built as well: it
+          # crosses the attention block, the MoE chunk at V41_MOE_ROWS=7 and, at
+          # V41_PREFILL_CHUNK=16, three prefill forwards (the later ones resumed,
+          # with the DSpark stages seeded after each), and has to stay token-exact.
           python3 tools/make_dsv41_tiny.py --out dsv41_long --emit-ref dsv41_long/ref.json \
             --prompt-len 40 --max-new 6
           for cap in 2 8; do
             echo "::group::long prompt, cap=$cap"
             SNAP=dsv41_long ./deepseek_v41 "$cap" dsv41_long/ref.json
+            SNAP=dsv41_long V41_MOE_ROWS=7 ./deepseek_v41 "$cap" dsv41_long/ref.json
+            echo "::endgroup::"
+          done
+          for force in 1 2 3 4 5; do
+            echo "::group::long prompt in 16-position forwards, V41_SPEC_FORCE=$force"
+            SNAP=dsv41_long V41_PREFILL_CHUNK=16 V41_DSPARK=1 V41_SPEC_FORCE=$force ./deepseek_v41 2 dsv41_long/ref.json
             echo "::endgroup::"
           done
       - name: The published index cache is the vendor's, not the tidy one

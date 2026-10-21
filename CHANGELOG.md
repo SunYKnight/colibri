@@ -40,6 +40,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the full sort's for the same `rand()` draw (`tests/test_dsv41_sample`).
   Equal probabilities now rank by token id, so the order no longer depends
   on the C library's `qsort`.
+- `V41_PREFILL_CHUNK` (default 8192): DeepSeek V4.1 runs a longer text prompt
+  as several forwards, each after the first a resumed prefill (exact), so the
+  prefill's scratch no longer grows with the prompt. The DSpark stages are
+  seeded after each chunk and the first decode step drafts as after one
+  forward: on the tiny fixtures every chunk width from 2 up gives the same
+  tokens, draft checks and acceptance as one forward, DSpark forced 1-5.
 - SSSE3 integer-dot tier in `c/idot.h`: `maddubs`/`madd` kernels for
   `dense_act_i8`, `dot_i8i8`, `dot_i4i8`, `dot_i4p_u` and `i4p_gidot_rows`
   give pre-AVX2 x86-64 CPUs (SSSE3, no AVX2/FMA) an accelerated path where
