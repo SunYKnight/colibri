@@ -17,6 +17,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   fetch, immediate admission into the per-layer LRU, 128-row prompt blocks in
   ascending expert id), so expert-placement policies can be compared on a model
   that runs on a CPU-only machine.
+- `V41_PROF=1` (with `V41_STATS`): DeepSeek V4.1 prints a per-turn decode
+  profile, the seconds of each part of the one-position forwards (attention's
+  projections, compressor, index keys, indexer, kernel and output projection;
+  engram; MoE; the rest of the CPU layers). The PROF line's attention seconds
+  include the prompt and do not say which part of the attention they were.
 
 ### Changed
 
