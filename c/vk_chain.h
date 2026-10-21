@@ -284,9 +284,14 @@ int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p);
  * trans 0: y[s][h][o] = W[row o] . x[s][h][0..I), o < n (has_gate: times
  *          sigmoid(gate[g_off + s*g_row + h*n + o]));
  * trans 1: y[s][h][i] = sum_d W[row d][i] * x[s][h][d], d < n, i < I.
- * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg. */
+ * x[s][h] at x_off + s*x_row + h*x_seg, y[s][h] at y_off + s*y_row + h*y_seg.
+ * vkc_mla_hgemm: the same op, trans 0, from 8 rows in the tiled form (chain_hgemm.comp:
+ * each weight decoded once per 64 rows; the sums in another order) where the shader is
+ * there, x's offsets, strides and I are multiples of 4, no verify is recording
+ * (vkc_gemm_rows(0)) and COLI_VK_DSV41_WOA is not 0; vkc_mla_hgemv's otherwise. */
 typedef struct { int trans, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg, g_off, g_row, has_gate; } VkcHgemv;
 int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p);
+int vkc_mla_hgemm(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p);
 /* chain_dsa.comp mode 0: row s (position pos_base + s) scores its pos_base+s+1 positions
  * as (sum_h [d_h > 0] w_h d_h) * wscale, d_h = (q_h . k_t) * qscale (q at q_off +
  * s*q_row, IH x ID; w at w_off + s*w_row; k_t at k_off + t*k_row), into sc[s*sc_row + t],
@@ -547,6 +552,11 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     denominator only, the value sum and the denominator in list order.
  *                     flags 1: the weights round to bf16 before the value sum and the
  *                     output to bf16 (DeepSeek V4). Limits: hd <= 1024, cnt <= 3072.
+ *                     Without flags 1, hd a multiple of 32 up to 512 and offsets and
+ *                     strides multiples of 4: chain_dsattn.comp (heads share each
+ *                     listed row through shared memory; online softmax, so the sums
+ *                     run in another order) unless COLI_VK_DSV41_ATTN=0; its heads
+ *                     per workgroup follow S (dsattn_pick in vk_chain.c).
  *   vkc_dsv4_rope     RoPE on interleaved pairs in place, the first rd floats of each
  *                     segment, (cos, sin) pairs from a host table; inverse negates the sine
  *                     (the attention output's un-rotation). flags 1: round to bf16.
@@ -782,11 +792,13 @@ int vkc_kvs_rel(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *out, VkcBuf *r, VkcBu
  * sink_off + h of prm. VKC_KVS_DSFIN: every listed row is on the device, out = the
  * attention at o_off + s*o_row + h*hd with vkc_dsv4_attn's bits; else the part (its max
  * over the sink too). VKC_KVS_V4: the weights and the output rounded to bf16 as
- * DeepSeek V4. hd <= 1024. */
+ * DeepSeek V4. hd <= 1024. DSFIN without V4 takes chain_dsattn.comp where
+ * vkc_dsv4_attn would (the same bits); rows > 0: the step's rows when this call takes
+ * a part of them (they pick chain_dsattn's heads per workgroup), 0: S. */
 #define VKC_KVS_V4    1
 #define VKC_KVS_DSFIN 8
 typedef struct { int S, H, hd, cnt, l_off, l_row, nwin, w_off, c_off, q_off, q_row, sink_off, flags; float scale;
-                 int B, ns, bt_off, nblk, o_off, o_row, st_off; } VkcKvsDs;
+                 int B, ns, bt_off, nblk, o_off, o_row, st_off, rows; } VkcKvsDs;
 int vkc_kvs_ds(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *out, VkcBuf *prm, VkcBuf *list, VkcBuf *tab, const VkcKvsDs *p);
 /* Complete sparse attention with selected cold rows staged from canonical RAM.
  * List entries -2-j address cold row j; -1 still means skipped. This keeps the
@@ -894,6 +906,8 @@ typedef struct {
     unsigned long long slices;         /* extra submissions that cut a frame by its work (vkc_slice) */
     unsigned long long frames_timed;   /* frames whose span the timestamps measured */
     double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
+    unsigned long long ds_attn;        /* DeepSeek sparse attentions on chain_dsattn.comp (coalesced) */
+    unsigned long long hgemms;         /* per-head block matmuls on chain_hgemm.comp (tiled) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */

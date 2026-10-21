@@ -2663,6 +2663,37 @@ of their own (`chain_dsv4.comp`), optional like the MLA ones:
 | `vkc_dsv4_topk_part`, `vkc_dsv4_topk_merge` | the same selection in two steps: each range's best into a partial list, then the best of a row's partial lists, the whole row's list; a row's scores need not be held whole |
 | `vkc_dsv4_engram` | DeepSeek V4.1's engram gate on the residual streams |
 
+V4.1's attention (no bf16 roundings, the head dim a multiple of 32 up to 512, offsets on
+quads) takes `chain_dsattn.comp` instead of `chain_dsv4.comp`'s mode 0, which gives each
+(head, row) a workgroup and each listed kv row a lane: every lane's dot walks a row of its
+own from memory (a cache line per lane), and every one of the 64 heads reads the same rows
+again (the model is MQA). On a Radeon RX 6900 XT that was 82.3 of 122.4 s of device time
+for a 2358-token prompt and 64 tokens (`COLI_VK_CHAIN_PROF=1`). `chain_dsattn` takes a row
+and HG heads a workgroup: tiles of up to 16 listed rows go into shared memory with
+whole-row loads, a cluster of 8 lanes per (head, part of the list) keeps its query and its
+value sum in registers, the scores through a clustered add, the softmax online; the parts
+join at the end. HG is 8 for a prompt's rows (each listed row read once per 8 heads) and 2
+below 8 rows and for a verify's rows (a decode step's 64 heads in 32 workgroups, not 8).
+The tile is sized from the device's `maxComputeSharedMemorySize` (a specialization
+constant, 33 KiB at most: 16 rows of 512 floats); where it holds fewer rows HG grows so
+each cluster still has an entry, and a device without clustered subgroup operations,
+subgroups of 8 or the room keeps `chain_dsv4.comp`. The sums' order depends on HG, the
+tile and the head dim only, so a step cut into frames, or the split cache staging its rows
+one at a time (`vkc_kvs_ds` with every listed row on the device: the same kernel), gives
+the step's bits. Attention fell to 4.36 s; the end-of-run `[VK] deepseek_v41 chain:` line
+counts the kernel's dispatches.
+`COLI_VK_DSV41_ATTN=0` keeps `chain_dsv4.comp`'s kernel, `COLI_VK_DSV41_ATTN_HG` sets HG
+([ENVIRONMENT.md](ENVIRONMENT.md)).
+
+The same run spent 17.5 s in `wo_a` (`mla weights`): `chain_hgemv.comp` decodes all 8
+groups of 1024 x 4096 fp8 weights again for each row. A prompt's `wo_a` (`vkc_mla_hgemm`,
+8 rows or more, not a verify's, which keep a decode step's bits) takes `chain_hgemm.comp`:
+64 outputs x 64 rows of a group a workgroup, the weights of each step of 32 decoded once
+into shared memory, as `qmatmul_gemm.comp` does (18 KiB; a device with less keeps the
+GEMV). `wo_a` fell to 1.68 s, the device time with both kernels from 122.4 to 28.6 s; the
+same `[VK] deepseek_v41 chain:` line counts its dispatches. `COLI_VK_DSV41_WOA=0` keeps the
+GEMV.
+
 `make vk-chain-check VK=1` checks them against references transcribed from
 `deepseek_v41.c` (and V4's rounding variant): the attention over lists of window and
 compressed rows with skipped entries and a row with none (within 1.1e-6 of the largest
@@ -2672,6 +2703,10 @@ the candidate blocks and the top-k list slot for slot on scores exact in float o
 sides, ties included, with and without a mask, whole and as the chain runs them (passes
 of ranges, partial lists merged, block lists, 4126 blocks, frames cut a workgroup at a
 time), and the engram gate (within 2e-6).
+`chain_dsattn` at every HG against the scalar kernel (within 2e-5, 64 heads of 512 and
+lists of 2900 entries), each row in a frame of its own giving the whole op's bits, the
+split cache's staged rows the whole op's bits; `chain_hgemm` in every format against sums
+in double (within 2e-5), a verify's rows the GEMV's bits.
 
 ## Big prompt chunks and expert streaming
 

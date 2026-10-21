@@ -108,6 +108,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   selections and decode steps count against the frame budget, and a turn's
   decode steps log their longest submission. The same tokens and lists.
 
+### Changed
+
+- deepseek_v41 on the Vulkan chain: the sparse attention reads each listed kv
+  row once per 8 heads (2 for a decode step or a verify) with whole-row loads
+  through shared memory (`chain_dsattn.comp`, online softmax; the split cache's
+  fully resident path too). On a Radeon RX 6900 XT (2358-token prompt, 64
+  tokens; a v2.0.0-based build) it fell from 82.3 s to 4.36 s of device time.
+  `COLI_VK_DSV41_ATTN=0` keeps `chain_dsv4.comp`'s kernel; DeepSeek V4's
+  attention is unchanged.
+- deepseek_v41 on the Vulkan chain: a prompt's `wo_a` (8 rows or more, not a
+  verify's) runs tiled, 64 outputs x 64 rows a workgroup, each weight decoded
+  once per 64 rows (`chain_hgemm.comp`, `vkc_mla_hgemm`) instead of a GEMV per
+  row. On a Radeon RX 6900 XT (2358-token prompt; a v2.0.0-based build) it fell
+  from 17.5 s to 1.68 s of device time. `COLI_VK_DSV41_WOA=0` keeps the GEMV.
+
 ## [2.0.0] - 2026-10-06
 
 169 pull requests since v1.12.1, 88 of them from contributors. Every MoE
