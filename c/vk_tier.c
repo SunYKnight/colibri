@@ -1105,8 +1105,14 @@ void vkt_stream_lend(void) {
 void vkt_stream_unlend(void) {
     if (T.on && T.st_lent && !T.inflight) st_reclaim();
 }
+/* Lent, the residents that took the slots' room hold its memory already (the driver counts
+ * it as used), and the next streaming step evicts them and makes the slots in their place:
+ * only the room they left empty is still to come. */
 size_t vkt_stream_room(void) {
-    return T.on && T.st_ok && !T.st ? (size_t)T.st_slots * T.exp_bytes : 0;
+    if (!T.on || !T.st_ok || T.st) return 0;
+    int held = T.st_lent ? T.dres[0] + T.dque[0] - (T.dmax[0] - T.st_lent) : 0;
+    int make = T.st_slots - (held > 0 ? held : 0);
+    return make > 0 ? (size_t)make * T.exp_bytes : 0;
 }
 /* the slots, made at the first step that streams */
 static int st_alloc(void) {
