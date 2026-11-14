@@ -3009,6 +3009,27 @@ v41_slice_gate() {
   cmp -s cut.f32 vk.f32 || fail "$tag: the cut frames' logits differ from the uncut chain's"
   echo "OK $tag: $cuts frames cut, logits = the uncut chain's bit for bit"
 }
+# v41_lw_gate <tag> <env...> -- <argv...>: v41_gate with a prompt of more chunks than one
+# run layer by layer (V41_CHAIN_LAYERWISE=1), its line saying so (unless a loss ends it);
+# LW_SAME=1: also the logits of the same run chunk by chunk, bit for bit. Only where the
+# tier's kernels see the same rows: the experts on the CPU (COLI_VK_TIER=0) or the tier's
+# per-row GEMV (COLI_VK_TIER_GEMM_ROWS past a step's rows), since a layer's routed step
+# takes every chunk's rows at once and an expert's rows reach the tier's tiled GEMM sooner.
+v41_lw_gate() {
+  local tag=$1; shift
+  v41_gate "$tag" V41_CHAIN_LAYERWISE=1 "$@"
+  [ -n "${FAULT_BACK:-}" ] || grep -q '^\[VK\] deepseek_v41 chain: a prompt of .*, layer by layer: ' vk.log ||
+    { grep -a '\[VK\] deepseek_v41 chain' vk.log; fail "$tag: no prompt ran layer by layer"; }
+  [ "${LW_SAME:-0}" = 1 ] || return 0
+  mv vk.f32 lw.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=${CHAINMODE:-1} \
+    V41_CHAIN_LAYERWISE=0 ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+  cmp -s lw.f32 vk.f32 || fail "$tag: the logits differ from the chunk-by-chunk chain's"
+  rm -f lw.f32
+  echo "OK $tag: logits = the chunk-by-chunk chain's bit for bit"
+}
 v41_chain_fixtures() {
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json > /dev/null
   $PY tools/make_dsv41_tiny.py --out dsv41_long --emit-ref dsv41_long/ref.json --prompt-len 40 --max-new 6 > /dev/null
@@ -3412,6 +3433,22 @@ family_deepseek_chain() {
   v41_gate "chain deepseek_v41 DSpark spec=5, one cache slot" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 1 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 3" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 prompt in chunks of 7" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 2 dsv41_long/ref.json
+  # a prompt layer by layer (V41_CHAIN_LAYERWISE=1, v41c_lw): the CPU's tokens and logits;
+  # with the experts on the CPU or the tier's per-row GEMV, the chunk-by-chunk chain's logits
+  # bit for bit; the 3000-token context's indexer ranges, DSpark's inputs, cut frames, a loss
+  v41_lw_gate "chain deepseek_v41 a prompt layer by layer" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
+  LW_SAME=1 v41_lw_gate "chain deepseek_v41 layer by layer, the experts on the CPU" SNAP=dsv41_long COLI_VK_TIER=0 \
+    COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
+  LW_SAME=1 v41_lw_gate "chain deepseek_v41 layer by layer, the tier's per-row GEMV" SNAP=dsv41_long \
+    COLI_VK_TIER_GEMM_ROWS=100000 COLI_VK_CHAIN_ROWS=3 -- 2 dsv41_long/ref.json
+  v41_lw_gate "chain deepseek_v41 3000-token context in ranges, layer by layer" SNAP=dsv41_ctx COLI_VK_DSV41_TOPK_RANGE=64 \
+    COLI_VK_CHAIN_ROWS=300 -- 8 dsv41_ctx/ref.json
+  v41_lw_gate "chain deepseek_v41 layer by layer, DSpark spec=5" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 \
+    COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_tiny/ref.json
+  v41_lw_gate "chain deepseek_v41 layer by layer, frames cut to a row" SNAP=dsv41_long COLI_VK_CHAIN_SLICE=1 \
+    COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
+  FAULT_BACK=100 v41_lw_gate "chain deepseek_v41 device lost in a prompt layer by layer" SNAP=dsv41_long \
+    COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
   # a prompt's frames cut to a row each (COLI_VK_CHAIN_SLICE=1): the CPU's tokens with the
   # tier, and without it the uncut chain's logits bit for bit; a device lost between cuts
   v41_gate "chain deepseek_v41 prompt frames cut to a row" SNAP=dsv41_long COLI_VK_CHAIN_SLICE=1 -- 8 dsv41_long/ref.json
@@ -3441,6 +3478,11 @@ family_deepseek_chain() {
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||
     fail "chain deepseek_v41: the prompt's tail"
   echo "OK chain deepseek_v41 the prompt's tail: the logits of every row's run, fewer ops"
+  # the same layer by layer with the experts on the CPU: with the tier, the tail's routed
+  # steps hold fewer rows than every row's, so an expert's rows meet another of its kernels
+  V41_CHAIN_LAYERWISE=1 COLI_VK_TIER=0 DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest \
+    tests.test_dsv41_prefill_tail.PrefillTailChainTest || fail "chain deepseek_v41: the prompt's tail layer by layer"
+  echo "OK chain deepseek_v41 the prompt's tail layer by layer: the logits of every row's run, fewer ops"
   FAULT_BACK=100 v41_gate "chain deepseek_v41 device lost in the prompt" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
   FAULT_BACK=8 v41_gate "chain deepseek_v41 device lost between drafts" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
   # a GGUF's block types: the trunk on the chain, the experts in the tier, as the file has them
@@ -3450,6 +3492,7 @@ family_deepseek_chain() {
   grep -q "tier deepseek_v41: the GGUF experts' blocks go to the device" vk.log && [ "$(tier_count deepseek_v41 vk.log)" -gt 0 ] ||
     { cat vk.log; fail "chain deepseek_v41 GGUF: the tier took no expert as the file has it"; }
   v41_gate "chain deepseek_v41 GGUF, prompt in chunks of 3" "${fl[@]}" COLI_VK_CHAIN_ROWS=3 -- 8 ds41_gguf_tiny/ref.json
+  v41_lw_gate "chain deepseek_v41 GGUF, a prompt layer by layer" "${fl[@]}" COLI_VK_CHAIN_ROWS=3 -- 8 ds41_gguf_tiny/ref.json
   v41_gate "chain deepseek_v41 GGUF, the experts on the CPU" "${fl[@]}" COLI_VK_TIER=0 -- 8 ds41_gguf_tiny/ref.json
   # the head's drafts: its own (all rejected, random weights), then the reference's next
   # tokens accepted whole (1) or rejected part way (2), each the tokens without drafts
@@ -3461,6 +3504,7 @@ family_deepseek_chain() {
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=0
   $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1
   COLI_VK_CHAIN=2 $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 COLI_VK_CHAIN_ROWS=3
+  $PY tests/vulkan_chain_serve.py ./deepseek_v41 dsv41_tiny V41_DSPARK=1 V41_CHAIN_LAYERWISE=1 COLI_VK_CHAIN_ROWS=3
   # the turn's decode lines (V41_STATS) and the lookahead's count under the chain; on a
   # device capped below a prompt's scratch beside the head (32 MiB with 600 streaming
   # slots still to make, 9 MiB: the chain's device bytes, the slots and a quarter spare;
@@ -3975,8 +4019,19 @@ family_prefill_deepseek() {
   local ids; ids=$(pf_ids 300 3 120)
   pf_runs "pf_v41 dsv41_vlong" deepseek_v41 "deepseek_v41" vk.log 160 COLI_VK_TIER_GB=0.0005
   pf_runs "pf_v4 deepseek_v4_tiny_p ids:$ids:4" deepseek_v4 "deepseek_v4" v4-vk.err 300 COLI_VK_TIER_GB=0.0005
-  PF_PREFETCH=1 v41_gate "pf deepseek_v41 prefetch across chunks" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=64 -- 2 dsv41_vlong/ref.json
+  PF_PREFETCH=1 v41_gate "pf deepseek_v41 prefetch across chunks" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=64 \
+    V41_CHAIN_LAYERWISE=0 -- 2 dsv41_vlong/ref.json
   PF_PREFETCH=1 pf_check deepseek_v41 vk.log "pf deepseek_v41 prefetch across chunks" forced
+  # layer by layer (V41_CHAIN_LAYERWISE=1): a layer's routed step takes every chunk's rows,
+  # so a forward streams each cold expert of a layer once: fewer than chunk by chunk
+  local st0 st1
+  st0=$(stream_count deepseek_v41 vk.log)
+  v41_lw_gate "pf deepseek_v41 layer by layer" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=64 \
+    -- 2 dsv41_vlong/ref.json
+  st1=$(stream_count deepseek_v41 vk.log)
+  [ "$st1" -gt 0 ] && [ "$st1" -lt "$st0" ] ||
+    { grep -a '\[VK\] tier\|a prompt of' vk.log; fail "pf deepseek_v41 layer by layer: $st1 cold experts streamed, chunk by chunk $st0"; }
+  echo "   pf deepseek_v41 layer by layer: $st1 cold experts streamed, chunk by chunk $st0"
   # sub-batches bounded by their work (COLI_VK_TIER_SLICE=1: a GEMM's 16 rows each, or 4
   # rows of the per-row GEMV): experts cut into more parts, the CPU's tokens
   v41_gate "pf deepseek_v41 sub-batches cut by their work" SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 \

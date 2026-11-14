@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_CHAIN_LAYERWISE=1` runs a prompt forward of more chunks
+  than one layer by layer on the chain: each layer over every chunk in order,
+  then its routed experts once for all the forward's rows. Chunk by chunk a
+  layer's experts were fetched once a chunk: a 37k-token cold prompt on a
+  Radeon RX 6900 XT, chunks of about 2300 rows, moved 111 MB of experts a token.
+  The host keeps every row's streams, FFN rows, index lists and candidate
+  blocks between layers. On Lavapipe, the 160-row fixture in chunks of 64 with
+  forced streaming streamed 47 cold experts (0.7 MB) instead of 100 (1.6 MB)
+  and read 0.6 MB of experts instead of 1.4, the same tokens; with the experts
+  on the CPU the logits are the chunk-by-chunk chain's bit for bit, with the
+  tier within 1e-6 (an expert's rows of a whole layer reach the tier's tiled
+  GEMM where a chunk's took the per-row GEMV). Off by default until measured
+  on the checkpoint.
 - deepseek_v41: each prompt's chain line ends with the experts the forward
   fetched: `experts fetched N MB (M MB a row)`, the bytes read into the expert
   cache (the `expert I/O` line's count), and `streamed to the device N MB`, the

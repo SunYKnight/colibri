@@ -104,6 +104,7 @@ typedef struct {
     VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
     VkcBuf *lac, *lan, *lsc;                   /* the lookahead's collapse, norm and gate scores (v41c_look) */
     VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
+    VkcBuf *dsd;                               /* a chunk's shared expert rows down (v41c_lw) */
 } V41Chain;
 
 static V41Chain *g_v41c;
@@ -984,7 +985,7 @@ static void v41c_scratch_free(V41Chain *ch) {
                     &ch->bm, &ch->blist,
                     &ch->list, &ch->cs, &ch->erows, &ch->ekv, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->h2d, &ch->mh,
                     &ch->xd, &ch->hpd, &ch->routed, &ch->pull, &ch->cmd, &ch->ld, &ch->cnew, &ch->cdn, &ch->hx, &ch->lg,
-                    &ch->rsc};
+                    &ch->rsc, &ch->dsd};
     for (size_t k = 0; k < sizeof b / sizeof *b; k++) { vkc_free(*b[k]); *b[k] = NULL; }
 }
 /* A prompt's scratch back to the driver once the prompt is through (a decode step's is a few
@@ -1326,6 +1327,298 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
            vkc_matmul(v41c_w8(&l->eng_wkv), ch->erows, 0, ch->ekv, 0, nr) && vkc_dsv4_engram(ch->ekv, ch->prm, ch->xs, &p);
 }
 
+/* ---- a forward's pieces, run chunk by chunk or layer by layer ----------------------------- */
+/* The layer a chunk of nr rows at c0 of the forward's n stops before: a chunk all before the
+ * prompt's tail stops after the cross-layer source (v41_prefill_tail), the layers after it
+ * run on the tail only (a second device's segment: none of it). */
+static int v41c_top(const Model *m, const V41Chain *ch, int c0, int nr, int n) {
+    int lo = ch->lo, hi = lo + ch->n;
+    if (m->ptail_rows > 0 && m->ptail_after < hi - 1 && c0 + nr <= n - m->ptail_rows)
+        return m->ptail_after + 1 > lo ? m->ptail_after + 1 : lo;
+    return hi;
+}
+/* The chunk f->pb, f->nr rows: its RoPE rows (the CPU's own tables), window ones at 0 and
+ * compress ones at csB from position pb - rmax + 1; the window half of each row's list
+ * (window_idxs): the positions of the last `window` the row reaches, oldest first, as device
+ * ring rows; -1 where the CPU's ring does not hold the position (window_pos: the chain's
+ * first layer's, which holds what every layer held when the forward began; the layers before
+ * it have written theirs by now). The selection half starts empty. */
+static void v41c_tabs(const V41Chain *ch, const Model *m, const V41Fwd *f, float *cs_, int *wl) {
+    int pb = f->pb, nr = f->nr, rd = m->c.rope_dim, W = ch->W, LR = W + ch->K;
+    for (int s = 0; s < nr; s++) memcpy(cs_ + (size_t)s * rd, m->rope_window + (size_t)(pb + s) * rd, rd * sizeof(float));
+    for (int s = 0; s < nr + ch->rmax - 1; s++) {
+        int p = pb - ch->rmax + 1 + s;
+        float *dst = cs_ + f->csB + (size_t)s * rd;
+        if (p < 0) memset(dst, 0, rd * sizeof(float));
+        else memcpy(dst, m->rope_compress + (size_t)p * rd, rd * sizeof(float));
+    }
+    const Layer *l0 = &m->L[ch->lo];
+    for (int s = 0; s < nr; s++) {
+        int p = pb + s;
+        for (int k = 0; k < W; k++) {
+            int q = p - W + 1 + k, e = -1;
+            if (q >= 0 && (q >= f->start || l0->window_pos[q % W] == q)) e = q % ch->Wd;
+            wl[(size_t)s * LR + k] = e;
+        }
+        for (int k = W; k < LR; k++) wl[(size_t)s * LR + k] = -1;
+    }
+}
+/* A chunk's frame opened with what its first layer reads: its rows of the streams (xs), of
+ * the list (lst) and its tables; hp the FFN site's mix of the layer before (hr floats a row),
+ * or NULL at the chain's first layer: the first site collapses with [1, 0, ...] (forward_full's
+ * pre_mix), a later chain's with the mix the layers before it handed over (pre_mix). */
+static int v41c_open(V41Chain *ch, Model *m, const V41Fwd *f, int c0, const float *xs, const int *lst, const float *cs_,
+                     const float *hp, const float *pre_mix) {
+    Cfg *c = &m->c;
+    int H = c->hc_mult, HD = H * c->dim, hr = 2 * H + H * H, nr = f->nr, rd = c->rope_dim, LR = ch->W + ch->K;
+    if (!vkc_begin() || !vkc_write(ch->xs, 0, xs, (size_t)nr * HD * sizeof(float)) ||
+        !vkc_write(ch->list, 0, lst, (size_t)nr * LR * sizeof(int)) ||
+        !vkc_write(ch->cs, 0, cs_, (size_t)(f->csB + (nr + ch->rmax - 1) * rd) * sizeof(float))) return 0;
+    if (hp) return vkc_write(ch->hpf, 0, hp, (size_t)nr * hr * sizeof(float));
+    float *hp0 = calloc((size_t)nr * hr, sizeof(float));
+    if (!hp0) return 0;
+    for (int s = 0; s < nr; s++) {
+        if (ch->lo == 0) hp0[(size_t)s * hr] = 1.0f;
+        else memcpy(hp0 + (size_t)s * hr, pre_mix + (size_t)(c0 + s) * H, (size_t)H * sizeof(float));
+    }
+    int ok = vkc_write(ch->hpf, 0, hp0, (size_t)nr * hr * sizeof(float));
+    free(hp0);
+    return ok;
+}
+/* The device's copies made the host's, as the forward needs them (its first frame): the
+ * window rows since win_valid, the compressed rows and index keys up to need[], the groups. */
+static int v41c_sync(V41Chain *ch, Model *m, int start, const int *need) {
+    Cfg *c = &m->c;
+    int L = c->n_layers, lo = ch->lo, hi = lo + ch->n, W = ch->W, hd = c->head_dim, ok = 1;
+    for (int q = ch->win_valid > start - W + 1 ? ch->win_valid : start - W + 1; q < start && ok; q++) {
+        if (q < 0) continue;
+        for (int i = lo; i < hi && ok; i++) {
+            const Layer *l = &m->L[i];
+            if (l->window_pos[q % W] != q) continue;
+            ok = vkc_write(ch->win[i], (size_t)(q % ch->Wd) * hd, l->window + (size_t)(q % W) * hd, (size_t)hd * sizeof(float));
+        }
+    }
+    for (int i = 0; i < L && ok; i++) {
+        int own = v41c_own(ch, i);
+        if (!c->kv_source[i] || (!own && !ch->ikey[i])) continue;
+        const Layer *l = &m->L[i];
+        int r = c->compress_ratio[i], ihd = c->index_head_dim, t0 = ch->kv_valid[i], t1 = need[i];
+        if (t1 > t0) ok = (!own || ch->ks.on || vkc_write(ch->ckv[i], (size_t)t0 * hd, l->ckv + (size_t)t0 * hd, (size_t)(t1 - t0) * hd * sizeof(float))) &&
+                          vkc_write(ch->ikey[i], (size_t)t0 * ihd, l->ikey + (size_t)t0 * ihd, (size_t)(t1 - t0) * ihd * sizeof(float));
+        if (!own) { if (ok && t1 > t0) ch->kv_valid[i] = t1; continue; }
+        if (ok && r > 1) ok = vkc_write(ch->ring[i], 0, l->cstate_kv, (size_t)r * hd * sizeof(float)) &&
+                              vkc_write(ch->ring[i], (size_t)r * hd, l->cstate_score, (size_t)r * hd * sizeof(float));
+    }
+    return ok;
+}
+/* The FFN branch of the layer before (the routed sum from the host plus the shared expert)
+ * into the streams: mHC post with the FFN site's mix */
+static int v41c_ffn_post(V41Chain *ch, Model *m, int nr) {
+    int D = m->c.dim;
+    VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    return vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr);
+}
+/* Layer i's lead-in for the chunk f->pb, f->nr rows: on an engram layer the engram, on a
+ * DSpark target layer the streams' mean */
+static int v41c_lead(V41Chain *ch, Model *m, int i, const V41Fwd *f, float *er) {
+    Cfg *c = &m->c;
+    int nr = f->nr, D = c->dim, H = c->hc_mult, HD = H * D, T = m->spec.active ? c->n_spec_targets : 0;
+    int ok = m->L[i].engram_index < 0 || v41c_engram(ch, m, i, nr, f->pb, er);
+    for (int k = 0; ok && k < T; k++) {
+        if (c->spec_targets[k] != i) continue;
+        VkcMhc mean = {nr, H, D, 0, 0, HD, 0, 0, 0, 0, k * D, T * D, 0, 0, 0.f, 0.f, 0.f};
+        ok = vkc_mhc(VKC_MHC_MEAN, ch->xs, NULL, NULL, NULL, ch->mh, &mean);
+    }
+    return ok;
+}
+/* Layer i's attention site, the attention and its mHC post, the FFN site's split, collapse
+ * and norm, the FFN input down (h2d), the router's scores (rt) and, with cand, the candidate
+ * source's blocks down (cmd). look: a decode step's lookahead between the site and the
+ * attention (*lk, *ls as v41c_look gives them). */
+static int v41c_layer(V41Chain *ch, Model *m, int i, const V41Fwd *f, ColiVkTensor *rt, int cand, int look, int *lk,
+                      unsigned long long *ls) {
+    Cfg *c = &m->c;
+    int nr = f->nr, D = c->dim;
+    int ok = v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr);
+    if (ok && look && i < V41_MAX_LAYERS) { *lk = v41c_look(ch, m, i, ls); ok = *lk >= 0; }   /* A1a */
+    return ok && v41c_attention(ch, m, i, f) && v41c_post(ch, m, ch->hpa, nr) &&
+           v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
+           vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
+           (!cand || i != c->candidate_source || vkc_copy(ch->cmd, 0, ch->blist, 0, (size_t)nr * c->candidate_topk_blocks));
+}
+/* What the host's state gets back of layer i once the forward's last chunk ran it, into
+ * ch->pull at pc[i]: the window rows, the compressed rows and keys (pw past them), the groups */
+static int v41c_pull(V41Chain *ch, Model *m, int i, int start, int E, const size_t *pc, size_t pw) {
+    Cfg *c = &m->c;
+    int W = ch->W, hd = c->head_dim, q0 = E - W > start ? E - W : start, nq = E - q0;
+    VkcRegion *rg = malloc((size_t)nq * sizeof *rg);
+    if (!rg) return 0;
+    for (int q = q0; q < E; q++) rg[q - q0] = (VkcRegion){pc[i] + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
+    int ok = vkc_copy_regions(ch->pull, ch->win[i], rg, nq);
+    free(rg);
+    if (!ok || !c->kv_source[i]) return ok;
+    int r = c->compress_ratio[i], g0 = start / r, np = E / r - g0, ihd = c->index_head_dim, cw = ch->ks.on ? 0 : hd;
+    size_t at = pc[i] + pw;
+    return (cw == 0 || vkc_copy(ch->pull, at, ch->ckv[i], (size_t)g0 * hd, (size_t)np * hd)) &&
+           vkc_copy(ch->pull, at + (size_t)np * cw, ch->ikey[i], (size_t)g0 * ihd, (size_t)np * ihd) &&
+           (r <= 1 || vkc_copy(ch->pull, at + (size_t)np * (cw + ihd), ch->ring[i], 0, (size_t)2 * r * hd));
+}
+/* The candidate source's blocks of the chunk at pb (bl: tb a row), as the CPU's readers' mask */
+static void v41c_cand_mask(Model *m, const int32_t *bl, int pb, int nr, int c0) {
+    const Cfg *c = &m->c;
+    int cs = c->candidate_source, wc = (pb + nr) / c->compress_ratio[cs], wh = m->candidate_width, blk = c->candidate_block_size;
+    int tb = c->candidate_topk_blocks, top = wc < wh ? wc : wh;
+    for (int s = 0; s < nr; s++) {
+        uint8_t *keep = m->candidates + (size_t)(c0 + s) * wh;
+        memset(keep, 0, (size_t)wh);
+        for (int k = 0; k < tb; k++)
+            for (int b = bl[(size_t)s * tb + k], j = b * blk; b >= 0 && j < (b + 1) * blk && j < top; j++) keep[j] = 1;
+    }
+}
+/* The index list the CPU's layers after N read (attention_run's values), of the chunk's rows
+ * (ld: their lists, W + K a row) */
+static void v41c_list_down(const V41Chain *ch, Model *m, const int32_t *ld, int c0, int nr, int start, int n, int list_w) {
+    int W = ch->W, LR = W + ch->K, wrows = start == 0 ? n : W;
+    for (int s = 0; s < nr; s++)
+        for (int k = 0; k < list_w; k++) {
+            int v = ld[(size_t)s * LR + W + k];
+            m->shared_topk[(size_t)(c0 + s) * list_w + k] = v >= 0 ? v - ch->Wd + wrows : -1;
+        }
+}
+
+/* ---- a long prompt layer by layer -------------------------------------------------------
+ * A prompt of more chunks than one ran every layer for each chunk, so a layer's routed
+ * experts were fetched (disk, RAM cache, the tier's streaming slots) once a chunk: on a
+ * Radeon RX 6900 XT a 37k-token prompt in chunks of about 2300 rows moved 111 MB of experts
+ * a token. V41_CHAIN_LAYERWISE=1 runs such a prompt layer by layer instead: layer i over
+ * every chunk in order, then layer i + 1. A chunk's frame of a layer is the frame A1 it
+ * gets chunk by chunk with the shared expert (A2) in it: the same ops on the same rows, so
+ * the same bits. Between a layer's chunks the host keeps what crosses layers, every row's:
+ * the streams after the attention's mHC post, the FFN site's mix, the FFN input, the shared
+ * expert's rows, the router's scores, the index lists (an index source's selection the
+ * layers after it read) and the candidate blocks. Once every chunk of a layer has run its
+ * attention, the routed experts run once for all its rows (moe_run_at over them: each cold
+ * expert fetched once a layer of the forward), and the next layer's frames add them into
+ * the streams first. Causality holds: a chunk's attention reads its layer's window ring,
+ * compressed rows and index keys of the chunks before it, which ran first; another layer's
+ * index keys it reads are an earlier layer's (a prompt reads its owner's, index_owner).
+ * The prompt's tail (v41_prefill_tail) is a chunk's own: the layers past its top run only
+ * the chunks that reach the tail. Bits: the device's ops are the chunk-by-chunk ones; the
+ * routed experts' rows meet in one step instead of a step a chunk, which changes only what
+ * the tier decides per expert (streamed to the device or kept on the CPU, the tiled GEMM
+ * or the per-row GEMV), so the CPU's experts (COLI_VK_TIER=0) give the same logits bit for
+ * bit. Not taken with a verify, a single chunk, or a split KV mirror (its windows follow
+ * each chunk across every layer). */
+static int v41c_lw_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CHAIN_LAYERWISE"); on = e && atoi(e) > 0; }
+    return on;
+}
+/* what v41c_forward_seg made for its chunks */
+typedef struct {
+    V41Fwd *f;
+    int rows, cand_out, list_out, list_w, all;
+    const int *need;
+    const size_t *pc;
+    size_t pw;
+    float *cs_, *er, *outs, *pres;
+    int *wl;
+} V41Seg;
+/* The forward's layers layer by layer: 1 done (outs and pres as the chunks leave them), 0 a
+ * served prompt's STOP or CANCEL, -1 a frame failed, 2 not taken (no host memory for its
+ * rows: nothing ran). */
+static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix, int n, int start, V41Seg *sg) {
+    Cfg *c = &m->c;
+    V41Fwd *f = sg->f;
+    int lo = ch->lo, hi = lo + ch->n, D = c->dim, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H;
+    int LR = ch->W + ch->K, T = m->spec.active ? c->n_spec_targets : 0, E = start + n, rows = sg->rows, NR = c->n_routed;
+    int cs = c->candidate_source, tb = c->candidate_topk_blocks, nch = (n + rows - 1) / rows, lists = 0, blocks = 0;
+    for (int i = lo; i < hi; i++) {
+        lists |= c->compress_ratio[i] > 0;
+        blocks |= v41c_cand_on(c) && cs >= lo && cs < i && c->index_source[i] && c->compress_ratio[i] > 0;
+    }
+    float *xm = sg->all ? sg->outs : malloc((size_t)n * HD * sizeof(float));   /* the streams between layers */
+    float *hs = malloc((size_t)n * hr * sizeof(float)), *x2 = malloc((size_t)n * D * sizeof(float));
+    float *dsv = malloc((size_t)n * D * sizeof(float)), *rtd = malloc((size_t)n * D * sizeof(float));
+    float *rs = malloc((size_t)n * NR * sizeof(float));
+    int *ls = lists ? malloc((size_t)n * LR * sizeof(int)) : NULL, *bs = blocks ? malloc((size_t)n * tb * sizeof(int)) : NULL;
+    int ret = 1;
+    if (!xm || !hs || !x2 || !dsv || !rtd || !rs || (lists && !ls) || (blocks && !bs)) ret = 2;
+    for (int i = lo; i <= hi && ret == 1; i++) {   /* hi: the last layer's FFN branch into the streams */
+        Layer *l = i < hi ? &m->L[i] : NULL;
+        ColiVkTensor *rt = l ? v41c_router(m, i) : NULL;
+        int a = -1, last = -1;                       /* the layer's first row and last chunk */
+        for (int k = 0; k < nch; k++) if (v41c_top(m, ch, k * rows, n - k * rows < rows ? n - k * rows : rows, n) > i) last = k;
+        for (int k = 0; k < nch && ret == 1; k++) {
+            /* a served prompt's STOP or CANCEL between two frames (prompt_break.h) */
+            if (coli_prompt_break()) { ret = 0; break; }
+            int c0 = k * rows, nr = n - c0 < rows ? n - c0 : rows, top = v41c_top(m, ch, c0, nr, n);
+            if (i > top) continue;                   /* its rows' layers are through */
+            int run = i < top;                       /* else its rows' last frame: the FFN branch, then down */
+            f->pb = start + c0; f->nr = nr;
+            v41c_tabs(ch, m, f, sg->cs_, sg->wl);
+            if (ls && i == lo) memcpy(ls + (size_t)c0 * LR, sg->wl, (size_t)nr * LR * sizeof(int));
+            int ok = v41c_open(ch, m, f, c0, i == lo ? h + (size_t)c0 * HD : xm + (size_t)c0 * HD,
+                               ls ? ls + (size_t)c0 * LR : sg->wl, sg->cs_, i == lo ? NULL : hs + (size_t)c0 * hr, pre_mix);
+            if (ok && i == lo && k == 0) ok = v41c_sync(ch, m, start, sg->need);
+            if (ok && i > lo) {
+                memcpy(vkc_ptr(ch->routed), rtd + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
+                ok = vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * sizeof(float)) && v41c_ffn_post(ch, m, nr);
+            }
+            int idx = run && c->index_source[i] && c->compress_ratio[i] > 0;
+            if (ok && run && bs && idx && cs < i)
+                ok = vkc_write(ch->blist, 0, bs + (size_t)c0 * tb, (size_t)nr * tb * sizeof(int));
+            ok = ok && (!run || v41c_lead(ch, m, i, f, sg->er));
+            double ta = now_s(), pt = prof_t(nr);
+            ok = ok && (!run || (v41c_layer(ch, m, i, f, rt, sg->cand_out || bs, 0, NULL, NULL) && v41c_shared(ch, m, l, nr) &&
+                                 vkc_copy(ch->dsd, 0, ch->ds, 0, (size_t)nr * D) &&
+                                 (!ls || !idx || vkc_copy(ch->ld, 0, ch->list, 0, (size_t)nr * LR)) &&
+                                 (k < nch - 1 || v41c_pull(ch, m, i, start, E, sg->pc, sg->pw))));
+            ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
+                 vkc_submit(0);
+            /* while the layer's last chunk runs, the tier loads the experts it will likely stream */
+            if (ok && run && k == last) vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
+            ok = ok && vkc_finish();
+            m->t_attn += now_s() - ta;
+            prof_add(P_DEV, pt);
+            if (!ok) { ret = -1; break; }
+            memcpy(xm + (size_t)c0 * HD, vkc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
+            memcpy(hs + (size_t)c0 * hr, vkc_ptr(ch->hpd), (size_t)nr * hr * sizeof(float));
+            if (!run) continue;
+            if (a < 0) a = c0;
+            memcpy(x2 + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+            memcpy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D * sizeof(float));
+            if (rt) memcpy(rs + (size_t)c0 * NR, vkc_ptr(ch->rsc), (size_t)nr * NR * sizeof(float));
+            if (ls && idx) memcpy(ls + (size_t)c0 * LR, vkc_ptr(ch->ld), (size_t)nr * LR * sizeof(int));
+            if (bs && i == cs) memcpy(bs + (size_t)c0 * tb, vkc_ptr(ch->cmd), (size_t)nr * tb * sizeof(int));
+            if (sg->cand_out && i == cs) v41c_cand_mask(m, (const int32_t *)vkc_ptr(ch->cmd), f->pb, nr, c0);
+            for (int t = 0; t < T; t++) {   /* this layer's DSpark input */
+                if (c->spec_targets[t] != i) continue;
+                const float *mh = (const float *)vkc_ptr(ch->mh);
+                for (int s = 0; s < nr; s++)
+                    memcpy(m->main_hidden + ((size_t)(c0 + s) * T + t) * D, mh + ((size_t)s * T + t) * D,
+                           (size_t)D * sizeof(float));
+            }
+        }
+        if (ret == 1 && l && a >= 0) {   /* the routed experts, once for the layer's rows */
+            double t1 = now_s(), pt = prof_t(n - a);
+            moe_run_at(m, l, &m->cache[i], "layers", i, NR, c->n_activated, x2 + (size_t)a * D, n - a, rtd + (size_t)a * D, 0,
+                       rt ? rs + (size_t)a * NR : NULL);
+            prof_add(P_MOE, pt);
+            ch->host_ms += (now_s() - t1) * 1e3;
+        }
+    }
+    if (ret == 1) {
+        if (!sg->all) memcpy(sg->outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
+        for (int t = sg->all ? 0 : n - 1; t < n; t++)
+            memcpy(sg->pres + (size_t)(sg->all ? t : 0) * H, hs + (size_t)t * hr, (size_t)H * sizeof(float));
+        if (sg->list_out >= 0) v41c_list_down(ch, m, ls, 0, n, start, n, sg->list_w);
+    }
+    if (!sg->all) free(xm);
+    free(hs); free(x2); free(dsv); free(rtd); free(rs); free(ls); free(bs);
+    return ret;
+}
+
 /* One chain's layers (lo..lo+n-1, on its device, current) for n rows of streams h
  * (positions start..), from h and pre_mix (the mix of the FFN site before its first
  * layer: [1, 0, ...] at layer 0): the streams after its last layer and that layer's FFN
@@ -1441,6 +1734,9 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     }
     int head_kept = !spec && n > 1 && v41c_head_room(ch, m, rows, E);
     ok = ok && pc && (!T || m->main_hidden);
+    /* layer by layer (v41c_lw) for a prompt of more chunks than one: its index lists, shared
+     * expert rows and candidate blocks come down too */
+    int lw = !spec && n > 1 && v41c_lw_on() && !ch->ks.on, lcand = cand_out || (lw && v41c_cand_on(c));
     /* The chunk's rows the free device memory holds now (v41c_rows_free); a scratch the
      * device still refuses: all of it given back and a quarter of the rows tried (half
      * could take the last of the room, the frames' staging needs some), down to one,
@@ -1449,12 +1745,14 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     if (ok && !spec && n > 1) rows = v41c_rows_free(ch, m, rows, E);
     while (ok && !fit) {
         fit = v41c_scratch(ch, m, rows, E) && v41c_res(&ch->pull, pn, VKC_DOWN) &&
-              (!cand_out || v41c_res(&ch->cmd, (size_t)rows * c->candidate_topk_blocks, VKC_DOWN)) &&
-              (list_out < 0 || v41c_res(&ch->ld, (size_t)rows * LR, VKC_DOWN));
+              (!lcand || v41c_res(&ch->cmd, (size_t)rows * c->candidate_topk_blocks, VKC_DOWN)) &&
+              ((list_out < 0 && !lw) || v41c_res(&ch->ld, (size_t)rows * LR, VKC_DOWN)) &&
+              (!lw || v41c_res(&ch->dsd, (size_t)rows * D, VKC_DOWN));
         if (!fit && (rows == 1 || (spec && (rows + 3) / 4 < n) || vkc_lost())) ok = 0;
         else if (!fit) { v41c_scratch_free(ch); rows = (rows + 3) / 4; }
     }
     f.csB = rows * rd;   /* the compress rows follow the chunk's in ch->cs */
+    lw = lw && n > rows;
     if (ok && rows < asked)
         fprintf(stderr, "[VK] %s chain: the free device memory holds chunks of %d rows at %d positions, not %d\n", nmc, rows,
                 E, asked);
@@ -1487,7 +1785,22 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
     unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
-    for (int c0 = 0; c0 < n; c0 += rows) {
+    if (lw) {
+        V41Seg sg = {&f, rows, cand_out, list_out, list_w, all, need, pc, pw, cs_, er, outs, pres, wl};
+        int r = v41c_lw(m, ch, h, pre_mix, n, start, &sg);
+        if (r < 0) goto lost;
+        if (r == 2) {
+            fprintf(stderr, "[VK] %s chain: host memory for a prompt of %d rows layer by layer refused; chunk by chunk\n",
+                    nmc, n);
+            lw = 0;
+        }
+        if (!r) {   /* stopped: the caller starts the state over (model_reset, v41c_reset) */
+            free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+            vkc_slice(slice_was);
+            return 0;
+        }
+    }
+    for (int c0 = 0; c0 < n && !lw; c0 += rows) {
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
          * starts the state over, on the host and on the device (model_reset, v41c_reset) */
         if (coli_prompt_break()) {
@@ -1496,67 +1809,9 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
         int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0, last = c0 + nr == n;
         f.pb = pb; f.nr = nr;
-        /* this chunk's RoPE rows (the CPU's own tables): window ones at 0, compress ones at
-         * csB from position pb - rmax + 1 */
-        for (int s = 0; s < nr; s++) memcpy(cs_ + (size_t)s * rd, m->rope_window + (size_t)(pb + s) * rd, rd * sizeof(float));
-        for (int s = 0; s < nr + ch->rmax - 1; s++) {
-            int p = pb - ch->rmax + 1 + s;
-            float *dst = cs_ + f.csB + (size_t)s * rd;
-            if (p < 0) memset(dst, 0, rd * sizeof(float));
-            else memcpy(dst, m->rope_compress + (size_t)p * rd, rd * sizeof(float));
-        }
-        /* the window half of each row's list (window_idxs): the positions of the last
-         * `window` the row reaches, oldest first, as device ring rows; -1 where the CPU's
-         * ring does not hold the position (window_pos: the chain's first layer's, which
-         * holds what every layer held when the forward began; the layers before it have
-         * written theirs by now). The selection half starts empty. */
-        const Layer *l0 = &m->L[lo];
-        for (int s = 0; s < nr; s++) {
-            int p = pb + s;
-            for (int k = 0; k < W; k++) {
-                int q = p - W + 1 + k, e = -1;
-                if (q >= 0 && (q >= start || l0->window_pos[q % W] == q)) e = q % ch->Wd;
-                wl[(size_t)s * LR + k] = e;
-            }
-            for (int k = W; k < LR; k++) wl[(size_t)s * LR + k] = -1;
-        }
-        if (!vkc_begin() || !vkc_write(ch->xs, 0, h + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)) ||
-            !vkc_write(ch->list, 0, wl, (size_t)nr * LR * sizeof(int)) ||
-            !vkc_write(ch->cs, 0, cs_, (size_t)(f.csB + (nr + ch->rmax - 1) * rd) * sizeof(float))) goto lost;
-        {   /* the first site collapses with [1, 0, ...] (forward_full's pre_mix), a later
-             * chain's with the mix the layers before it handed over */
-            float *hp0 = calloc((size_t)nr * hr, sizeof(float));
-            if (!hp0) goto lost;
-            for (int s = 0; s < nr; s++) {
-                if (lo == 0) hp0[(size_t)s * hr] = 1.0f;
-                else memcpy(hp0 + (size_t)s * hr, pre_mix + (size_t)(c0 + s) * H, (size_t)H * sizeof(float));
-            }
-            ok = vkc_write(ch->hpf, 0, hp0, (size_t)nr * hr * sizeof(float));
-            free(hp0);
-            if (!ok) goto lost;
-        }
-        if (c0 == 0) {   /* the device's copies made the host's, as the forward needs them */
-            for (int q = ch->win_valid > start - W + 1 ? ch->win_valid : start - W + 1; q < start && ok; q++) {
-                if (q < 0) continue;
-                for (int i = lo; i < hi && ok; i++) {
-                    const Layer *l = &m->L[i];
-                    if (l->window_pos[q % W] != q) continue;
-                    ok = vkc_write(ch->win[i], (size_t)(q % ch->Wd) * hd, l->window + (size_t)(q % W) * hd, (size_t)hd * sizeof(float));
-                }
-            }
-            for (int i = 0; i < L && ok; i++) {
-                int own = v41c_own(ch, i);
-                if (!c->kv_source[i] || (!own && !ch->ikey[i])) continue;
-                const Layer *l = &m->L[i];
-                int r = c->compress_ratio[i], ihd = c->index_head_dim, t0 = ch->kv_valid[i], t1 = need[i];
-                if (t1 > t0) ok = (!own || ch->ks.on || vkc_write(ch->ckv[i], (size_t)t0 * hd, l->ckv + (size_t)t0 * hd, (size_t)(t1 - t0) * hd * sizeof(float))) &&
-                                  vkc_write(ch->ikey[i], (size_t)t0 * ihd, l->ikey + (size_t)t0 * ihd, (size_t)(t1 - t0) * ihd * sizeof(float));
-                if (!own) { if (ok && t1 > t0) ch->kv_valid[i] = t1; continue; }
-                if (ok && r > 1) ok = vkc_write(ch->ring[i], 0, l->cstate_kv, (size_t)r * hd * sizeof(float)) &&
-                                      vkc_write(ch->ring[i], (size_t)r * hd, l->cstate_score, (size_t)r * hd * sizeof(float));
-            }
-            if (!ok) goto lost;
-        }
+        v41c_tabs(ch, m, &f, cs_, wl);
+        if (!v41c_open(ch, m, &f, c0, h + (size_t)c0 * HD, wl, cs_, NULL, pre_mix)) goto lost;
+        if (c0 == 0 && !v41c_sync(ch, m, start, need)) goto lost;
         for (int i = 0; ch->ks.on && i < L && ok; i++) {   /* the split: each table's window over this chunk's new rows */
             if (ch->sli[i] < 0) continue;
             int r = c->compress_ratio[i], g0 = pb / r;
@@ -1565,36 +1820,16 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = vkc_kv_push(&ch->ks, ch->sli[i], &pt, 1, g0);
         }
         if (!ok) goto lost;
-        int pending = 0;
-        /* a chunk all before the prompt's tail stops after the cross-layer source
-         * (v41_prefill_tail): the layers after it run on the tail only */
-        int top = hi;
-        if (m->ptail_rows > 0 && m->ptail_after < hi - 1 && c0 + nr <= n - m->ptail_rows)
-            top = m->ptail_after + 1 > lo ? m->ptail_after + 1 : lo;   /* a second device's segment: none of it */
+        int pending = 0, top = v41c_top(m, ch, c0, nr, n);
         for (int i = lo; i < top && ok; i++) {
             Layer *l = &m->L[i];
-            if (pending) {                                 /* the FFN branch of the layer before */
-                VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-                ok = vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr);
-                pending = 0;
-            }
-            if (ok && l->engram_index >= 0) ok = v41c_engram(ch, m, i, nr, pb, er);
-            for (int k = 0; ok && k < T; k++) {
-                if (c->spec_targets[k] != i) continue;
-                VkcMhc mean = {nr, H, D, 0, 0, HD, 0, 0, 0, 0, k * D, T * D, 0, 0, 0.f, 0.f, 0.f};
-                ok = vkc_mhc(VKC_MHC_MEAN, ch->xs, NULL, NULL, NULL, ch->mh, &mean);
-            }
+            if (pending) { ok = v41c_ffn_post(ch, m, nr); pending = 0; }   /* the FFN branch of the layer before */
+            ok = ok && v41c_lead(ch, m, i, &f, er);
             double ta = now_s(), pt = prof_t(nr);
             unsigned long long ls = 0;
             int lk = 0;
             ColiVkTensor *rt = v41c_router(m, i);
-            ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr);
-            if (ok && look && i < V41_MAX_LAYERS) { lk = v41c_look(ch, m, i, &ls); ok = lk >= 0; }   /* A1a */
-            ok = ok && v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
-                 v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
-                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
-                 (!cand_out || i != cs || vkc_copy(ch->cmd, 0, ch->blist, 0, (size_t)nr * c->candidate_topk_blocks)) &&
-                 vkc_submit(0);   /* A1 */
+            ok = ok && v41c_layer(ch, m, i, &f, rt, cand_out, look, &lk, &ls) && vkc_submit(0);   /* A1 */
             if (ok && lk > 0) ok = v41c_look_take(ch, m, i, ls);
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
@@ -1607,17 +1842,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 int r = c->compress_ratio[i], g0 = pb / r, np = (pb + nr) / r - g0;
                 if (np > 0) memcpy(l->ckv + (size_t)g0 * hd, vkc_ptr(ch->cdn), (size_t)np * hd * sizeof(float));
             }
-            if (cand_out && i == cs) {                     /* the candidate source's blocks, as the CPU's readers' mask */
-                const int32_t *bl = (const int32_t *)vkc_ptr(ch->cmd);
-                int wc = (pb + nr) / c->compress_ratio[cs], wh = m->candidate_width, blk = c->candidate_block_size;
-                int tb = c->candidate_topk_blocks, top = wc < wh ? wc : wh;
-                for (int s = 0; s < nr; s++) {
-                    uint8_t *keep = m->candidates + (size_t)(c0 + s) * wh;
-                    memset(keep, 0, (size_t)wh);
-                    for (int k = 0; k < tb; k++)
-                        for (int b = bl[(size_t)s * tb + k], j = b * blk; b >= 0 && j < (b + 1) * blk && j < top; j++) keep[j] = 1;
-                }
-            }
+            if (cand_out && i == cs)   /* the CPU's readers' mask */
+                v41c_cand_mask(m, (const int32_t *)vkc_ptr(ch->cmd), pb, nr, c0);
             /* A2: the shared expert, while the host computes the routed experts */
             ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);
             double t1 = now_s();
@@ -1630,28 +1856,11 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = ok && vkc_begin();
             pending = 1;
         }
-        if (ok && pending) {
-            VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-            ok = vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr);
-        }
+        if (ok && pending) ok = v41c_ffn_post(ch, m, nr);
         ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
              (list_out < 0 || vkc_copy(ch->ld, 0, ch->list, 0, (size_t)nr * LR));
-        if (ok && last) {                                  /* what the host's state gets back */
-            for (int i = lo; i < hi && ok; i++) {
-                int q0 = E - W > start ? E - W : start, nq = E - q0;
-                VkcRegion *rg = malloc((size_t)nq * sizeof *rg);
-                if (!rg) { ok = 0; break; }
-                for (int q = q0; q < E; q++) rg[q - q0] = (VkcRegion){pc[i] + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
-                ok = vkc_copy_regions(ch->pull, ch->win[i], rg, nq);
-                free(rg);
-                if (!ok || !c->kv_source[i]) continue;
-                int r = c->compress_ratio[i], g0 = start / r, np = E / r - g0, ihd = c->index_head_dim, cw = ch->ks.on ? 0 : hd;
-                size_t at = pc[i] + pw;
-                ok = (cw == 0 || vkc_copy(ch->pull, at, ch->ckv[i], (size_t)g0 * hd, (size_t)np * hd)) &&
-                     vkc_copy(ch->pull, at + (size_t)np * cw, ch->ikey[i], (size_t)g0 * ihd, (size_t)np * ihd) &&
-                     (r <= 1 || vkc_copy(ch->pull, at + (size_t)np * (cw + ihd), ch->ring[i], 0, (size_t)2 * r * hd));
-            }
-        }
+        for (int i = lo; ok && last && i < hi; i++)   /* what the host's state gets back */
+            ok = v41c_pull(ch, m, i, start, E, pc, pw);
         ok = ok && vkc_submit(1);
         if (!ok) goto lost;
         const float *xd = (const float *)vkc_ptr(ch->xd), *hpd = (const float *)vkc_ptr(ch->hpd);
@@ -1661,15 +1870,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             memcpy(outs + (size_t)(all ? t : 0) * HD, xd + (size_t)s * HD, (size_t)HD * sizeof(float));
             memcpy(pres + (size_t)(all ? t : 0) * H, hpd + (size_t)s * hr, (size_t)H * sizeof(float));
         }
-        if (list_out >= 0) {   /* the index list the CPU's layers after N read (attention_run's values) */
-            const int32_t *ld = (const int32_t *)vkc_ptr(ch->ld);
-            int wrows = start == 0 ? n : W;
-            for (int s = 0; s < nr; s++)
-                for (int k = 0; k < list_w; k++) {
-                    int v = ld[(size_t)s * LR + W + k];
-                    m->shared_topk[(size_t)(c0 + s) * list_w + k] = v >= 0 ? v - ch->Wd + wrows : -1;
-                }
-        }
+        if (list_out >= 0) v41c_list_down(ch, m, (const int32_t *)vkc_ptr(ch->ld), c0, nr, start, n, list_w);
         for (int k = 0; k < T; k++) {   /* the chain layers' DSpark inputs (the other layers' fill the others) */
             if (!v41c_own(ch, c->spec_targets[k])) continue;
             const float *mh = (const float *)vkc_ptr(ch->mh);
@@ -1734,10 +1935,10 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         /* the experts this forward fetched: read from the files into the expert cache (the
          * expert I/O line's count), and the tier's uploads of streamed ones */
         unsigned long long eb = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED) - eb0, sb = vkt_stream_bytes() - sb0;
-        fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d: %llu submissions "
+        fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d%s: %llu submissions "
                         "(%llu cut by COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest "
                         "batch %.1f ms; %.2f s%s; experts fetched %.1f MB (%.2f MB a row), streamed to the device %.1f MB\n",
-                nmc, n, start, E - 1, rows, st1.frames - st0.frames,
+                nmc, n, start, E - 1, rows, lw ? ", layer by layer" : "", st1.frames - st0.frames,
                 st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0,
                 head_kept ? "; the head's copy kept beside it" : "", eb / 1e6, eb / 1e6 / n, sb / 1e6);
         v41c_mem_report(ch, m, E);

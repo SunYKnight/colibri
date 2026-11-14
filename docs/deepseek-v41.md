@@ -463,6 +463,7 @@ and costs the contention. Anything that tries again has to start from that.
 | `V41_DSPARK_MINACC` | 60 | percent of the drafts written that must be accepted over a window of ten for drafting to continue (a draft the gate left unverified counts as not accepted); below it, drafts pause for 64 tokens. 60 is the measured break-even, not a guess. |
 | `V41_DSPARK_GATE` | on | how many of a round's drafts are verified, from the head's confidence in each (see above). `0` verifies every draft. |
 | `V41_PREFILL_TAIL` | the exact tail (2414 rows on V4.1) | how many of a prompt's last rows the layers after layer 20 run on (see "The prompt's tail"). Unset: the exact tail, the same bits as every row. `0` runs every row; a smaller number (DeepSeek serves with 140) is faster and approximate. |
+| `V41_CHAIN_LAYERWISE` | 0 | `VK=1` with the dense chain: `1` runs a prompt forward of more chunks than one layer by layer, a layer's routed experts once for all its rows (see "Vulkan" below). |
 | `V41_SPEC_FORCE` | unset | oracle mode only: draft the reference's tokens (`1`), corrupt the last one (`2`), use the head's own (`3`), corrupt the first one (`4`) or a different one each round (`5`), to exercise the verification path on a fixture whose draft head is random. |
 
 ## Vulkan (`VK=1`)
@@ -502,6 +503,29 @@ after every forward), so rollbacks, prefix reuse and a lost device need nothing 
 Off by default on an integrated GPU (not measured on a V4.1 checkpoint); on the tiny
 fixtures every configuration gives the CPU's tokens (`tests/vulkan_engines.sh
 deepseek-chain`, `deepseek-chain-sanitize`).
+
+**A long prompt layer by layer** (`V41_CHAIN_LAYERWISE=1`, `v41c_lw`; off by default
+until measured on the checkpoint). Chunk by chunk, every chunk of a forward runs every
+layer, so a layer's routed experts are fetched (from the files, the RAM cache, the
+tier's streaming slots) once a chunk: a 37k-token cold prompt on a Radeon RX 6900 XT in
+chunks of about 2300 rows moved 111 MB of experts a token. Layer by layer, layer i runs
+over every chunk of the forward in order, then its routed experts run once for all the
+forward's rows (one `moe_run_at` step), and layer i + 1's frames add them into the
+streams first. A chunk's frame of a layer is the frame it gets chunk by chunk with the
+shared expert in it, so the device's ops see the same rows; a chunk's attention reads
+its layer's window ring, compressed rows and index keys of the chunks before it, which
+ran first. The host keeps what crosses layers, every row's: the streams after the
+attention's mHC post, the FFN site's mix, input, shared expert and routed rows, the
+router's scores, the index lists and the candidate blocks. The prompt's tail stays a
+chunk's own: the layers past the source layer run the chunks that reach it. With the
+experts on the CPU (`COLI_VK_TIER=0`) or the tier's per-row GEMV the logits are the
+chunk-by-chunk chain's bit for bit; with the tier an expert's rows of a whole layer
+reach its tiled GEMM (from `COLI_VK_TIER_GEMM_ROWS`, 16 rows) or a stream slot where a
+chunk's took the per-row GEMV, which moves the last bits (8.6e-7 of logits up to 2.6 on
+the 40-token fixture), never the tokens there. Not taken for a verify, a single chunk or
+a split KV mirror. Each prompt's `[VK] deepseek_v41 chain: a prompt of ...` line says
+`layer by layer`, and ends with the experts the forward fetched (`experts fetched N MB`,
+the expert I/O line's count, and `streamed to the device N MB`, the tier's uploads).
 
 ## Reusing a turn, and why it is asked for rather than assumed
 

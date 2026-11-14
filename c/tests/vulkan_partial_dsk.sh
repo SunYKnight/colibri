@@ -229,6 +229,12 @@ ptl_v41_cases() {
   # ---- the forward paths with N < L
   ptl_v41 "partial deepseek_v41 prompt in chunks of 3" 2 $L COLI_VK_CHAIN_ROWS=3 -- 8 dsv41_long/ref.json
   ptl_v41 "partial deepseek_v41 prompt in chunks of 7" 4 $L COLI_VK_CHAIN_ROWS=7 -- 2 dsv41_long/ref.json
+  for k in 2 4; do   # layer by layer: the streams, the candidate mask and the index list to the CPU's layers
+    ptl_v41 "partial deepseek_v41 a prompt layer by layer, $k of 6 layers" $k $L V41_CHAIN_LAYERWISE=1 COLI_VK_CHAIN_ROWS=3 \
+      -- 8 dsv41_long/ref.json
+    grep -q '^\[VK\] deepseek_v41 chain: a prompt of .*, layer by layer: ' vk.log ||
+      { grep '^\[VK\] deepseek_v41 chain' vk.log; fail "partial deepseek_v41 $k of 6 layers: no prompt ran layer by layer"; }
+  done
   ptl_v41 "partial deepseek_v41 cold experts streamed" 3 SNAP=dsv41_vlong $PF_FORCE COLI_VK_TIER_GB=0.0005 COLI_VK_CHAIN_ROWS=64 -- 2 dsv41_vlong/ref.json
   pf_check deepseek_v41 vk.log "partial deepseek_v41 cold experts streamed" forced
   for k in 2 4; do for f in 1 3 5; do
