@@ -772,8 +772,10 @@ static void frame_reclaim(VkcFrame *f) {
     for (int i = 0; i < f->ntmp; i++) buf_release(f->tmp[i]);
     f->ntmp = 0;
     f->stage_used = 0;
-    /* a frame beyond the ring gives its staging back: it may not be used again for long */
-    if (f->stage && f - KC.fr >= VKC_RING) { buf_release(f->stage); f->stage = NULL; }
+    /* A frame beyond the ring gives its staging back: it may not be used again for long. A ring
+     * frame keeps only a first-size staging: one a prompt chunk's upload grew is hundreds of MB of
+     * host-visible VRAM, and with VKC_RING 16 those took 1.3 GiB of the next chunk's room at 32k. */
+    if (f->stage && (f - KC.fr >= VKC_RING || f->stage->bytes > VKC_STAGE0)) { buf_release(f->stage); f->stage = NULL; }
     for (int i = 0; i < f->npools; i++) vkResetDescriptorPool(KC.dev, f->pools[i], 0);
     f->cur_pool = 0;
 }
