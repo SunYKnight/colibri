@@ -5298,13 +5298,6 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
      * that is the position the sequential decode would have run on its own, which is
      * what a divergence has to be compared against. */
     int trace_row = (g_trace >= 2 && n > 1) ? 0 : n - 1;
-    float *branch_in = xmalloc((size_t)n * dim * sizeof(float), "sublayer input");
-    float *branch_out = xmalloc((size_t)n * dim * sizeof(float), "sublayer output");
-    float *residual = xmalloc((size_t)n * hc * dim * sizeof(float), "residual copy");
-    float *pre = xmalloc((size_t)n * hc * sizeof(float), "hc pre");
-    float *post = xmalloc((size_t)n * hc * sizeof(float), "hc post");
-    float *comb = xmalloc((size_t)n * hc * hc * sizeof(float), "hc comb");
-    float *collapsed = xmalloc((size_t)dim * sizeof(float), "collapsed stream");
 
     /* What the DSpark head reads: the attention input of its target layers, the hc
      * copies averaged. Kept even when no draft head is loaded is pointless, so it is
@@ -5329,6 +5322,17 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 #endif
     if (tail > 0 && tail < n && chained > tail_after)   /* the chain took the tail past the source: its rows from here on */
         v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
+    /* A CPU layer's rows, made once the chain is through: when it ran every layer the
+     * head reads one row (every row with rows_out), and a long prompt's block does not
+     * hold them beside the chain's own */
+    int rows_cpu = chained < c->n_layers || rows_out ? n : 1;
+    float *branch_in = xmalloc((size_t)rows_cpu * dim * sizeof(float), "sublayer input");
+    float *branch_out = xmalloc((size_t)rows_cpu * dim * sizeof(float), "sublayer output");
+    float *residual = xmalloc((size_t)rows_cpu * hc * dim * sizeof(float), "residual copy");
+    float *pre = xmalloc((size_t)rows_cpu * hc * sizeof(float), "hc pre");
+    float *post = xmalloc((size_t)rows_cpu * hc * sizeof(float), "hc post");
+    float *comb = xmalloc((size_t)rows_cpu * hc * hc * sizeof(float), "hc comb");
+    float *collapsed = xmalloc((size_t)dim * sizeof(float), "collapsed stream");
     int stopped = 0;
     int ahead = 0;   /* the previous layer already collapsed this layer's attention input */
     for (int layer = chained; layer < c->n_layers; layer++) {

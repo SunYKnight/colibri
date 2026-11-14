@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: a forward the chain ran every layer of no longer allocates a
+  CPU layer's rows for every row of the prompt (the residual copy, a sublayer's
+  input and output, the hc mixes: 120 KB a row on V4.1 Flash, 0.94 GiB of an
+  8192-row block); they are made after the chain, for the rows the CPU still
+  runs or the head reads.
 - deepseek_v41: `V41_CHAIN_LAYERWISE=1` runs a prompt forward of more chunks
   than one layer by layer on the chain: each layer over every chunk in order,
   then its routed experts once for all the forward's rows. Chunk by chunk a
