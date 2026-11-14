@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: each prompt's chain line ends with the experts the forward
+  fetched: `experts fetched N MB (M MB a row)`, the bytes read into the expert
+  cache (the `expert I/O` line's count), and `streamed to the device N MB`, the
+  tier's uploads into its streaming slots. A prefill's A/B reads its traffic per
+  forward from it.
 - deepseek_v41: the chain keeps its device memory inside the driver's budget as
   the context grows. The compressed rows and index keys double at each power of
   two of positions; from 65536 on a Radeon RX 6900 XT they took memory the next

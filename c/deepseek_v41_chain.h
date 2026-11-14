@@ -1486,6 +1486,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     VkcStats st0; vkc_stats(&st0);
     if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
+    unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
     for (int c0 = 0; c0 < n; c0 += rows) {
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
          * starts the state over, on the host and on the device (model_reset, v41c_reset) */
@@ -1730,11 +1731,15 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     VkcStats st1;
     if (prompt && vkc_finish()) {   /* every frame's span read: what a driver's job timeout measures */
         vkc_stats(&st1);
+        /* the experts this forward fetched: read from the files into the expert cache (the
+         * expert I/O line's count), and the tier's uploads of streamed ones */
+        unsigned long long eb = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED) - eb0, sb = vkt_stream_bytes() - sb0;
         fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d: %llu submissions "
                         "(%llu cut by COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest "
-                        "batch %.1f ms; %.2f s%s\n", nmc, n, start, E - 1, rows, st1.frames - st0.frames,
+                        "batch %.1f ms; %.2f s%s; experts fetched %.1f MB (%.2f MB a row), streamed to the device %.1f MB\n",
+                nmc, n, start, E - 1, rows, st1.frames - st0.frames,
                 st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0,
-                head_kept ? "; the head's copy kept beside it" : "");
+                head_kept ? "; the head's copy kept beside it" : "", eb / 1e6, eb / 1e6 / n, sb / 1e6);
         v41c_mem_report(ch, m, E);
     } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
         vkc_stats(&st1);

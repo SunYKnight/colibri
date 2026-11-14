@@ -313,6 +313,9 @@ size_t vkt_stream_room(void);
 /* The longest batch or streamed sub-batch on the device in ms (its timestamps), since the
  * last call with reset: one submission each, what a driver's job timeout measures. */
 double vkt_peak_ms(int reset);
+/* The bytes of streamed experts uploaded into the staging slots so far (the run's line's
+ * stream total): a forward's share is the difference across it. */
+unsigned long long vkt_stream_bytes(void);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -432,6 +435,7 @@ static inline void vkt_stream_lend(void){}
 static inline void vkt_stream_unlend(void){}
 static inline size_t vkt_stream_room(void){return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
+static inline unsigned long long vkt_stream_bytes(void){return 0;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

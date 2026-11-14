@@ -1060,6 +1060,7 @@ double vkt_peak_ms(int reset) {
     if (reset) T.peak_ms = 0;
     return p;
 }
+unsigned long long vkt_stream_bytes(void) { return T.st_bytes; }
 /* a part of `rows` rows of one expert in GEMM rows: the GEMV route decodes the weights per row */
 static int st_work(int rows) { return rows >= T.gemm_rows ? rows : 4 * rows; }
 
