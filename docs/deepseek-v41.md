@@ -463,6 +463,7 @@ and costs the contention. Anything that tries again has to start from that.
 | `V41_DSPARK_MINACC` | 60 | percent of the drafts written that must be accepted over a window of ten for drafting to continue (a draft the gate left unverified counts as not accepted); below it, drafts pause for 64 tokens. 60 is the measured break-even, not a guess. |
 | `V41_DSPARK_GATE` | on | how many of a round's drafts are verified, from the head's confidence in each (see above). `0` verifies every draft. |
 | `V41_PREFILL_TAIL` | the exact tail (2414 rows on V4.1) | how many of a prompt's last rows the layers after layer 20 run on (see "The prompt's tail"). Unset: the exact tail, the same bits as every row. `0` runs every row; a smaller number (DeepSeek serves with 140) is faster and approximate. |
+| `V41_PREFILL_CHUNK` | 8192 | positions a text prefill runs per forward. A startup line says what a forward's rows take in host RAM against the room, and lowers a block past it (see "Vulkan" below). |
 | `V41_CHAIN_LAYERWISE` | 0 | `VK=1` with the dense chain: `1` runs a prompt forward of more chunks than one layer by layer, a layer's routed experts once for all its rows (see "Vulkan" below). |
 | `V41_SPEC_FORCE` | unset | oracle mode only: draft the reference's tokens (`1`), corrupt the last one (`2`), use the head's own (`3`), corrupt the first one (`4`) or a different one each round (`5`), to exercise the verification path on a fixture whose draft head is random. |
 
@@ -526,6 +527,20 @@ the 40-token fixture), never the tokens there. Not taken for a verify, a single 
 a split KV mirror. Each prompt's `[VK] deepseek_v41 chain: a prompt of ...` line says
 `layer by layer`, and ends with the experts the forward fetched (`experts fetched N MB`,
 the expert I/O line's count, and `streamed to the device N MB`, the tier's uploads).
+
+A forward is at most `V41_PREFILL_CHUNK` rows (8192), and layer by layer a bigger one
+fetches each layer's experts fewer times. Its host RAM a row, in floats (D the dim, H
+the hc streams, K the experts a token, E the routed experts, W the window, T DSpark's
+targets): `HD + H + T*D + n_layers` always (HD = H*D); layer by layer also `HD + 2H +
+H*H + 3D + E + W + index_topk + candidate_topk_blocks` between layers and `2*K*D + 3D +
+E + 9K` for a layer's routed step over the block; where the CPU runs layers (no chain,
+a partial one) also `HD + 2D + 2H + H*H + 2*q_lora + n_heads*head_dim + 2*head_dim +
+W + 2*index_topk` (and a partial chain's streams back, `HD + H`). On V4.1 Flash with
+DSpark: 140 KB a row on the chain (1.1 GiB at 8192 rows), 594 KB layer by layer (4.6
+GiB at 8192, 9.3 at 16384, 21.0 at 37000), 407 KB on the CPU. At startup a `[v41]
+prefill:` line says so against the room (MemAvailable, at most `RAM_GB` less what the
+process holds, less the expert cache's slots still to fill); a block past the room
+comes down to what fits, in multiples of 256 rows, and a second line says so.
 
 ## Reusing a turn, and why it is asked for rather than assumed
 

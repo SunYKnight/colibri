@@ -5126,12 +5126,16 @@ static void forward_with_image(Model *m, const int *ids, int n, float *logits,
 }
 
 /* V41_PREFILL_CHUNK: positions per forward in a text prefill (default 8192). One forward over the whole
- * prompt holds scratch linear in its length -- about 0.4 MB a position, 25 GB at 64k -- beside the cache. Every
- * chunk streams nearly every expert once, so fewer chunks read less: 8192 holds 3.3 GB of scratch. */
+ * prompt holds scratch linear in its length beside the cache (v41_prefill_ram says how much and lowers a
+ * block that does not fit). Every chunk streams nearly every expert once, so fewer chunks read less. */
+static int g_v41_block = -1;
 static int v41_prefill_chunk(void) {
-    static int n = -1;
-    if (n < 0) { const char *e = getenv("V41_PREFILL_CHUNK"); n = e ? atoi(e) : 8192; if (n < 1) n = 1; }
-    return n;
+    if (g_v41_block < 0) {
+        const char *e = getenv("V41_PREFILL_CHUNK");
+        g_v41_block = e ? atoi(e) : 8192;
+        if (g_v41_block < 1) g_v41_block = 1;
+    }
+    return g_v41_block;
 }
 
 /* A text-only prefill in chunks; the resumed path is the same computation as one forward. A served
@@ -5155,6 +5159,67 @@ static void forward_batch(Model *m, const int *ids, int n, float *logits) {
 #ifdef COLI_VULKAN
 #include "deepseek_v41_chain.h"   /* the layers as a dense chain on the device (COLI_VK_CHAIN) */
 #endif
+
+/* The host RAM a prompt forward holds a row beyond the caches, in bytes: the streams and
+ * their mix (forward_full's h and pre_mix), DSpark's input, the chain's index-key schedule;
+ * where the CPU runs layers (no chain, or a partial one) a CPU layer's rows (the residual
+ * copy, a sublayer's input and output, the hc mixes, attention_run's projections, queries
+ * and index lists) and a partial chain's streams back. Layer by layer (v41c_lw) also the
+ * streams between layers, the FFN site's mix, input, shared expert and routed rows, the
+ * router's scores, the index lists and candidate blocks, and a layer's routed step over the
+ * block's rows: moe_run_at's routing, moe_vk_block's contributions and shared rows, the
+ * tier's step (its token rows, their n_activated outputs, the routed sum). Chunk by chunk
+ * that step holds one chunk's rows, which the chain's chunk sizing bounds (and the CPU's,
+ * V41_MOE_ROWS): not counted here. */
+static size_t v41_prefill_row_bytes(const Model *m, int chain, int partial, int lw) {
+    const Cfg *c = &m->c;
+    size_t D = c->dim, H = c->hc_mult, HD = H * D, K = c->n_activated, E = c->n_routed, hr = 2 * H + H * H;
+    size_t IK = c->index_topk > 0 ? (size_t)c->index_topk : 0, LR = (size_t)c->window + IK, hd = c->head_dim;
+    size_t T = m->spec.active ? c->n_spec_targets : 0, f = HD + H + T * D + (size_t)c->n_layers;
+    if (!chain || partial)
+        f += HD + 2 * D + 2 * H + H * H + 2 * (size_t)c->q_lora + (size_t)c->n_heads * hd + 2 * hd + LR + IK +
+             (chain ? HD + H : 0);
+    if (lw) {
+        size_t tb = c->candidate_source >= 0 ? (size_t)c->candidate_topk_blocks : 0;
+        f += (partial ? 0 : HD) + hr + 3 * D + E + LR + tb;
+        f += 2 * K * D + 3 * D + E + 9 * K;
+    }
+    return f * sizeof(float);
+}
+/* The prefill block against the host RAM its forwards take (v41_prefill_row_bytes): the
+ * room is the free memory now (MemAvailable; with RAM_GB set, at most RAM_GB less what the
+ * process holds) less the expert cache's slots still to fill. A block past the room comes
+ * down to what fits, in steps of 256 rows and at least 256. Once, at startup, after the
+ * chain and the tier: one line says what it compared. */
+static void v41_prefill_ram(Model *m) {
+    const Cfg *c = &m->c;
+    int chain = 0, partial = 0, lw = 0;
+#ifdef COLI_VULKAN
+    chain = g_vk_chain != 0; partial = chain && g_v41_partial; lw = chain && v41c_lw_on();
+#endif
+    int block = v41_prefill_chunk();
+    size_t row = v41_prefill_row_bytes(m, chain, partial, lw), slot = 0;
+    for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
+    double G = 1073741824.0, free_b = compat_mem_available_gb() * 1e9, fill = 0;
+    for (int i = 0; m->cache && i < c->n_layers; i++)
+        if (m->cache[i].slot) fill += (double)(m->cache[i].cap - m->cache[i].n) * (double)slot;
+    const char *rg = getenv("RAM_GB");
+    int capped = rg && atof(rg) > 0;
+    double cap = capped ? atof(rg) * 1e9 - rss_gb() * 1e9 : 0;
+    double room = (capped && cap < free_b ? cap : free_b) - fill, need = (double)block * (double)row;
+    fprintf(stderr, "[v41] prefill: forwards of up to %d rows (V41_PREFILL_CHUNK)%s take %.1f KB of host RAM a row, "
+                    "%.2f GiB a forward; room %.2f GiB (free %.2f GiB%s, the expert cache's slots still to fill %.2f GiB)\n",
+            block, lw ? " layer by layer" : chain ? " on the chain" : "", row / 1024.0, need / G, room / G, free_b / G,
+            capped ? ", at most RAM_GB less what the process holds" : "", fill / G);
+    if (need <= room) return;
+    int fit = room > 0 ? (int)(room / (double)row / 256.0) * 256 : 0;
+    if (fit < 256) fit = 256;
+    if (fit >= block) return;
+    fprintf(stderr, "[v41] prefill: %d rows would take %.2f GiB of host RAM, past the room's %.2f GiB: forwards of up to %d "
+                    "rows (a lower V41_PREFILL_CHUNK, a higher RAM_GB or more free RAM keeps the block)\n",
+            block, need / G, room / G, fit);
+    g_v41_block = fit;
+}
 
 /* The prompt's tail past the cross-layer source (DeepSeek's "decoder SWA bounded replay"
  * in its deployment notes). From the first layer with compress_ratio 1 on
@@ -5324,7 +5389,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
     /* A CPU layer's rows, made once the chain is through: when it ran every layer the
      * head reads one row (every row with rows_out), and a long prompt's block does not
-     * hold them beside the chain's own */
+     * hold them beside the chain's own (v41_prefill_ram) */
     int rows_cpu = chained < c->n_layers || rows_out ? n : 1;
     float *branch_in = xmalloc((size_t)rows_cpu * dim * sizeof(float), "sublayer input");
     float *branch_out = xmalloc((size_t)rows_cpu * dim * sizeof(float), "sublayer output");
@@ -7632,6 +7697,7 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    v41_prefill_ram(&m);         /* after the chain and the tier: what a prompt's block takes */
 
     if (getenv("SERVE") && atoi(getenv("SERVE"))) {
         char path[1024];

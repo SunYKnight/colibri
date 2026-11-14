@@ -3449,6 +3449,13 @@ family_deepseek_chain() {
     COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
   FAULT_BACK=100 v41_lw_gate "chain deepseek_v41 device lost in a prompt layer by layer" SNAP=dsv41_long \
     COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
+  # the prefill block against the host RAM its forwards take (v41_prefill_ram): past the
+  # room (RAM_GB below what the process holds) forwards of 256 rows, and a line says so
+  v41_gate "chain deepseek_v41 the prefill block past RAM_GB" SNAP=dsv41_long RAM_GB=0.0001 V41_CHAIN_LAYERWISE=1 \
+    -- 8 dsv41_long/ref.json
+  grep -q '^\[v41\] prefill: forwards of up to 8192 rows (V41_PREFILL_CHUNK) layer by layer take ' vk.log &&
+    grep -q '^\[v41\] prefill: 8192 rows would take .* forwards of up to 256 rows' vk.log ||
+    { grep -a '\[v41\] prefill' vk.log; fail "chain deepseek_v41 the prefill block past RAM_GB: not lowered to 256 rows"; }
   # a prompt's frames cut to a row each (COLI_VK_CHAIN_SLICE=1): the CPU's tokens with the
   # tier, and without it the uncut chain's logits bit for bit; a device lost between cuts
   v41_gate "chain deepseek_v41 prompt frames cut to a row" SNAP=dsv41_long COLI_VK_CHAIN_SLICE=1 -- 8 dsv41_long/ref.json

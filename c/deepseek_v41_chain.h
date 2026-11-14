@@ -1508,7 +1508,7 @@ static void v41c_list_down(const V41Chain *ch, Model *m, const int32_t *ld, int 
  * the tier decides per expert (streamed to the device or kept on the CPU, the tiled GEMM
  * or the per-row GEMV), so the CPU's experts (COLI_VK_TIER=0) give the same logits bit for
  * bit. Not taken with a verify, a single chunk, or a split KV mirror (its windows follow
- * each chunk across every layer). */
+ * each chunk across every layer). The host RAM a row takes: v41_prefill_ram. */
 static int v41c_lw_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("V41_CHAIN_LAYERWISE"); on = e && atoi(e) > 0; }

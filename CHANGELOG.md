@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
+  of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
+  the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
+  expert cache's slots still to fill. A block past the room comes down to what
+  fits (multiples of 256, at least 256) and a second line says so. V4.1 Flash
+  with DSpark: 140 KB a row on the chain, 594 KB layer by layer (4.6 GiB at
+  8192 rows, 21 GiB at 37000), 407 KB on the CPU; the formula is in
+  docs/deepseek-v41.md.
 - deepseek_v41: a forward the chain ran every layer of no longer allocates a
   CPU layer's rows for every row of the prompt (the residual copy, a sublayer's
   input and output, the hc mixes: 120 KB a row on V4.1 Flash, 0.94 GiB of an
