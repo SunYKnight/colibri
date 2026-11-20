@@ -62,6 +62,7 @@ GGML_TYPE_MXFP4 = 39
 GGML_TYPE_NVFP4 = 40
 GGML_TYPE_Q1_0 = 41
 GGML_TYPE_Q2_0 = 42
+GGML_TYPE_F8_E4M3 = 43
 
 GGML_TYPE_RAW = {
     GGML_TYPE_F32: ("F32", 4),
@@ -72,6 +73,7 @@ GGML_TYPE_RAW = {
     GGML_TYPE_I64: ("I64", 8),
     GGML_TYPE_F64: ("F64", 8),
     GGML_TYPE_BF16: ("BF16", 2),
+    GGML_TYPE_F8_E4M3: ("F8_E4M3", 1),   # Hy4-flash's Engram table (upstream ggml)
 }
 
 # Block sizes and bytes-per-block verified against ggml-org/ggml

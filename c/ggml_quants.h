@@ -90,7 +90,7 @@ enum {
     GQ_IQ3_XXS = 18, GQ_IQ1_S = 19, GQ_IQ4_NL = 20, GQ_IQ3_S = 21, GQ_IQ2_S = 22,
     GQ_IQ4_XS = 23, GQ_I8 = 24, GQ_I16 = 25, GQ_I32 = 26, GQ_I64 = 27,
     GQ_F64 = 28, GQ_IQ1_M = 29, GQ_BF16 = 30, GQ_TQ1_0 = 34, GQ_TQ2_0 = 35,
-    GQ_MXFP4 = 39, GQ_NVFP4 = 40, GQ_Q1_0 = 41, GQ_Q2_0 = 42, GQ_TYPE_MAX = 43
+    GQ_MXFP4 = 39, GQ_NVFP4 = 40, GQ_Q1_0 = 41, GQ_Q2_0 = 42, GQ_F8_E4M3 = 43, GQ_TYPE_MAX = 44
 };
 
 typedef struct { const char *name; int blck; int bytes; int supported; } gq_type_info;
@@ -131,6 +131,7 @@ static const gq_type_info GQ_TYPES[GQ_TYPE_MAX] = {
     [GQ_NVFP4]   = { "NVFP4",   64,  36, 1 },
     [GQ_Q1_0]    = { "Q1_0",    128, 18, 1 },
     [GQ_Q2_0]    = { "Q2_0",    64,  18, 1 },
+    [GQ_F8_E4M3] = { "F8_E4M3", 1,   1, 1 },
 };
 
 /* Not GGUF types: a block type's rows interleaved in groups of 16 (gq_r16_*, below), made by
@@ -188,6 +189,16 @@ static inline float gq_f16(uint16_t h) {
 #endif
 }
 static inline float gq_bf16(uint16_t h) { uint32_t u = (uint32_t)h << 16; float r; memcpy(&r, &u, 4); return r; }
+/* ggml_f8_e4m3_to_fp32 (OCP FP8): |x| == 0x7F is NaN, exponent 0 subnormal (M * 2^-9). */
+static inline float gq_f8_e4m3(uint8_t x) {
+    const uint32_t ax = x & 0x7Fu, e = ax >> 3, m = ax & 7u;
+    float r;
+    if (ax == 0x7Fu) r = NAN;
+    else if (e == 0) r = (float)m * (1.0f / 512.0f);
+    else { uint32_t u = ((e + 120u) << 23) | (m << 20); memcpy(&r, &u, 4); }
+    uint32_t u; memcpy(&u, &r, 4); u |= (uint32_t)(x & 0x80u) << 24; memcpy(&r, &u, 4);
+    return r;
+}
 static inline uint16_t gq_rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static inline uint32_t gq_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 /* ggml_e8m0_to_fp32_half: the MXFP4 block exponent, already halved because
@@ -566,6 +577,7 @@ static int gq_dequant_row(int t, const uint8_t *src, float *dst, int64_t n) {
     if (t == GQ_F32) { memcpy(dst, src, (size_t)n * 4); return 0; }
     if (t == GQ_F16) { for (int64_t i = 0; i < n; i++) dst[i] = gq_f16(gq_rd16(src + 2 * i)); return 0; }
     if (t == GQ_BF16) { for (int64_t i = 0; i < n; i++) dst[i] = gq_bf16(gq_rd16(src + 2 * i)); return 0; }
+    if (t == GQ_F8_E4M3) { for (int64_t i = 0; i < n; i++) dst[i] = gq_f8_e4m3(src[i]); return 0; }
     gq_blk_fn f = gq_blk_decoder(t);
     if (!f || n % GQ_TYPES[t].blck) return -1;
     const int bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes;
@@ -601,7 +613,7 @@ static inline float gq_dot_f32(const float *a, const float *b, int64_t n) {
 /* Returns 0, or -1 for an unsupported type / shape (nothing written). */
 static int gq_matmul_f32(float *y, const float *x, const uint8_t *W, int t, int S, int I, int O) {
     const int64_t rb = gq_row_bytes(t, I);
-    if (rb < 0 || (t != GQ_F32 && t != GQ_F16 && t != GQ_BF16 && !gq_blk_decoder(t))) return -1;
+    if (rb < 0 || (t != GQ_F32 && t != GQ_F16 && t != GQ_BF16 && t != GQ_F8_E4M3 && !gq_blk_decoder(t))) return -1;
     #pragma omp parallel
     {
         float *row = (float *)malloc((size_t)I * sizeof(float));
