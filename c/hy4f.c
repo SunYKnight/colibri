@@ -62,6 +62,7 @@
 
 typedef struct {
     int n_layer, n_embd, n_vocab, n_dense, n_expert, n_used, n_lat, n_ff_exp;
+    int has_mtp;   /* the file has the draft layer blk.n_layer (nextn) and its geometry */
     int n_head[HY_MAXL];
     unsigned char swa[HY_MAXL];
     float clamp[HY_MAXL];
@@ -186,6 +187,18 @@ typedef struct {
     double t_attn, t_moe, t_eng, t_read, t_head, t_hc;
     long long forwards;
     size_t dense_bytes;
+    /* the draft layer L[n_layer] (HY4F_MTP): a plain residual over eh_proj of the next token's
+     * normed embedding and the trunk's final normed row; its own positions, the trunk's - 1 */
+    int mtp, spec;        /* loaded (HY4F_MTP 1 or 2); its drafts verified (1) or only counted (2) */
+    Mat eh_proj;
+    float *enorm, *hnorm, *sh_norm;
+    float *hlast;         /* the trunk's final normed row of its last position */
+    float *hpend;         /* an accepted draft's row, for the draft layer with its token tpend */
+    int tpend;
+    int draft;            /* the draft of the token the decode picks next (-1: none) */
+    double dconf, mtp_min;   /* the draft's probability; the least a verify is spent on */
+    uint64_t mtp_drafts, mtp_hits;
+    double t_mtp;
 } Model;
 
 static Model g_m;
@@ -326,6 +339,13 @@ static void cfg_load(Model *m) {
         c->clamp[i] = (float)arr_f(clamp, (uint64_t)i);
         c->eng_of[i] = -1;
     }
+    /* the draft layer (blk.n_layer, nextn) where the arrays reach it: a sparse layer */
+    if (nx && kv_scalar_i(nx) > 0 && c->n_layer < HY_MAXL && heads->n > (uint64_t)c->n_layer && clamp->n > (uint64_t)c->n_layer) {
+        c->n_head[c->n_layer] = (int)arr_f(heads, (uint64_t)c->n_layer);
+        c->clamp[c->n_layer] = (float)arr_f(clamp, (uint64_t)c->n_layer);
+        c->eng_of[c->n_layer] = -1;
+        c->has_mtp = 1;
+    }
     if (mi(m, "hyper_connection.count") != HY_HC) die("only %d hyper-connection streams are supported", HY_HC);
     if (mi(m, "expert_gating_func") != 2 || mi(m, "expert_shared_count") != 1 || mi(m, "attention.head_count_kv") != 1)
         die("unsupported Hy4 variant (gating %lld, shared experts %lld, kv heads %lld)", (long long)mi(m, "expert_gating_func"),
@@ -418,8 +438,9 @@ static void rope(float *v, int len, const float *inv, int n_rot, int pos) {
 }
 
 /* Slots a layer from the room left once the dense weights are in: the free memory now
- * (MemAvailable), or with RAM_GB set at most RAM_GB less what the process holds. */
-static int expert_cap_auto(Model *m, int64_t expert_bytes, int moe_layers) {
+ * (MemAvailable), or with RAM_GB set at most RAM_GB less what the process holds.
+ * row_bytes: a slot of every MoE layer (the draft layer's experts are bigger). */
+static int expert_cap_auto(Model *m, int64_t row_bytes) {
     long long avail = 0;
     FILE *f = fopen("/proc/meminfo", "r");
     if (f) {
@@ -430,7 +451,7 @@ static int expert_cap_auto(Model *m, int64_t expert_bytes, int moe_layers) {
     /* the state of a full context, the prompt's buffers and the OS */
     const Cfg *c = &m->c;
     double per_pos = 0;
-    for (int il = 0; il < c->n_layer; il++)
+    for (int il = 0; il < c->n_layer + m->mtp; il++)
         per_pos += 4.0 * (c->kv_rank + c->n_rot) + (m->L[il].has_idx ? 4.0 * c->idx_hd * (2.0 + 1.0 / c->kpool) : 0);
     const double reserve = 3e9 + per_pos * m->max_ctx;
     double room = (double)avail * 1024.0;
@@ -441,7 +462,7 @@ static int expert_cap_auto(Model *m, int64_t expert_bytes, int moe_layers) {
         fprintf(stderr, "[hy4f] RAM_GB %s: %.1f GB for the expert cache and the state\n", rg, room / 1e9);
     }
     room -= reserve;
-    int cap = room > 0 ? (int)(room / ((double)expert_bytes * moe_layers)) : 0;
+    int cap = room > 0 ? (int)(room / (double)row_bytes) : 0;
     if (cap < m->c.n_used) cap = m->c.n_used;
     return cap > m->c.n_expert ? m->c.n_expert : cap;
 }
@@ -499,20 +520,37 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
     m->out_norm = vec_load(m, "output_norm.weight", n);
     m->out_hc = hcw_load(m, "output_hc", HY_HC, 1);
     float *f_full = rope_freqs(c->rope_base, c->n_rot), *f_swa = rope_freqs(c->rope_base_swa, c->n_rot);
-    m->L = (Layer *)calloc((size_t)c->n_layer, sizeof(Layer));
+    const int mtp = env_int("HY4F_MTP", 0);
+    m->mtp = c->has_mtp && (mtp == 1 || mtp == 2);
+    m->spec = m->mtp && mtp == 1;
+    m->draft = m->tpend = -1;
+    {   /* HY4F_MTP_MIN: below it the verify's second row costs more than its expected token */
+        const char *e = getenv("HY4F_MTP_MIN");
+        m->mtp_min = e && *e ? atof(e) : 0.6;
+    }
+    m->L = (Layer *)calloc((size_t)c->n_layer + 1, sizeof(Layer));
     if (!m->L) die("out of memory");
-    int64_t ex_max = 0;
+    int64_t ex_max = 0, row_bytes = 0;
     int moe_layers = 0;
-    for (int il = 0; il < c->n_layer; il++) {
+    for (int il = 0; il < c->n_layer + m->mtp; il++) {
         Layer *l = &m->L[il];
+        const int mt = il == c->n_layer;   /* the draft layer: no hyper-connections, no Engram */
         char p[64], nm[160];
         snprintf(p, sizeof p, "blk.%d.", il);
 #define NM(s) (snprintf(nm, sizeof nm, "%s%s", p, s), nm)
         const int nh = c->n_head[il];
         l->nh = nh; l->swa = c->swa[il];
         l->inv_freq = l->swa ? f_swa : f_full;
-        snprintf(nm, sizeof nm, "blk.%d.hc_attn", il); l->hc_attn = hcw_load(m, nm, 2 * HY_HC, 2);
-        snprintf(nm, sizeof nm, "blk.%d.hc_ffn", il); l->hc_ffn = hcw_load(m, nm, 2 * HY_HC, 2);
+        if (!mt) {
+            snprintf(nm, sizeof nm, "blk.%d.hc_attn", il); l->hc_attn = hcw_load(m, nm, 2 * HY_HC, 2);
+            snprintf(nm, sizeof nm, "blk.%d.hc_ffn", il); l->hc_ffn = hcw_load(m, nm, 2 * HY_HC, 2);
+        } else {
+            m->eh_proj = mat_load(m, NM("nextn.eh_proj.weight"), 2 * n, n, 1);
+            m->enorm = vec_load(m, NM("nextn.enorm.weight"), n);
+            m->hnorm = vec_load(m, NM("nextn.hnorm.weight"), n);
+            m->sh_norm = vec_load(m, NM("nextn.shared_head_norm.weight"), n);
+            m->hlast = falloc(n); m->hpend = falloc(n);
+        }
         l->attn_norm = vec_load(m, NM("attn_norm.weight"), n);
         l->q_a = mat_load(m, NM("attn_q_a.weight"), n, c->q_lora, 1);
         l->q_a_norm = vec_load(m, NM("attn_q_a_norm.weight"), c->q_lora);
@@ -557,7 +595,7 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
             l->ffn_up = mat_load(m, NM("ffn_up.weight"), n, ff, 1);
             l->ffn_down = mat_load(m, NM("ffn_down.weight"), ff, n, 1);
         } else {
-            l->moe = 1; moe_layers++;
+            l->moe = 1; moe_layers += !mt;
             l->gate_inp = mat_load(m, NM("ffn_gate_inp.weight"), n, c->n_expert, 1);
             l->exp_bias = vec_load(m, NM("exp_probs_b.bias"), c->n_expert);
             l->routed_down = mat_load(m, NM("ffn_routed_down.weight"), n, c->n_lat, 1);
@@ -584,14 +622,15 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
                 l->ex_total += (l->ex_bytes[k] + 63) / 64 * 64;
             }
             if (l->ex_total > ex_max) ex_max = l->ex_total;
+            row_bytes += l->ex_total;
         }
 #undef NM
     }
     m->max_ctx = max_ctx;
-    if (cap <= 0) cap = moe_layers ? expert_cap_auto(m, ex_max, moe_layers) : 1;
+    if (cap <= 0) cap = moe_layers ? expert_cap_auto(m, row_bytes) : 1;
     if (cap > c->n_expert) cap = c->n_expert;
     m->ecap = cap;
-    for (int il = 0; il < c->n_layer; il++) {
+    for (int il = 0; il < c->n_layer + m->mtp; il++) {
         Layer *l = &m->L[il];
         if (!l->moe) continue;
         l->slot = (Slot *)calloc((size_t)cap, sizeof(Slot));
@@ -607,7 +646,7 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
         const int E = c->n_expert;
         int bad = 0;
         #pragma omp parallel for schedule(dynamic, 1) reduction(|:bad)
-        for (int64_t t = 0; t < (int64_t)c->n_layer * E; t++) {
+        for (int64_t t = 0; t < (int64_t)(c->n_layer + m->mtp) * E; t++) {
             Layer *l = &m->L[t / E];
             const int e = (int)(t % E);
             Slot *sl = l->moe ? &l->slot[e] : NULL;
@@ -621,7 +660,7 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
         }
         if (bad) die("the expert preload could not read or hold every expert");
         fprintf(stderr, "[hy4f] every routed expert in RAM in %.1fs (%.1f GB; HY4F_PRELOAD=0: as they are routed)\n",
-                now_s() - tp, (double)ex_max * E * moe_layers / 1e9);
+                now_s() - tp, (double)row_bytes * E / 1e9);
     }
     if (c->eng_n) {
         m->eng_tab = tensor_need(m, "per_layer_token_embd.weight");
@@ -642,10 +681,10 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
     m->toks = (int *)malloc(sizeof(int) * (size_t)max_ctx);
     if (!m->toks) die("out of memory");
     ablate_load(m);
-    fprintf(stderr, "[hy4f] %d layers (%d MoE), %d experts top-%d, %d vocab; resident %.2f GB in %.1fs; "
+    fprintf(stderr, "[hy4f] %d layers (%d MoE%s), %d experts top-%d, %d vocab; resident %.2f GB in %.1fs; "
             "experts %.2f MB each, %d slots a layer (%.1f GB at most); context %d\n",
-            c->n_layer, moe_layers, c->n_expert, c->n_used, c->n_vocab, (double)m->dense_bytes / 1e9, now_s() - t0,
-            (double)ex_max / 1e6, cap, (double)ex_max * cap * moe_layers / 1e9, max_ctx);
+            c->n_layer, moe_layers, m->mtp ? ", the draft layer" : "", c->n_expert, c->n_used, c->n_vocab,
+            (double)m->dense_bytes / 1e9, now_s() - t0, (double)ex_max / 1e6, cap, (double)row_bytes * cap / 1e9, max_ctx);
 }
 
 /* ---------------- matrix products ---------------- */
@@ -731,7 +770,7 @@ static void dump(const char *name, int il, const float *v, int64_t n) {
 static void state_grow(Model *m, int need) {
     const Cfg *c = &m->c;
     const int kw = c->kv_rank + c->n_rot;
-    for (int il = 0; il < c->n_layer; il++) {
+    for (int il = 0; il < c->n_layer + m->mtp; il++) {
         Layer *l = &m->L[il];
         if (l->cap_pos >= need) continue;
         int cap = l->cap_pos ? l->cap_pos : 256;
@@ -1374,8 +1413,9 @@ static void moe_mix(Model *m, int il, const float *logits, const float *rin, int
         for (int k = 0; k < K; k++) wt[(int64_t)s * K + k] = pr[si[k]] / sum * c->exp_scale;
         free(pr); free(sc);
     }
-    for (int s = 0; s < S; s++) rt_count(il, sel + (int64_t)s * K, K);   /* the history, when kept */
-    if (vkt_ready()) hy_vk_moe(m, il, rin, S, sel, wt, mix);
+    /* the draft layer's experts stay on the CPU and out of the history (the tier's layers) */
+    if (il < c->n_layer) for (int s = 0; s < S; s++) rt_count(il, sel + (int64_t)s * K, K);   /* the history, when kept */
+    if (vkt_ready() && il < c->n_layer) hy_vk_moe(m, il, rin, S, sel, wt, mix);
     else {
         float *contrib = falloc((int64_t)S * K * nl);
         const float **rows = (const float **)malloc(sizeof(float *) * (size_t)S * K);
@@ -1424,8 +1464,9 @@ static void dense_ffn(Model *m, int il, const float *h, int S, float *out) {
 
 /* ---------------- forward ---------------- */
 
-/* S tokens at the end of the held sequence; logits of the last one into `logits` (NULL: none). */
-static void forward(Model *m, const int *ids, int S, float *logits) {
+/* S tokens at the end of the held sequence: logits[nlog][n_vocab] of the last nlog rows (NULL:
+ * none; nlog <= HYC_HEAD_ROWS), hout[S][n_embd] every row's final normed state (NULL: none). */
+static void forward(Model *m, const int *ids, int S, float *logits, int nlog, float *hout) {
     const Cfg *c = &m->c;
     const int n = c->n_embd, p0 = m->n_past;
     if (p0 + S > m->max_ctx) die("context full: %d + %d positions past %d", p0, S, m->max_ctx);
@@ -1454,7 +1495,7 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
     }
     /* the layers the chain runs (hy4f_chain.h), from the first; the CPU the rest */
     int head = 0;
-    const int il0 = hyc_forward(m, x, S, p0, erows, elive, logits, &head);
+    const int il0 = hyc_forward(m, x, S, p0, erows, elive, logits, nlog, hout, &head);
     if (il0 == 0) hyc_lower(m, p0);   /* the CPU writes these positions' state */
     for (int il = il0; il < c->n_layer; il++) {
         Layer *l = &m->L[il];
@@ -1492,18 +1533,19 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
     m->n_past = p0 + S;
     m->forwards++;
     double t0 = now_s();
-    if (!head && (logits || g_dump)) {
-        /* the head: only the rows asked for (every row while dumping) */
-        const int r0 = g_dump ? 0 : S - 1, nr = S - r0;
+    if (!head && (logits || hout || g_dump)) {
+        /* the head: only the rows asked for (every row while dumping or keeping them) */
+        const int r0 = g_dump || hout ? 0 : S - nlog, nr = S - r0;
         float *xh = x + (int64_t)r0 * HY_HC * n;
         if (m->abl.v) for (int s = 0; s < nr; s++) ablate_apply(m, c->n_layer, xh + (int64_t)s * HY_HC * n);
         hc_in(m, &m->out_hc, m->out_norm, xh, nr, h, NULL, -1);
         if (g_dump) for (int s = 0; s < nr; s++) dump("result_norm", -1, h + (int64_t)s * n, n);
+        if (hout) memcpy(hout, h, sizeof(float) * (size_t)S * n);
         if (logits) {
             float *lg = g_dump ? falloc((int64_t)nr * c->n_vocab) : logits;
-            mm(lg, &m->out_w, g_dump ? h : h + (int64_t)(nr - 1) * n, g_dump ? nr : 1);
+            mm(lg, &m->out_w, g_dump ? h : h + (int64_t)(nr - nlog) * n, g_dump ? nr : nlog);
             if (g_dump) {
-                memcpy(logits, lg + (int64_t)(nr - 1) * c->n_vocab, sizeof(float) * (size_t)c->n_vocab);
+                memcpy(logits, lg + (int64_t)(nr - nlog) * c->n_vocab, sizeof(float) * (size_t)nlog * c->n_vocab);
                 free(lg);
             }
         }
@@ -1512,10 +1554,76 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
     free(x); free(h); free(y); free(post); free(erows); free(elive);
 }
 
+/* ---------------- the draft layer (MTP) ---------------- */
+
+/* The draft layer over T pairs at its positions p..p+T-1: tok[t] the token at trunk position
+ * p + t + 1, hrow[t] the trunk's final normed row at p + t (llama.cpp's hy-v4-flash graph_mtp:
+ * eh_proj of enorm(embedding) | hnorm(row), then a sparse layer with a plain residual). logits
+ * (NULL: none): the trunk's head after shared_head_norm on the last pair, the draft of trunk
+ * position p + T + 1. */
+static void mtp_forward(Model *m, int p, const int *tok, const float *hrow, int T, float *logits) {
+    const Cfg *c = &m->c;
+    const int n = c->n_embd, il = c->n_layer;
+    const Layer *l = &m->L[il];
+    const double t0 = now_s();
+    state_grow(m, p + T);
+    float *cat = falloc((int64_t)T * 2 * n), *x = falloc((int64_t)T * n), *h = falloc((int64_t)T * n), *y = falloc((int64_t)T * n);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) {
+        float *e = cat + (int64_t)t * 2 * n;
+        gq_dequant_row(m->tok_embd.t, m->tok_embd.w + (int64_t)tok[t] * m->tok_embd.rb, e, n);
+        rmsnorm(e, e, m->enorm, n, c->eps);
+        rmsnorm(e + n, hrow + (int64_t)t * n, m->hnorm, n, c->eps);
+    }
+    mm(x, &m->eh_proj, cat, T);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) rmsnorm(h + (int64_t)t * n, x + (int64_t)t * n, l->attn_norm, n, c->eps);
+    attention(m, il, h, T, p, y);
+    for (int64_t i = 0; i < (int64_t)T * n; i++) x[i] += y[i];
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) rmsnorm(h + (int64_t)t * n, x + (int64_t)t * n, l->ffn_norm, n, c->eps);
+    moe(m, il, h, T, y);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) {
+        float *xs = x + (int64_t)t * n, *ys = y + (int64_t)t * n;
+        rmsnorm(ys, ys, l->post_ffw_norm, n, c->eps);
+        for (int i = 0; i < n; i++) xs[i] += ys[i];
+    }
+    if (logits) {
+        rmsnorm(h, x + (int64_t)(T - 1) * n, m->sh_norm, n, c->eps);
+        if (!hyc_head_row(m, h, logits)) mm(logits, &m->out_w, h, 1);
+    }
+    free(cat); free(x); free(h); free(y);
+    m->t_mtp += now_s() - t0;
+}
+
+/* The draft of the token after nt, the token at position n_past (the trunk's last row is
+ * m->hlast): the draft layer at position n_past - 1, after the pair a verify left for it
+ * (its accepted draft's, at n_past - 2) when there is one. */
+static int mtp_draft(Model *m, int nt) {
+    const int n = m->c.n_embd, two = m->tpend >= 0;
+    float *lg = falloc(m->c.n_vocab), *rows = falloc(2 * n);
+    const int tok[2] = { two ? m->tpend : nt, nt };
+    memcpy(rows, two ? m->hpend : m->hlast, sizeof(float) * (size_t)n);
+    memcpy(rows + n, m->hlast, sizeof(float) * (size_t)n);
+    mtp_forward(m, m->n_past - 1 - two, tok, rows, 1 + two, lg);
+    const int d = argmax_v(lg, m->c.n_vocab);
+    double z = 0;
+    for (int i = 0; i < m->c.n_vocab; i++) z += exp((double)lg[i] - lg[d]);
+    m->dconf = 1.0 / z;
+    free(lg); free(rows);
+    m->tpend = -1;
+    m->mtp_drafts++;
+    return d;
+}
+
 /* A prompt: forwards of HY4F_CHUNK positions, at most the chain's block when it runs the
  * layers (its block by default); logits after the last. HY4F_CHUNK_LOGITS=path: every
  * forward's last-row logits appended there (a prompt's predictions in the prompt's own
- * arithmetic, for comparing two builds position by position). */
+ * arithmetic, for comparing two builds position by position). With the draft layer, each
+ * forward's rows and the tokens after them go through it too (its pairs but the last row's,
+ * whose token the decode picks), in parts of HY_MTP_ROWS. */
+#define HY_MTP_ROWS 1024
 static void prefill(Model *m, const int *ids, int n, float *logits) {
     int chunk = env_int("HY4F_CHUNK", hyc_block(m, 512));
     if (hyc_block(m, chunk) < chunk) chunk = hyc_block(m, chunk);
@@ -1523,19 +1631,65 @@ static void prefill(Model *m, const int *ids, int n, float *logits) {
     const char *cl = getenv("HY4F_CHUNK_LOGITS");
     FILE *cf = cl && *cl ? fopen(cl, "ab") : NULL;
     if (cl && *cl && !cf) die("HY4F_CHUNK_LOGITS %s: %s", cl, strerror(errno));
+    const int ne = m->c.n_embd;
+    float *hb = m->mtp ? falloc((int64_t)chunk * ne) : NULL;
     for (int at = 0; at < n; at += chunk) {
-        const int k = n - at < chunk ? n - at : chunk;
-        forward(m, ids + at, k, at + k == n || cf ? logits : NULL);
+        const int k = n - at < chunk ? n - at : chunk, p = m->n_past;
+        forward(m, ids + at, k, at + k == n || cf ? logits : NULL, 1, hb);
         if (cf && fwrite(logits, sizeof(float), (size_t)m->c.n_vocab, cf) != (size_t)m->c.n_vocab) die("HY4F_CHUNK_LOGITS: write failed");
+        if (hb) {
+            const int pairs = at + k < n ? k : k - 1;
+            for (int t = 0; t < pairs; t += HY_MTP_ROWS)
+                mtp_forward(m, p + t, ids + at + t + 1, hb + (int64_t)t * ne, pairs - t < HY_MTP_ROWS ? pairs - t : HY_MTP_ROWS, NULL);
+            memcpy(m->hlast, hb + (int64_t)(k - 1) * ne, sizeof(float) * (size_t)ne);
+        }
     }
     if (cf) fclose(cf);
+    free(hb);
 }
 
 /* Keep the first len positions of the held sequence (every per-position array is indexed by
  * position, so nothing past len is read again). */
 static void truncate_to(Model *m, int len) {
     if (len < m->n_past) m->n_past = len;
+    m->tpend = -1;
     hyc_lower(m, len);
+}
+
+/* After nt (the token at position n_past, picked): the logits of the token after it. With
+ * the draft layer and two (room for two more tokens, greedy): nt and the draft layer's guess
+ * of the next token in one forward (HY4F_MTP=1); the guess is returned when the trunk's own
+ * pick agrees (both are in the sequence then, the logits of the token after the guess), else
+ * the guess's row is dropped and -1. A guess below HY4F_MTP_MIN (its probability, 0.6) gets
+ * no verify: at 10.6k a verify's second row cost 43 ms against 77 a token, and guesses under
+ * 0.6 held 30% of them. HY4F_MTP=2 only counts the guesses (mtp_count). */
+static int decode_next(Model *m, int nt, float *logits, int two) {
+    const int V = m->c.n_vocab, n = m->c.n_embd;
+    if (!m->mtp) { forward(m, &nt, 1, logits, 1, NULL); return -1; }
+    const int d = mtp_draft(m, nt);
+    if (!two || !m->spec || m->dconf < m->mtp_min) {
+        m->draft = d;
+        forward(m, &nt, 1, logits, 1, m->hlast);
+        return -1;
+    }
+    const int p = m->n_past, ids[2] = { nt, d };
+    float *lg = falloc(2 * (int64_t)V), *hh = falloc(2 * (int64_t)n);
+    forward(m, ids, 2, lg, 2, hh);
+    const int ok = argmax_v(lg, V) == d;
+    if (ok) {   /* the guess's pair goes to the draft layer with the next draft */
+        memcpy(m->hpend, hh, sizeof(float) * (size_t)n);
+        m->tpend = d;
+        m->mtp_hits++;
+    } else truncate_to(m, p + 1);
+    memcpy(logits, lg + (int64_t)ok * V, sizeof(float) * (size_t)V);
+    memcpy(m->hlast, hh + (int64_t)ok * n, sizeof(float) * (size_t)n);
+    free(lg); free(hh);
+    return ok ? d : -1;
+}
+
+static void mtp_count(Model *m, int nt) {
+    if (m->draft >= 0) m->mtp_hits += nt == m->draft;
+    m->draft = -1;
 }
 
 static void stats_line(Model *m, const char *what, double wall, int tokens) {
@@ -1545,6 +1699,11 @@ static void stats_line(Model *m, const char *what, double wall, int tokens) {
             what, tokens, wall, wall > 0 ? tokens / wall : 0.0, m->t_attn, m->t_hc, m->t_moe, m->t_read,
             (unsigned long long)m->ex_hits, (unsigned long long)m->ex_miss, (double)m->ex_bytes / 1e6, m->t_eng,
             (unsigned long long)m->eng_hits, (unsigned long long)m->eng_miss, m->t_head);
+    if (m->mtp)
+        fprintf(stderr, "[hy4f] %s: the draft layer %.2fs, %llu of %llu drafts the next token (%.1f%%)\n", what, m->t_mtp,
+                (unsigned long long)m->mtp_hits, (unsigned long long)m->mtp_drafts,
+                m->mtp_drafts ? 100.0 * (double)m->mtp_hits / (double)m->mtp_drafts : 0.0);
+    m->t_mtp = 0; m->mtp_hits = m->mtp_drafts = 0;
     m->t_attn = m->t_hc = m->t_moe = m->t_read = m->t_eng = m->t_head = 0;
     m->ex_hits = m->ex_miss = m->ex_bytes = m->eng_hits = m->eng_miss = 0;
 }
@@ -1731,8 +1890,11 @@ static void serve_turn(Model *m, Tok *T, Req *q, const char *gguf_path) {
     int gen = 0, limited = 1;
     char buf[512];
     double t1 = now_s();
+    int held = -1;   /* an accepted draft: in the sequence already, the logits its successor's */
     for (int s = 0; s < max_tok; s++) {
-        const int nt = pick_tok(logits, c->n_vocab, -1);
+        const int fed = held >= 0, nt = fed ? held : pick_tok(logits, c->n_vocab, -1);
+        held = -1;
+        mtp_count(m, nt);
         if (is_stop(nt)) { limited = 0; break; }
         const int nb = tok_decode(T, &nt, 1, buf, (int)sizeof buf - 1);
         coli_serve_write_data(stdout, q->id, buf, (size_t)(nb > 0 ? nb : 0));
@@ -1745,7 +1907,7 @@ static void serve_turn(Model *m, Tok *T, Req *q, const char *gguf_path) {
         }
         if (cancelled) { limited = 0; break; }
         if (s == max_tok - 1 || m->n_past + 1 >= m->max_ctx) break;
-        forward(m, &nt, 1, logits);
+        if (!fed) held = decode_next(m, nt, logits, g_temp <= 0 && m->n_past + 2 < m->max_ctx);
     }
     const double dt = now_s() - t0;
     hy_vk_report(m, "turn");
@@ -1877,15 +2039,18 @@ int main(int argc, char **argv) {
     stats_line(m, "prompt", now_s() - t0, np);
     printf("output tokens:");
     double t1 = now_s();
-    int gen = 0;
+    int gen = 0, held = -1;   /* held: an accepted draft (serve_turn's) */
     for (int s = 0; s < ngen; s++) {
         if (lf && fwrite(logits, sizeof(float), (size_t)m->c.n_vocab, lf) != (size_t)m->c.n_vocab) die("HY4F_LOGITS: write failed");
-        const int nt = argmax_v(logits, m->c.n_vocab);
+        const int fed = held >= 0, nt = fed ? held : argmax_v(logits, m->c.n_vocab);
+        held = -1;
+        mtp_count(m, nt);
         printf(" %d", nt);
         fflush(stdout);
         gen++;
         if (is_stop(nt) || s == ngen - 1 || m->n_past + 1 >= ctx) break;
-        forward(m, &nt, 1, logits);
+        /* HY4F_LOGITS: a forward a token, so the file has every step's logits */
+        if (!fed) held = decode_next(m, nt, logits, !lf && m->n_past + 2 < ctx);
     }
     printf("\n");
     hy_vk_report(m, "run");

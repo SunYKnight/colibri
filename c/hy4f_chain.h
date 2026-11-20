@@ -68,7 +68,7 @@ typedef struct {
     ColiVkTensor *ohc, *head;
     const float *inv_swa, *inv_full;
     /* the block's rows */
-    VkcBuf *xs, *pf, *sh, *mixu, *lgd, *rind, *kd, *vd, *gd, *pld, *cs, *wl, *vv, *vgt, *hl, *xd;
+    VkcBuf *xs, *pf, *sh, *mixu, *lgd, *rind, *kd, *vd, *gd, *pld, *cs, *wl, *vv, *vgt, *hl, *xd, *hn;
     /* a chunk's rows */
     VkcBuf *mix, *pre, *pa, *col, *h, *qa, *q, *kv, *qcat, *att, *gt, *av, *y, *fg, *fu, *ik, *iq, *iw, *sc, *sl;
     VkcBuf *er, *ekv, *sig;
@@ -77,6 +77,8 @@ typedef struct {
     double t_dev, t_host;
     VkcFit fit;
 } HyChain;
+
+#define HYC_HEAD_ROWS 4   /* the rows a forward's head takes at most (a verify's) */
 
 static HyChain g_hc;
 
@@ -272,7 +274,7 @@ static int hyc_bufs(const Model *m, size_t *count) {
         { &ch->gd, B * ih, VKC_DOWN }, { &ch->pld, (B / kp + 2) * ih, VKC_DOWN },
         { &ch->cs, (2 * B + B / kp + 2) * nr, VKC_DEV }, { &ch->wl, B * (size_t)(ch->W + 1), VKC_DEV },
         { &ch->vv, (B + kp) * ih, VKC_DEV }, { &ch->vgt, (B + kp) * ih, VKC_DEV },
-        { &ch->hl, (size_t)c->n_vocab, VKC_DOWN },
+        { &ch->hl, (size_t)HYC_HEAD_ROWS * c->n_vocab, VKC_DOWN }, { &ch->hn, B * n, VKC_DOWN },
         { &ch->mix, R * 2 * HY_HC, VKC_DEV }, { &ch->pre, R * HY_HC, VKC_DEV }, { &ch->pa, R * HY_HC, VKC_DEV },
         { &ch->col, R * n, VKC_DEV }, { &ch->h, R * n, VKC_DEV }, { &ch->qa, R * (size_t)c->q_lora, VKC_DEV },
         { &ch->q, R * nh * kl, VKC_DEV }, { &ch->kv, R * kw, VKC_DEV }, { &ch->qcat, R * nh * kw, VKC_DEV },
@@ -625,19 +627,33 @@ static int hyc_layer(const Model *m, int il, const HcF *f, const float *erows, c
            vkc_matmul(cl->r_down, ch->h, 0, ch->rind, (size_t)f->c0 * c->n_lat, nr);
 }
 
-/* the head on the block's last row: output_hc, output_norm, the output matrix (or the
- * normed row down, for the host's) */
-static int hyc_head_rec(const Model *m, int S) {
+/* The head's site on the chunk's last nr rows (output_hc, output_norm) into ch->h; keep: those
+ * normed rows into ch->hn too (the draft layer reads them); then the output matrix on the
+ * last nhead of them (or those normed rows down, for the host's). */
+static int hyc_head_rec(const Model *m, const HcF *f, int nr, int nhead, int keep) {
     const Cfg *c = &m->c;
     HyChain *ch = &g_hc;
-    const int n = c->n_embd, HD = HY_HC * n, xo = (S - 1) * HD;
+    const int n = c->n_embd, HD = HY_HC * n, r0 = f->c0 + f->nr - nr, xo = r0 * HD;
     int ok = 1;
     if (m->abl.v) {
-        VkcHy4Ablate ap = { 1, HY_HC, n, xo, HD, c->n_layer * HY_HC * m->abl.k * n, m->abl.k, m->abl.scale };
+        VkcHy4Ablate ap = { nr, HY_HC, n, xo, HD, c->n_layer * HY_HC * m->abl.k * n, m->abl.k, m->abl.scale };
         ok = vkc_hy4_ablate(ch->xs, ch->dir, &ap);
     }
-    return ok && hyc_site(m, 1, xo, ch->ohc, HY_HC, ch->o_ohc, NULL, 0, ch->o_onorm) &&
-           (ch->head ? vkc_matmul(ch->head, ch->h, 0, ch->hl, 0, 1) : vkc_copy(ch->hl, 0, ch->h, 0, (size_t)n));
+    const size_t ho = (size_t)(nr - nhead) * n;
+    return ok && hyc_site(m, nr, xo, ch->ohc, HY_HC, ch->o_ohc, NULL, 0, ch->o_onorm) &&
+           (!keep || vkc_copy(ch->hn, (size_t)r0 * n, ch->h, 0, (size_t)nr * n)) &&
+           (!nhead || (ch->head ? vkc_matmul(ch->head, ch->h, ho, ch->hl, 0, nhead) : vkc_copy(ch->hl, 0, ch->h, ho, (size_t)nhead * n)));
+}
+
+/* The output matrix on the device for one normed row h of the host's (the draft layer's):
+ * logits; 0 when the chain has no device head (the host's then). */
+static int hyc_head_row(const Model *m, const float *h, float *logits) {
+    HyChain *ch = &g_hc;
+    if (!ch->on || !ch->head) return 0;
+    const int ok = vkc_begin() && vkc_write(ch->h, 0, h, sizeof(float) * (size_t)m->c.n_embd) &&
+                   vkc_matmul(ch->head, ch->h, 0, ch->hl, 0, 1) && vkc_submit(0) && vkc_finish();
+    if (ok) memcpy(logits, vkc_ptr(ch->hl), sizeof(float) * (size_t)m->c.n_vocab);
+    return ok;
 }
 
 /* The device's copies of layer il's state before a forward from p0 of S rows: room for its
@@ -748,7 +764,8 @@ static void hyc_pull(Model *m, int il, int p0, int S) {
     cl->pvalid = g1;
 }
 
-static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const unsigned char *elive, float *logits) {
+static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const unsigned char *elive, float *logits, int nlog,
+                   float *hout) {
     const Cfg *c = &m->c;
     HyChain *ch = &g_hc;
     const int n = c->n_embd, HD = HY_HC * n, N = ch->n, L = c->n_layer, R = ch->R, nch = (S + R - 1) / R;
@@ -759,7 +776,7 @@ static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const 
     if (!vkc_reserve(&ch->sc, sizeof(float) * (size_t)R * ch->sc_row, VKC_DEV) || !vkc_begin()) return 0;
     for (int il = 0; il < N; il++) if (!hyc_sync(m, il, p0, S)) return 0;
     if (!hyc_tables(m, p0, S) || !vkc_write(ch->xs, 0, x, sizeof(float) * (size_t)S * HD)) return 0;
-    const int want_head = N == L && logits;
+    const int want_head = N == L && (logits || hout);
     for (int il = 0; il <= N; il++) {
         double t0 = now_s();
         for (int k = 0; k < nch; k++) {
@@ -768,7 +785,9 @@ static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const 
             if (il > 0 && m->L[il - 1].moe && !hyc_ffn_add(m, il - 1, &f)) return 0;
             if (il < N && !hyc_layer(m, il, &f, erows, elive)) return 0;
             if (il == N && N < L && !vkc_copy(ch->xd, (size_t)f.c0 * HD, ch->xs, (size_t)f.c0 * HD, (size_t)f.nr * HD)) return 0;
-            if (il == N && k == nch - 1 && want_head && !hyc_head_rec(m, S)) return 0;
+            /* the head's site: every row when their normed rows are kept, else the last nlog */
+            const int last = k == nch - 1, nhead = last && logits ? nlog : 0;
+            if (il == N && want_head && (hout || last) && !hyc_head_rec(m, &f, hout ? f.nr : nlog, nhead, hout != NULL)) return 0;
             if (!vkc_submit(0)) return 0;
             /* while a prompt layer's last chunk runs, the tier loads the experts it will likely stream */
             if (il < N && k == nch - 1 && S > 1 && m->L[il].moe && vkt_ready()) vkt_stream_prefetch(il, S);
@@ -792,14 +811,15 @@ static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const 
     }
     if (N < L) memcpy(x, vkc_ptr(ch->xd), sizeof(float) * (size_t)S * HD);
     else if (want_head) {
-        if (ch->head) memcpy(logits, vkc_ptr(ch->hl), sizeof(float) * (size_t)c->n_vocab);
-        else {
-            float *hr = falloc(n);
-            memcpy(hr, vkc_ptr(ch->hl), sizeof(float) * (size_t)n);
-            mm(logits, &m->out_w, hr, 1);
+        if (logits && ch->head) memcpy(logits, vkc_ptr(ch->hl), sizeof(float) * (size_t)nlog * c->n_vocab);
+        else if (logits) {
+            float *hr = falloc((int64_t)nlog * n);
+            memcpy(hr, vkc_ptr(ch->hl), sizeof(float) * (size_t)nlog * n);
+            mm(logits, &m->out_w, hr, nlog);
             free(hr);
         }
-        ch->heads += ch->head != NULL;
+        if (hout) memcpy(hout, vkc_ptr(ch->hn), sizeof(float) * (size_t)S * n);
+        ch->heads += logits && ch->head != NULL;
     }
     return 1;
 }
@@ -807,13 +827,18 @@ static int hyc_run(Model *m, float *x, int S, int p0, const float *erows, const 
 /* The chain's layers for the forward's S rows (positions p0..) from the streams x: the
  * first layer the CPU runs (0: not taken, x untouched; c->n_layer: every layer, and *head
  * set when the logits are in, or none were asked for). */
-static int hyc_forward(Model *m, float *x, int S, int p0, const float *erows, const unsigned char *elive, float *logits, int *head) {
+static int hyc_forward(Model *m, float *x, int S, int p0, const float *erows, const unsigned char *elive, float *logits, int nlog,
+                       float *hout, int *head) {
     HyChain *ch = &g_hc;
     *head = 0;
     if (!ch->on || g_dump || S > ch->B || (ch->prompts_only && S <= 2)) return 0;
-    const long long prev = S > 1 ? vkc_slice(hyc_slice()) : vkc_slice_step(hyc_slice());
-    const int ok = hyc_run(m, x, S, p0, erows, elive, logits);
-    if (S > 1) vkc_slice(prev); else vkc_slice_step(prev);
+    /* a decode step or a verify (the draft layer's): the decode's GEMVs for every row, its
+     * bits; the GEMM took a 2-row verify's [3072 x 16384] in 2.7 ms against 0.24 */
+    const int dec = S <= HYC_HEAD_ROWS;
+    const long long prev = dec ? vkc_slice_step(hyc_slice()) : vkc_slice(hyc_slice());
+    if (dec) vkc_gemm_rows(0);
+    const int ok = hyc_run(m, x, S, p0, erows, elive, logits, nlog, hout);
+    if (dec) { vkc_gemm_rows(-1); vkc_slice_step(prev); } else vkc_slice(prev);
     if (!ok) {
         fprintf(stderr, "[VK] hy4f chain: a frame failed (%s): the CPU runs the layers from now on\n",
                 vkc_lost() ? "the device was lost" : "an op refused");
@@ -832,9 +857,10 @@ static int hyc_forward(Model *m, float *x, int S, int p0, const float *erows, co
 static inline void hyc_start(Model *m) { (void)m; }
 static inline void hyc_lower(Model *m, int pos) { (void)m; (void)pos; }
 static inline int hyc_block(Model *m, int def) { (void)m; return def; }
+static inline int hyc_head_row(const Model *m, const float *h, float *logits) { (void)m; (void)h; (void)logits; return 0; }
 static inline int hyc_forward(Model *m, float *x, int S, int p0, const float *erows, const unsigned char *elive, float *logits,
-                              int *head) {
-    (void)m; (void)x; (void)S; (void)p0; (void)erows; (void)elive; (void)logits;
+                              int nlog, float *hout, int *head) {
+    (void)m; (void)x; (void)S; (void)p0; (void)erows; (void)elive; (void)logits; (void)nlog; (void)hout;
     *head = 0;
     return 0;
 }

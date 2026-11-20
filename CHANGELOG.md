@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: MTP speculative decoding with the draft layer blk.42 (`HY4F_MTP=1`;
+  `2` only counts its guesses; off by default). The draft layer runs on the CPU
+  (eh_proj, its sparse attention with its own keys at trunk position - 1, its
+  Q3_K experts) and the head on the device. Each greedy step verifies the
+  token and the guess in one 2-row chain forward, on the decode GEMVs
+  (`vkc_gemm_rows(0)`: the GEMM took 2.7 ms where the GEMV takes 0.2). Guesses
+  below `HY4F_MTP_MIN` (probability, 0.6) skip the verify. RX 6900 XT + 5900X,
+  chat prompt of 9.7K tokens: decode 12.65 -> 14.50 tok/s, 82% of guesses
+  accepted; with the expert tier off, 64 greedy tokens match the plain decode
+  exactly. The prompt pays for the draft layer's keys: 229 -> 176 tok/s.
+
+- hy4f: IQ2_XXS and IQ2_S decode rows with the signs on the activation
+  (bit-identical): decode at 10.6K 11.4 -> 11.9-12.1 tok/s.
+
 - vulkan: fmt 15, int8 codes with the file's f16 scale per 32 two a word (a
   Q8_0 split at its own 34 bytes per 32 weights), in `chain_gemv.comp` and
   `chain_gemm_q8.comp` (`vkc_i8h_ready`); hy4f takes it with
