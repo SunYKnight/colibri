@@ -88,17 +88,19 @@ static long long hyc_slice(void) {
 }
 
 /* ---- the matrices -------------------------------------------------------------------- */
-/* A matrix's device form: a GGUF block type as its blocks (100 + type), f32 10, bf16 11, f16
- * 14; for the per-head reader (vkc_mla_hgemm) Q8_0 as int8 with a scale per 32 (13, the same
- * numbers) and any other type as floats. -1: none. */
+/* A matrix's device form: Q8_0 as int8 with a scale per 32 (13, the same numbers, the codes
+ * 16-byte aligned: the decode GEMV reads them at chain_gemv.comp's 16 bytes a lane, where the
+ * file's 34-byte blocks took chain_gemv_bd's unaligned words at about half the memory's rate;
+ * a prompt's rows go to chain_gemm_q8.comp either way; the f32 scales cost the tier about 270
+ * experts: HY4F_Q8_SPLIT=0 keeps the blocks), any other GGUF block type as its blocks (100 +
+ * type), f32 10, bf16 11, f16 14; for the per-head reader (vkc_mla_hgemm) Q8_0 split and any
+ * other type as floats. -1: none. */
 static int hyc_fmt(int t, int I, int hgemv, int *gs) {
     const int b = gq_r16_base(t), base = b >= 0 ? b : t;
     *gs = 0;
     if (base == GQ_F32) return 10;
-    if (hgemv) {
-        if (base == GQ_Q8_0 && I % 32 == 0) { *gs = 32; return 13; }
-        return 10;
-    }
+    if (base == GQ_Q8_0 && I % 32 == 0 && (hgemv || env_int("HY4F_Q8_SPLIT", 1))) { *gs = 32; return 13; }
+    if (hgemv) return 10;
     if (base == GQ_BF16) return 11;
     if (base == GQ_F16) return 14;
     const int be = coli_vk_block_elems(100 + base);

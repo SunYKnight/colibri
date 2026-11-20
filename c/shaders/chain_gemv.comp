@@ -3,6 +3,7 @@
 // dequant(W[o,i]), the qmatmul.comp contract (same bindings, push constants and weight
 // layout) for the formats a dense trunk uses, read 16 bytes per lane per step:
 //   1  int8 rows, one scale per row (16 weights per step)
+//   13 int8 rows, one scale per gs inputs, gs a multiple of 16 (16 per step)
 //   4  int4 in groups of 64, nibble - 8, low nibble = even column (32 per step)
 //   10 f32 (4 per step), 11 bf16 and 14 f16, low half = even column (8 per step)
 //   12 fp8 e4m3, one scale per gs inputs, gs a power of two from 16 (16 per step)
@@ -107,6 +108,28 @@ vec4 rowpart(int o, int nq, int q0, int qs, int nrow) {
                 }
             }
         }
+    } else if (p.fmt == 13) {
+        // int8 with a scale per gs inputs (gs a multiple of 16: a step in one group): fmt 1's
+        // four loads in flight, each step's 16 products times its group's scale
+        for (int q = q0; q < nq; q += 4 * qs) {
+            uvec4 wv0 = w4[rb + q];
+            uvec4 wv1 = q + qs < nq ? w4[rb + q + qs] : uvec4(0u);
+            uvec4 wv2 = q + 2 * qs < nq ? w4[rb + q + 2 * qs] : uvec4(0u);
+            uvec4 wv3 = q + 3 * qs < nq ? w4[rb + q + 3 * qs] : uvec4(0u);
+            [[unroll]] for (int t = 0; t < 4; t++) {
+                int qq = q + t * qs;
+                if (qq >= nq) break;
+                uvec4 w = t == 0 ? wv0 : t == 1 ? wv1 : t == 2 ? wv2 : wv3; int xb = qq * 4;
+                float sc = scale[o * ng + (qq * 16) / p.gs];
+                [[unroll]] for (int r = 0; r < NR; r++) if (r < nrow) {
+                    vec4 x0 = XV(r, xb), x1 = XV(r, xb + 1), x2 = XV(r, xb + 2), x3 = XV(r, xb + 3);
+                    a0[r] += (x0.x * sb(w.x, 0) + x0.y * sb(w.x, 8) + x0.z * sb(w.x, 16) + x0.w * sb(w.x, 24)) * sc;
+                    a1[r] += (x1.x * sb(w.y, 0) + x1.y * sb(w.y, 8) + x1.z * sb(w.y, 16) + x1.w * sb(w.y, 24)) * sc;
+                    a2[r] += (x2.x * sb(w.z, 0) + x2.y * sb(w.z, 8) + x2.z * sb(w.z, 16) + x2.w * sb(w.z, 24)) * sc;
+                    a3[r] += (x3.x * sb(w.w, 0) + x3.y * sb(w.w, 8) + x3.z * sb(w.w, 16) + x3.w * sb(w.w, 24)) * sc;
+                }
+            }
+        }
     } else if (p.fmt == 4) {
         for (int q = q0; q < nq; q += qs) {
             uvec4 w = w4[rb + q]; int xb = q * 8;
@@ -175,7 +198,7 @@ void main() {
     int nrow = NR == 1 ? 1 : min(nr, p.S - s0);
     int tid = int(gl_LocalInvocationID.x);
     int nq = p.rowWords / 4;                            // uvec4 steps per row
-    int per = p.fmt == 1 || p.fmt == 12 ? 16 : p.fmt == 4 ? 32 : p.fmt == 11 || p.fmt == 14 ? 8 : 4;   // values a step
+    int per = p.fmt == 1 || p.fmt == 12 || p.fmt == 13 ? 16 : p.fmt == 4 ? 32 : p.fmt == 11 || p.fmt == 14 ? 8 : 4;   // values a step
     int nx4 = nq * per / 4, i4 = p.I / 4;              // padded x length in vec4s
     g_xb = s0 * i4; g_i4 = i4; g_xr = nx4 + nx4 / 8 + 1;
     if (XG == 0) {

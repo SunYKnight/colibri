@@ -1629,13 +1629,22 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     x->last_frame = y->last_frame = KC.serial;
     struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
     int ok;
+    /* int8 with a scale per 32 (a Q8_0 split into codes and scales): a prompt's rows in
+     * integers (chain_gemm_q8.comp), as matmul_bd takes the file's blocks */
+    VkPipeline q8 = Sw > 4 && KC.gemm_rows != 0 && ti->fmt == 13 && ti->gs == 32 && ti->I % 32 == 0 ? gq8_pipe() : VK_NULL_HANDLE;
+    if (q8) {
+        KC.kind = PK_GEMM;
+        ok = record(q8, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 63) / 64), 1);
+        KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.gemm_q8 += ok;
+        return ok;
+    }
     /* the vectorized GEMV where the row is whole 16-byte steps: x staged where the row fits
      * the staging with its pads, else read from its buffer (xg); fp8 where a scale group is
      * whole steps, a power of two for the shader's shift (COLI_VK_CHAIN_GEMV_FP8=0: not) */
     const char *e8 = ti->fmt == 12 ? getenv("COLI_VK_CHAIN_GEMV_FP8") : NULL;
     int fp8 = ti->fmt == 12 && !(e8 && *e8 == '0') && ti->gs >= 16 && !(ti->gs & (ti->gs - 1));
-    int per = ti->fmt == 1 || fp8 ? 16 : ti->fmt == 4 ? 32 : ti->fmt == 11 || ti->fmt == 14 ? 8
-            : ti->fmt == 10 ? 4 : 0;
+    int per = ti->fmt == 1 || fp8 || (ti->fmt == 13 && ti->gs > 0 && ti->gs % 16 == 0) ? 16 : ti->fmt == 4 ? 32
+            : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
     int xg = (ti->rowWords / 4) * per / 4 + (ti->rowWords / 4) * per / 32 > KC.gemv4_xs;
     int v4 = path < 0 && KC.gemv4 && per && ti->rowWords % 4 == 0 && ti->I % 4 == 0 &&
              (ti->fmt != 4 || (ti->gs > 0 && ti->gs % 32 == 0)) && (xg ? KC.gemv4x : KC.gemv4);

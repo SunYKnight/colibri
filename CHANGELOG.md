@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: the chain holds its Q8_0 matrices split into 16-byte-aligned int8 codes
+  and an f32 scale per 32 (`HY4F_Q8_SPLIT=0`: the file's blocks); the decode
+  GEMV reads them through `chain_gemv.comp` (new fmt 13 path) instead of the
+  block decoder's unaligned words (Q8_0 16384 x 3072: 205 GB/s before), and
+  `chain_gemm_q8.comp` takes them for prompts. RX 6900 XT, 10582-token prompt:
+  decode 9.0-9.7 -> 11.3 tok/s, short prompt 12.4 -> 14.2; prompt 187 -> 169
+  tok/s (the scales take 0.5 GB: the tier holds 3190 experts, not 3461).
+
 - vulkan: Q8_0's prompt GEMM on the dense chain in packed 4 x 8 integer
   products (`chain_gemm_q8.comp`: x quantized per 32 as the CPU's activations,
   the CPU's integers and scales) where the device has them and no matrix units

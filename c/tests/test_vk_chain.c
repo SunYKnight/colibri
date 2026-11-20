@@ -134,6 +134,14 @@ static void test_matmul(int fmt, int S, int I, int O, size_t xo, size_t yo) {
             W[(size_t)o * I + i] = (v - 8) * sc[o * ng + i / 64];
         }
         codes = q;
+    } else if (fmt == 13) {              /* int8, one scale per 32 (a Q8_0 split) */
+        gs = 32; int ng = I / 32;
+        int8_t *q = malloc((size_t)O * I); sc = malloc((size_t)O * ng * sizeof *sc);
+        for (int o = 0; o < O; o++) for (int g = 0; g < ng; g++) sc[o * ng + g] = 0.002f + (rnd() % 100) / 20000.f;
+        for (int o = 0; o < O; o++) for (int i = 0; i < I; i++) {
+            q[(size_t)o * I + i] = (int8_t)((int)(rnd() % 255) - 127); W[(size_t)o * I + i] = q[(size_t)o * I + i] * sc[o * ng + i / 32];
+        }
+        codes = q;
     } else if (fmt == 10) {
         float *w = fvec((size_t)O * I, 0.05f); memcpy(W, w, (size_t)O * I * sizeof(float)); codes = w;
     } else {                             /* 11 bf16 */
@@ -3681,7 +3689,9 @@ static void test_matmul_bd(int t, int S, int I, int O) {
     free(w); free(W); free(x); free(y); free(ref);
 }
 /* The dense GEMV in the CPU's integer form (chain_gemv_bd_i8: vkc_moe_set_idot(1)) against
- * gq_matmul's integer path (gq_quant_act's int8 rows, gq_dot's integer sums) */
+ * gq_matmul's integer path (gq_quant_act's int8 rows, gq_dot's integer sums); g_bd_split: a
+ * Q8_0 split into int8 codes and a scale per 32 (fmt 13, as hy4f's chain holds it) */
+static int g_bd_split;
 static void test_matmul_bd_i8(int t, int S, int I, int O) {
     int fmt = 100 + t, bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes;
     size_t rb = (size_t)gq_row_bytes(t, I);
@@ -3692,7 +3702,20 @@ static void test_matmul_bd_i8(int t, int S, int I, int O) {
     float *x = fvec((size_t)S * I, 1.f), *ref = malloc((size_t)S * O * sizeof *ref);
     gq_matmul(ref, x, w, t, S, I, O);
     ColiVkTensor *tt = NULL;
-    if (!coli_vk_tensor_ensure(&tt, w, NULL, fmt, I, O, 0)) { CHECK(0, "matmul_bd i8 %s: upload", gq_type_name(t)); free(w); free(x); free(ref); return; }
+    int8_t *q8 = NULL; float *q8s = NULL;
+    if (g_bd_split && t == GQ_Q8_0) {
+        q8 = malloc((size_t)O * I); q8s = malloc((size_t)O * (I / 32) * sizeof *q8s);
+        for (int o = 0; o < O; o++) for (int b = 0; b < I / 32; b++) {
+            const uint8_t *blk = w + (size_t)o * rb + (size_t)b * 34;
+            uint16_t h; memcpy(&h, blk, 2);
+            q8s[(size_t)o * (I / 32) + b] = gq_f16(h);
+            memcpy(q8 + (size_t)o * I + (size_t)b * 32, blk + 2, 32);
+        }
+    }
+    if (!(q8 ? coli_vk_tensor_ensure(&tt, q8, q8s, 13, I, O, 32) : coli_vk_tensor_ensure(&tt, w, NULL, fmt, I, O, 0))) {
+        CHECK(0, "matmul_bd i8 %s: upload", gq_type_name(t)); free(w); free(x); free(ref); free(q8); free(q8s); return;
+    }
+    free(q8); free(q8s);
     VkcBuf *xb = up(x, (size_t)S * I), *yb = vkc_buf((size_t)S * O * 4, VKC_DEV);
     VkcStats s0, s1; vkc_stats(&s0);
     vkc_moe_set_idot(1);
@@ -3731,6 +3754,9 @@ static void test_bd(void) {
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
         if (t == GQ_Q8_0) {   /* a prompt's rows in integers (chain_gemm_q8.comp), partial tiles every way */
             test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 130, 2560, 160); test_matmul_bd_i8(t, 300, 1280, 200);
+            g_bd_split = 1;   /* and split into codes and scales (fmt 13) */
+            test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 300, 1280, 200);
+            g_bd_split = 0;
         }
     }
     printf("matmul_bd: %zu block types\n", sizeof types / sizeof *types);
@@ -4558,6 +4584,9 @@ int main(int argc, char **argv) {
         test_matmul(fmts[k], 2, 20480, 40, 0, 0);        /* a row past the staging: x from its buffer, a row a workgroup */
         test_matmul(fmts[k], 1, 20480, 1100, 0, 0);      /* the same with rows to spread over the workgroups */
     }
+    /* int8 with a scale per 32 (hy4f's Q8_0 split): chain_gemv.comp's decode rows */
+    test_matmul(13, 1, 192, 70, 0, 0); test_matmul(13, 3, 128, 96, 64, 128); test_matmul(13, 2, 64, 33, 3, 5);
+    test_matmul(13, 2, 3072, 40, 0, 0); test_matmul(13, 2, 20480, 40, 0, 0); test_matmul(13, 1, 20480, 1100, 0, 0);
     {
         int vf[5] = {1, 4, 10, 11, 14};
         for (int k = 0; k < 5; k++) {
