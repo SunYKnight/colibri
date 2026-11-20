@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: a prompt's streamed experts come from the slot cache, read into it when
+  it holds every expert of a layer (no copy, and the decode after the prompt
+  finds them in RAM), and a cache with free slots fills them before it gives up
+  an expert the device holds. RX 6900 XT, 10582-token prompt: 101.1 -> 110.8
+  tok/s, decode after it 8.35 -> 9.92 tok/s; 37.4 -> 45.7 GB resident.
+
 - hy4f: with `COLI_VULKAN=1` the dense layers run on the Vulkan chain
   (`hy4f_chain.h`): the hyper-connection sites, the gated MLA with sinks over a
   sliding layer's window ring or a sparse layer's indexer groups, the Engram

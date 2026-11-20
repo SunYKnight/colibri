@@ -1135,14 +1135,15 @@ static void experts_fetch(Model *m, int il, const int *eids, int n, uint8_t **bu
         else miss[nmiss++] = i;
     }
     for (int k = 0; k < nmiss; k++) {
-        /* RAM short: first a slot whose expert the Vulkan tier holds (vkt_ram_first) */
-        int best = -1, dev = 0;
+        /* a free slot first; RAM short: a slot whose expert the Vulkan tier holds
+         * (vkt_ram_first), else the least recently used */
+        int best = -1, rank = 0;
         for (int s = 0; s < m->ecap; s++) {
             if (l->slot[s].stamp == now) continue;
-            const int d = l->slot[s].eid >= 0 && vkt_ram_first(il, l->slot[s].eid);
-            if (best < 0 || d > dev || (d == dev && l->slot[s].stamp < l->slot[best].stamp)) { best = s; dev = d; }
+            const int r = l->slot[s].eid < 0 ? 2 : vkt_ram_first(il, l->slot[s].eid);
+            if (best < 0 || r > rank || (r == rank && l->slot[s].stamp < l->slot[best].stamp)) { best = s; rank = r; }
         }
-        if (dev) vkt_ram_gave();
+        if (rank == 1) vkt_ram_gave();
         if (best < 0) die("expert cache: no free slot (cap %d)", m->ecap);
         Slot *sl = &l->slot[best];
         if (sl->eid >= 0) l->where[sl->eid] = -1;

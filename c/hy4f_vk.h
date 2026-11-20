@@ -8,9 +8,9 @@
  * go to the device as one batch while the CPU computes the other pairs, and every pair lands
  * in contrib[row][rank], which moe() sums in rank order: the sum's order never depends on what
  * was resident. Each expert the CPU computed passes its slot to the tier (vkt_note), which may
- * promote it. Streaming (a big prompt chunk's cold experts uploaded and computed there) reads
- * experts into buffers of their own, never the slot cache, so a streamed expert never evicts
- * one the CPU half of the step holds.
+ * promote it. Streaming (a big prompt chunk's cold experts uploaded and computed there) takes
+ * the experts from the slot cache, read into it when the cache holds a whole layer, else into
+ * buffers of their own, so a streamed expert never evicts one the CPU half of the step holds.
  *
  * History: the routing counts (route_trace.h) go to COLI_USAGE, else <SNAP>/.coli_usage, after
  * every serve turn and run; the next start warms the device from them, the hottest first. */
@@ -22,6 +22,7 @@
 
 static char g_vk_usage[2100];   /* the history's path; empty = none */
 static uint64_t g_vk_dec_routes, g_vk_dec_dev;
+static double g_vk_t[2][3];   /* [prompt, decode] expert steps: issue, CPU, join (s) */
 
 static VktExpertSrc hy_vk_src(const Layer *l, const uint8_t *b) {
     return (VktExpertSrc){ b + l->ex_off[0], b + l->ex_off[1], b + l->ex_off[2], NULL, NULL, NULL };
@@ -59,20 +60,30 @@ static void hy_vk_ram_given(void *ctx, size_t bytes) {
             "%d slots a layer, not %d\n", bytes / 1073741824.0, cap, was);
 }
 
-/* Experts eids[0..n) of a layer into buffers of their own (*h, freed by release): a copy of
- * the slot when the cache holds it, else read from the GGUF, every part in parallel. */
+/* Experts eids[0..n) of a layer for the tier to stream: the slot cache's buffers where it holds
+ * them. A miss is read into the cache when it holds every expert of a layer (a whole layer then
+ * crosses the disk once a run), else into a buffer of its own (*h, freed by release), so a
+ * streamed expert never evicts one the CPU half of the step holds. The cache's buffers stay
+ * valid until the layer's next experts_fetch: the tier copies them out before it loads more. */
 static int hy_vk_load_batch(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h) {
     Model *m = (Model *)ctx;
     Layer *l = &m->L[layer];
     if (n > 64) n = 64;
     uint8_t *buf[64];
+    if (m->ecap >= m->c.n_expert) {
+        experts_fetch(m, layer, eids, n, buf);
+        for (int i = 0; i < n; i++) { srcs[i] = hy_vk_src(l, buf[i]); h[i] = NULL; }
+        return n;
+    }
     int miss[64], nmiss = 0;
     for (int i = 0; i < n; i++) {
+        const int s = l->where[eids[i]];
+        h[i] = NULL;
+        if (s >= 0) { buf[i] = l->slot[s].buf; continue; }
         buf[i] = (uint8_t *)aligned_alloc(64, (size_t)l->ex_total);
         if (!buf[i]) die("out of memory for a streamed expert");
-        const int s = l->where[eids[i]];
-        if (s >= 0) memcpy(buf[i], l->slot[s].buf, (size_t)l->ex_total);
-        else miss[nmiss++] = i;
+        h[i] = buf[i];
+        miss[nmiss++] = i;
     }
     int bad = 0;
     #pragma omp parallel for schedule(dynamic, 1) reduction(|:bad)
@@ -81,7 +92,7 @@ static int hy_vk_load_batch(void *ctx, int layer, const int *eids, int n, VktExp
         bad |= gguf_read(&m->g, l->ex[part], buf[i] + l->ex_off[part], (int64_t)eids[i] * l->ex_bytes[part], l->ex_bytes[part]) != 0;
     }
     if (bad) die("expert read failed (layer %d)", layer);
-    for (int i = 0; i < n; i++) { srcs[i] = hy_vk_src(l, buf[i]); h[i] = buf[i]; }
+    for (int i = 0; i < n; i++) srcs[i] = hy_vk_src(l, buf[i]);
     return n;
 }
 
@@ -244,15 +255,20 @@ static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel,
         const float *xb = rin + (int64_t)s0 * nl;
         const int *ib = sel + (int64_t)s0 * K;
         float *cb = contrib + (int64_t)s0 * K * nl;
+        const double t0 = now_s();
         const int ndev = vkt_issue(il, xb, rows, K, ib, taken);
+        const double t1 = now_s();
         for (int i = 0; i < n; i++) want[i] = !taken[i];
         experts_cpu(m, il, xb, rows, ib, want, cb);
+        const double t2 = now_s();
         if (ndev && !vkt_join(dev)) {   /* the batch failed (the tier stops): those pairs here */
             experts_cpu(m, il, xb, rows, ib, taken, cb);
             memset(taken, 0, (size_t)n);
         }
         for (int i = 0; i < n; i++)
             if (taken[i]) memcpy(cb + (int64_t)i * nl, dev[i], sizeof(float) * (size_t)nl);
+        double *t = g_vk_t[rows == 1];
+        t[0] += t1 - t0; t[1] += t2 - t1; t[2] += now_s() - t2;
         if (rows == 1) {
             g_vk_dec_routes += (uint64_t)n;
             for (int i = 0; i < n; i++) g_vk_dec_dev += taken[i];
@@ -261,7 +277,9 @@ static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel,
     free(taken); free(want); free(dev);
 }
 
-/* The tier's line for a run or a turn, with the decode steps' share on the device. */
+/* The tier's line for a run or a turn, with the decode steps' share on the device, and where
+ * the host's expert steps spent their time: the issue (a prompt step's streaming loads and
+ * uploads), the CPU's pairs, the join (the device's rest and the rows back). */
 static void hy_vk_report(Model *m, const char *scope) {
     if (!vkt_ready()) return;
     vkt_report(scope, (unsigned long long)m->ex_hits, (unsigned long long)m->ex_miss);
@@ -269,7 +287,12 @@ static void hy_vk_report(Model *m, const char *scope) {
         fprintf(stderr, "[VK] hy4f: decode: %.1f%% of the routed experts on the device (%llu of %llu)\n",
                 100.0 * (double)g_vk_dec_dev / (double)g_vk_dec_routes, (unsigned long long)g_vk_dec_dev,
                 (unsigned long long)g_vk_dec_routes);
+    for (int d = 0; d < 2; d++)
+        if (g_vk_t[d][0] + g_vk_t[d][1] + g_vk_t[d][2] > 0)
+            fprintf(stderr, "[VK] hy4f: %s expert steps: issue %.2fs, CPU %.2fs, join %.2fs\n", d ? "decode" : "prompt",
+                    g_vk_t[d][0], g_vk_t[d][1], g_vk_t[d][2]);
     g_vk_dec_dev = g_vk_dec_routes = 0;
+    memset(g_vk_t, 0, sizeof g_vk_t);
 }
 
 #else
