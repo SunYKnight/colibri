@@ -185,7 +185,7 @@ Starting colibri
 | **Muse Spark Open**（816B，激活 42B）：文本和工具调用，遵循 Meta 的许可协议 | unsloth，从 UD-IQ1_S 176 GB 到 UD-Q4_K_XL 505 GB | CUDA、Vulkan | Vulkan 1.55-1.58 tok/s，CUDA 1.34-1.40，CPU 0.83-0.89（D） |
 | **Flint**（40B，激活 2.5B）：文本和工具调用，Apache 2.0 | unsloth，从 UD-IQ1_M 11.4 GB 到 BF16 79.6 GB | CUDA、Vulkan | UD-Q4_K_XL：CUDA 77.4 tok/s，Vulkan 77.7，CPU 15.8（D） |
 | **LFM3-VL-2B**：文本、图像和工具调用，LFM Open License | LiquidAI，从 QAD-Q4_0 到 BF16（或转换后的 checkpoint） | CUDA、Vulkan | Q4_K_M：CUDA 235.1 tok/s，Vulkan 214.1，CPU 34.5（D） |
-| **Hy4-flash**（220B）：文本、推理和工具调用，Tencent Hy 许可证 | alesha-pro，IQ2_XXS 114 GB（主干 51 GB，Engram 表 63 GB） | 无，仅 CPU | CPU 2.8-3.4 tok/s，提示词 17.5-18.2（Ryzen 9 5900X，62 GB 内存） |
+| **Hy4-flash**（220B）：文本、推理和工具调用，Tencent Hy 许可证 | alesha-pro，IQ2_XXS 114 GB（主干 51 GB，Engram 表 63 GB） | Vulkan（路由专家） | Vulkan 3.8-3.9 tok/s，提示词 25.5；CPU 2.8-3.4，提示词 17.5-18.2（Ryzen 9 5900X，62 GB 内存，Radeon RX 6900 XT） |
 
 上面表格中更大的模型从其 GGUF 在同一台机器上的结果：[基准测试](#large-models-on-the-same-machine)。
 

@@ -185,7 +185,7 @@ Mixture-of-Experts モデルは、ディスク上では巨大でも、1 トー�
 | **Muse Spark Open**（816B、アクティブ 42B）：テキストとツール、Meta のライセンス契約のもとで | unsloth、UD-IQ1_S 176 GB から UD-Q4_K_XL 505 GB | CUDA、Vulkan | Vulkan で 1.55-1.58 tok/s、CUDA で 1.34-1.40、CPU で 0.83-0.89（D） |
 | **Flint**（40B、アクティブ 2.5B）：テキストとツール、Apache 2.0 | unsloth、UD-IQ1_M 11.4 GB から BF16 79.6 GB | CUDA、Vulkan | UD-Q4_K_XL：CUDA で 77.4 tok/s、Vulkan で 77.7、CPU で 15.8（D） |
 | **LFM3-VL-2B**：テキスト、画像、ツール、LFM Open License | LiquidAI、QAD-Q4_0 から BF16（または変換したチェックポイント） | CUDA、Vulkan | Q4_K_M：CUDA で 235.1 tok/s、Vulkan で 214.1、CPU で 34.5（D） |
-| **Hy4-flash**（220B）：テキスト、推論、ツール、Tencent Hy ライセンス | alesha-pro、IQ2_XXS 114 GB（トランク 51 GB、Engram テーブル 63 GB） | なし、CPU のみ | CPU で 2.8-3.4 tok/s、プロンプト 17.5-18.2（Ryzen 9 5900X、RAM 62 GB） |
+| **Hy4-flash**（220B）：テキスト、推論、ツール、Tencent Hy ライセンス | alesha-pro、IQ2_XXS 114 GB（トランク 51 GB、Engram テーブル 63 GB） | Vulkan（ルーティングされたエキスパート） | Vulkan で 3.8-3.9 tok/s、プロンプト 25.5；CPU で 2.8-3.4、プロンプト 17.5-18.2（Ryzen 9 5900X、RAM 62 GB、Radeon RX 6900 XT） |
 
 上の表のより大きなモデルを GGUF から同じマシンで動かした結果：[ベンチマーク](#large-models-on-the-same-machine)。
 

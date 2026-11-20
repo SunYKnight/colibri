@@ -261,7 +261,7 @@ estes cinco modelos vêm como GGUF:
 | **Muse Spark Open** (816B, 42B ativos): texto e ferramentas, sob o acordo de licença da Meta | unsloth, de UD-IQ1_S 176 GB a UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1,55-1,58 tok/s com Vulkan, 1,34-1,40 com CUDA, 0,83-0,89 na CPU (D) |
 | **Flint** (40B, 2.5B ativos): texto e ferramentas, Apache 2,0 | unsloth, de UD-IQ1_M 11,4 GB a BF16 79,6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77,4 tok/s com CUDA, 77,7 com Vulkan, 15,8 na CPU (D) |
 | **LFM3-VL-2B**: texto, figuras e ferramentas, LFM Open License | LiquidAI, de QAD-Q4_0 a BF16 (ou o checkpoint, convertido) | CUDA, Vulkan | Q4_K_M: 235,1 tok/s com CUDA, 214,1 com Vulkan, 34,5 na CPU (D) |
-| **Hy4-flash** (220B): texto, raciocínio e ferramentas, licença Tencent Hy | alesha-pro, IQ2_XXS 114 GB (51 GB de tronco, 63 GB de tabela Engram) | nenhuma, só CPU | 2,8-3,4 tok/s na CPU, prompt 17,5-18,2 (um Ryzen 9 5900X com 62 GB de RAM) |
+| **Hy4-flash** (220B): texto, raciocínio e ferramentas, licença Tencent Hy | alesha-pro, IQ2_XXS 114 GB (51 GB de tronco, 63 GB de tabela Engram) | Vulkan (experts roteados) | 3,8-3,9 tok/s com Vulkan, prompt 25,5; 2,8-3,4 na CPU, prompt 17,5-18,2 (um Ryzen 9 5900X com 62 GB de RAM, uma Radeon RX 6900 XT) |
 
 Os modelos maiores das tabelas acima a partir dos seus GGUFs, na mesma máquina: [Benchmarks](#large-models-on-the-same-machine).
 

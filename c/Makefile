@@ -1553,15 +1553,16 @@ endif
 mimo$(EXE): mimo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) mimo.c $(CUDA_OBJ) $(VK_OBJ) -o mimo$(EXE) $(LDFLAGS)
 
-# Tencent Hy4-flash (GGUF hy_v4_flash), read in place: the CPU engine. The tiny check builds a
+# Tencent Hy4-flash (GGUF hy_v4_flash), read in place; with VK=1 its routed experts on the
+# Vulkan expert tier (hy4f_vk.h). The tiny check builds a
 # random-weight GGUF with the published file's names and types and holds the engine to
 # RustingStrata's CPU reference when its binary is there (HY4F_REF), to itself otherwise.
 ifneq ($(EXE),)
 .PHONY: hy4f
 hy4f: hy4f$(EXE)
 endif
-hy4f$(EXE): hy4f.c .build-config
-	$(CC) $(CFLAGS) hy4f.c -o hy4f$(EXE) $(LDFLAGS)
+hy4f$(EXE): hy4f.c hy4f_vk.h $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) hy4f.c $(VK_OBJ) -o hy4f$(EXE) $(LDFLAGS)
 
 .PHONY: hy4f-tiny-check
 hy4f-tiny-check: hy4f$(EXE)

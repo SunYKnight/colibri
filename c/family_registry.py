@@ -1858,8 +1858,9 @@ FAMILIES = (
         planner_id="hy4f",
         planner_geometry=_hy4f_geometry,
         planner_unsupported_reason="",
-        # CPU-only: hy4f.c links no accelerator backend (see deepseek_v41 above for
-        # why the planner must not offer a VRAM tier the engine cannot use).
+        # No CUDA or Metal backend, so no planned VRAM tier (see deepseek_v41 above);
+        # a VK=1 build's Vulkan expert tier (hy4f_vk.h, COLI_VULKAN=1) sizes itself
+        # from the device's memory budget.
         supports_accelerator=False,
         expert_inventory=_hy4f_expert_inventory,
         resident_inventory=_hy4f_resident_inventory,

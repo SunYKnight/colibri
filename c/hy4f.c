@@ -49,6 +49,11 @@
 #include "omp_tune.h"
 #include "serve_codec.h"
 #include "tok.h"
+#include "route_trace.h"
+#include "vk_tier.h"
+#ifdef COLI_VULKAN
+#include "backend_vulkan.h"
+#endif
 
 #define HY_MAXL 128
 #define HY_HC 4
@@ -1130,11 +1135,14 @@ static void experts_fetch(Model *m, int il, const int *eids, int n, uint8_t **bu
         else miss[nmiss++] = i;
     }
     for (int k = 0; k < nmiss; k++) {
-        int best = -1;
+        /* RAM short: first a slot whose expert the Vulkan tier holds (vkt_ram_first) */
+        int best = -1, dev = 0;
         for (int s = 0; s < m->ecap; s++) {
             if (l->slot[s].stamp == now) continue;
-            if (best < 0 || l->slot[s].stamp < l->slot[best].stamp) best = s;
+            const int d = l->slot[s].eid >= 0 && vkt_ram_first(il, l->slot[s].eid);
+            if (best < 0 || d > dev || (d == dev && l->slot[s].stamp < l->slot[best].stamp)) { best = s; dev = d; }
         }
+        if (dev) vkt_ram_gave();
         if (best < 0) die("expert cache: no free slot (cap %d)", m->ecap);
         Slot *sl = &l->slot[best];
         if (sl->eid >= 0) l->where[sl->eid] = -1;
@@ -1226,55 +1234,26 @@ static int route_cmp_probs(const float *score, int a, int b) {
     return score[a] > score[b] || (score[a] == score[b] && a < b);
 }
 
-/* The latent MoE of layer il on the normed inputs h[S][n]: out[S][n]. */
-static void moe(Model *m, int il, const float *h, int S, float *out) {
+/* The routed pairs of S rows (sel[S][K]) the CPU computes (want[i] set; every pair when NULL)
+ * into contrib[S][K][n_lat]: expert-major, each distinct expert once on every row that picked
+ * it, in batches of the slot cache's size. Each expert computed goes to the Vulkan tier too,
+ * which may promote it (vkt_note). */
+static void experts_cpu(Model *m, int il, const float *rin, int S, const int *sel, const uint8_t *want, float *contrib) {
     const Cfg *c = &m->c;
     Layer *l = &m->L[il];
-    const int n = c->n_embd, E = c->n_expert, K = c->n_used, nl = c->n_lat, nf = c->n_ff_exp;
-    float *logits = falloc((int64_t)S * E), *rin = falloc((int64_t)S * nl);
-    mm(logits, &l->gate_inp, h, S);
-    mm(rin, &l->routed_down, h, S);
-    if (g_dump) for (int s = 0; s < S; s++) dump("ffn_moe_logits", il, logits + (int64_t)s * E, E);
-    int *sel = (int *)malloc(sizeof(int) * (size_t)S * K);
-    float *wt = falloc((int64_t)S * K);
-    if (!sel) die("out of memory");
-    #pragma omp parallel for schedule(static)
-    for (int s = 0; s < S; s++) {
-        float *pr = falloc(E), *sc = falloc(E);
-        for (int e = 0; e < E; e++) { pr[e] = sigmoidf(logits[(int64_t)s * E + e]); sc[e] = pr[e] + l->exp_bias[e]; }
-        int *si = sel + (int64_t)s * K;
-        for (int k = 0; k < K; k++) {
-            int best = -1;
-            for (int e = 0; e < E; e++) {
-                int taken = 0;
-                for (int j = 0; j < k; j++) taken |= si[j] == e;
-                if (!taken && (best < 0 || route_cmp_probs(sc, e, best))) best = e;
-            }
-            si[k] = best;
-        }
-        float sum = 1.0f;
-        if (c->exp_norm) {
-            sum = 0;
-            for (int k = 0; k < K; k++) sum += pr[si[k]];
-            if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;   /* llama.cpp clamps to the smallest F16 */
-        }
-        for (int k = 0; k < K; k++) wt[(int64_t)s * K + k] = pr[si[k]] / sum * c->exp_scale;
-        free(pr); free(sc);
-    }
-    /* expert-major: each distinct expert once, on every row that picked it */
+    const int E = c->n_expert, K = c->n_used, nl = c->n_lat, nf = c->n_ff_exp;
     int *cnt = (int *)calloc((size_t)E, sizeof(int)), *first = (int *)malloc(sizeof(int) * (size_t)(E + 1));
     int *ord = (int *)malloc(sizeof(int) * (size_t)S * K), *uniq = (int *)malloc(sizeof(int) * (size_t)E);
-    if (!cnt || !first || !ord || !uniq) die("out of memory");
-    for (int i = 0; i < S * K; i++) cnt[sel[i]]++;
+    uint8_t **buf = (uint8_t **)malloc(sizeof(uint8_t *) * (size_t)m->ecap);
+    if (!cnt || !first || !ord || !uniq || !buf) die("out of memory");
+    for (int i = 0; i < S * K; i++) if (!want || want[i]) cnt[sel[i]]++;
     int nu = 0;
     first[0] = 0;
     for (int e = 0; e < E; e++) { first[e + 1] = first[e] + cnt[e]; if (cnt[e]) uniq[nu++] = e; }
     for (int e = 0; e < E; e++) cnt[e] = 0;
-    for (int i = 0; i < S * K; i++) ord[first[sel[i]] + cnt[sel[i]]++] = i;   /* (row, rank) by expert */
-    float *contrib = falloc((int64_t)S * K * nl);
+    for (int i = 0; i < S * K; i++)
+        if (!want || want[i]) ord[first[sel[i]] + cnt[sel[i]]++] = i;   /* (row, rank) by expert */
     const float clamp = c->clamp[il];
-    uint8_t **buf = (uint8_t **)malloc(sizeof(uint8_t *) * (size_t)m->ecap);
-    if (!buf) die("out of memory");
     for (int b0 = 0; b0 < nu; b0 += m->ecap) {
         const int nb = nu - b0 < m->ecap ? nu - b0 : m->ecap;
         experts_fetch(m, il, uniq + b0, nb, buf);
@@ -1305,9 +1284,57 @@ static void moe(Model *m, int il, const float *h, int S, float *out) {
             const int e = uniq[b0 + i];
             for (int r = 0; r < nr[i]; r++)
                 memcpy(contrib + (int64_t)ord[first[e] + r] * nl, dp[i] + (int64_t)r * nl, sizeof(float) * (size_t)nl);
+            if (vkt_ready()) {   /* now, while the slot holds it: the next batch may reuse the slot */
+                const VktExpertSrc src = { buf[i] + l->ex_off[0], buf[i] + l->ex_off[1], buf[i] + l->ex_off[2], NULL, NULL, NULL };
+                vkt_note(il, e, &src);
+            }
         }
         free(X); free(D); free(xp); free(dp); free(nr);
     }
+    free(cnt); free(first); free(ord); free(uniq); free(buf);
+}
+
+#include "hy4f_vk.h"
+
+/* The latent MoE of layer il on the normed inputs h[S][n]: out[S][n]. */
+static void moe(Model *m, int il, const float *h, int S, float *out) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[il];
+    const int n = c->n_embd, E = c->n_expert, K = c->n_used, nl = c->n_lat;
+    float *logits = falloc((int64_t)S * E), *rin = falloc((int64_t)S * nl);
+    mm(logits, &l->gate_inp, h, S);
+    mm(rin, &l->routed_down, h, S);
+    if (g_dump) for (int s = 0; s < S; s++) dump("ffn_moe_logits", il, logits + (int64_t)s * E, E);
+    int *sel = (int *)malloc(sizeof(int) * (size_t)S * K);
+    float *wt = falloc((int64_t)S * K);
+    if (!sel) die("out of memory");
+    #pragma omp parallel for schedule(static)
+    for (int s = 0; s < S; s++) {
+        float *pr = falloc(E), *sc = falloc(E);
+        for (int e = 0; e < E; e++) { pr[e] = sigmoidf(logits[(int64_t)s * E + e]); sc[e] = pr[e] + l->exp_bias[e]; }
+        int *si = sel + (int64_t)s * K;
+        for (int k = 0; k < K; k++) {
+            int best = -1;
+            for (int e = 0; e < E; e++) {
+                int taken = 0;
+                for (int j = 0; j < k; j++) taken |= si[j] == e;
+                if (!taken && (best < 0 || route_cmp_probs(sc, e, best))) best = e;
+            }
+            si[k] = best;
+        }
+        float sum = 1.0f;
+        if (c->exp_norm) {
+            sum = 0;
+            for (int k = 0; k < K; k++) sum += pr[si[k]];
+            if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;   /* llama.cpp clamps to the smallest F16 */
+        }
+        for (int k = 0; k < K; k++) wt[(int64_t)s * K + k] = pr[si[k]] / sum * c->exp_scale;
+        free(pr); free(sc);
+    }
+    for (int s = 0; s < S; s++) rt_count(il, sel + (int64_t)s * K, K);   /* the history, when kept */
+    float *contrib = falloc((int64_t)S * K * nl);
+    if (vkt_ready()) hy_vk_moe(m, il, rin, S, sel, contrib);
+    else experts_cpu(m, il, rin, S, sel, NULL, contrib);
     /* each row sums its experts in its own rank order */
     float *mix = falloc((int64_t)S * nl);
     #pragma omp parallel for schedule(static)
@@ -1328,8 +1355,8 @@ static void moe(Model *m, int il, const float *h, int S, float *out) {
     for (int64_t i = 0; i < (int64_t)S * sf; i++) sg[i] = swiglu(sg[i], su[i], 0.0f);
     mm(sh, &l->sh_down, sg, S);
     for (int64_t i = 0; i < (int64_t)S * n; i++) out[i] += sh[i];
-    free(logits); free(rin); free(sel); free(wt); free(cnt); free(first); free(ord); free(uniq); free(contrib);
-    free(buf); free(mix); free(sg); free(su); free(sh);
+    free(logits); free(rin); free(sel); free(wt); free(contrib);
+    free(mix); free(sg); free(su); free(sh);
 }
 
 static void dense_ffn(Model *m, int il, const float *h, int S, float *out) {
@@ -1655,6 +1682,7 @@ static void serve_turn(Model *m, Tok *T, Req *q, const char *gguf_path) {
         forward(m, &nt, 1, logits);
     }
     const double dt = now_s() - t0;
+    hy_vk_report(m, "turn");
     stats_line(m, "decode", now_s() - t1, gen);
     ColiServeDone done = {
         .completion_tokens = gen,
@@ -1668,6 +1696,7 @@ static void serve_turn(Model *m, Tok *T, Req *q, const char *gguf_path) {
     printf("PROF %.6f %d %d %.6f 0.0 %.6f %.6f %.6f %lld\n", dt, np, gen, 0.0, 0.0, t_prompt, 0.0, m->forwards);
     fflush(stdout);
     state_save(m, gguf_path);
+    hy_vk_save();
     free(ids); free(logits);
 }
 
@@ -1748,6 +1777,7 @@ int main(int argc, char **argv) {
     if (ctx < 16) ctx = 16;
     Model *m = &g_m;
     model_load(m, gp, cap, ctx);
+    hy_vk_tier_start(m, snap);
     stops_load(m, snap);
     Tok T;
     char tp[2048];
@@ -1792,7 +1822,9 @@ int main(int argc, char **argv) {
         forward(m, &nt, 1, logits);
     }
     printf("\n");
+    hy_vk_report(m, "run");
     stats_line(m, "decode", now_s() - t1, gen);
+    hy_vk_save();
     if (lf) fclose(lf);
     free(ids); free(logits);
     return 0;

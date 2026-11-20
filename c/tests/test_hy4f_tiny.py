@@ -9,9 +9,11 @@ Against RustingStrata's CPU reference (`rustingstrata generate`, STRATA_DS_GPU=0
 from --ref, HY4F_REF or ~/src/RustingStrata/target/release/rustingstrata, its checks skipped
 when there is none): the prompt's token ids, the greedy tokens and the logits of every step,
 with and without HY4F_ABLATE. Against itself: a prompt in one chunk and token by token, and
-SERVE=1 turns that reuse the held prefix or the state file give the cold run's tokens.
+SERVE=1 turns that reuse the held prefix or the state file give the cold run's tokens. With
+--vulkan, the routed experts on the Vulkan tier (COLI_VULKAN=1) against the CPU's: every
+expert resident from the warm start, and none at first (the prompt streams them).
 
-  python3 tests/test_hy4f_tiny.py --binary ./hy4f [--ref PATH] [--keep DIR]
+  python3 tests/test_hy4f_tiny.py --binary ./hy4f [--ref PATH] [--keep DIR] [--vulkan]
 """
 import argparse
 import os
@@ -126,7 +128,7 @@ def run_colibri(binary, model, prompt, chunk, ablate=None, env_extra=None):
         ids = [int(x) for x in re.search(r"prompt tokens:([ \d]*)", p.stderr).group(1).split()]
         out = [int(x) for x in re.search(r"output tokens:([ \d]*)", p.stdout).group(1).split()]
         logits = np.fromfile(lpath, dtype=np.float32)
-    return ids, out, logits
+    return ids, out, logits, p.stderr
 
 
 def run_ref(ref, gguf, prompt, w_out, ablate=None):
@@ -186,6 +188,7 @@ def main():
     ap.add_argument("--binary", default=str(ROOT / "hy4f"))
     ap.add_argument("--ref", default=os.environ.get("HY4F_REF", str(Path.home() / "src/RustingStrata/target/release/rustingstrata")))
     ap.add_argument("--keep", default=None, help="build the fixtures here and leave them")
+    ap.add_argument("--vulkan", action="store_true", help="also the Vulkan expert tier (a VK=1 build and a device)")
     a = ap.parse_args()
     binary = Path(a.binary).resolve()
     ref = Path(a.ref) if a.ref and Path(a.ref).is_file() else None
@@ -213,8 +216,8 @@ def main():
             for pi, prompt in enumerate(PROMPTS):
                 for ab in (None, abl):
                     tag = f"[{types} prompt {pi}{' ablate' if ab else ''}]"
-                    ids, out, lg = run_colibri(binary, model, prompt, 512, ab)
-                    ids1, out1, lg1 = run_colibri(binary, model, prompt, 1, ab)
+                    ids, out, lg, _ = run_colibri(binary, model, prompt, 512, ab)
+                    ids1, out1, lg1, _ = run_colibri(binary, model, prompt, 1, ab)
                     lg, lg1 = lg.reshape(-1, vocab), lg1.reshape(-1, vocab)
                     check(ids == ids1, f"{tag} one chunk and token by token read the same prompt")
                     compare(tag + " one chunk vs token by token:", "token by token", out, lg, out1, lg1, tol, tie)
@@ -227,6 +230,19 @@ def main():
                     rids, rout, rlg = run_ref(ref, gguf, prompt, w_out, ab)
                     check(ids == rids, f"{tag} prompt token ids are the reference's ({len(ids)} tokens)")
                     compare(tag, "the reference", until_eos(out, eos), lg, rout, rlg, tol, tie)
+            if a.vulkan:
+                # every expert on the device from the warm start, then none at first: the prompt's
+                # step streams the cold ones, decode computes the rest on the CPU and promotes them
+                _, out, lg, _ = run_colibri(binary, model, PROMPTS[2], 512)
+                for warm in ("1", "0"):
+                    tag = f"[{types} vulkan, warm start {'on' if warm == '1' else 'off'}]"
+                    _, vout, vlg, log = run_colibri(binary, model, PROMPTS[2], 512, env_extra={
+                        "COLI_VULKAN": "1", "COLI_VK_TIER_WARM": warm, "USAGE_SAVE": "0"})
+                    check("[VK] tier hy4f: on" in log, f"{tag} the tier is on")
+                    if warm == "0":
+                        streamed = sum(int(x) for x in re.findall(r"(\d+) streamed", log))
+                        check(streamed > 0, f"{tag} the prompt streams cold experts ({streamed})")
+                    compare(tag, "the CPU", vout, vlg.reshape(-1, vocab), out, lg.reshape(-1, vocab), tol, tie)
             # serving: a turn that extends the previous one reuses its positions, and a new engine
             # restores them from the state file; both give the cold run's tokens
             cold = [serve(binary, model, [p])[0][0] for p in PROMPTS[:2]]

@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: with `COLI_VULKAN=1` the routed experts go to the Vulkan expert tier
+  (`hy4f_vk.h`): the GGUF's IQ2_XXS and IQ2_S rows as the file has them, the
+  latent rows in and out, warmed from the routing history (`COLI_USAGE`, else
+  `<model>/.coli_usage`), a prompt step's cold experts streamed. On a Radeon RX
+  6900 XT with `COLI_VK_STAGED=0 COLI_VK_TIER_HOST=0`: the greedy reply was
+  RustingStrata's token for token in one run and parted in its second sentence in
+  another (the device keeps its activations in f32, the CPU rounds them to
+  int8), decode 3.84-3.93 tok/s (94% of the routed experts on the card), prompt
+  25.5 tok/s at 1192 tokens (17.5 on the CPU), where the CPU's attention is now
+  57% of the time.
+  `tests/test_hy4f_tiny.py --vulkan` holds the tier to the CPU's logits.
+
 - hy4f: Tencent Hy4-flash (GGUF architecture `hy_v4_flash`), a new engine on
   the CPU: the GGUF read in place (`coli import`), the routed experts from the
   file into a slot cache sized from free RAM or `RAM_GB`, the 63 GB Engram

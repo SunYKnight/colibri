@@ -270,7 +270,7 @@ ini datang sebagai GGUF:
 | **Muse Spark Open** (816B, 42B aktif): teks dan tool, di bawah perjanjian lisensi Meta | unsloth, dari UD-IQ1_S 176 GB sampai UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1.55-1.58 tok/s dengan Vulkan, 1.34-1.40 dengan CUDA, 0.83-0.89 di CPU (D) |
 | **Flint** (40B, 2.5B aktif): teks dan tool, Apache 2.0 | unsloth, dari UD-IQ1_M 11.4 GB sampai BF16 79.6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77.4 tok/s dengan CUDA, 77.7 dengan Vulkan, 15.8 di CPU (D) |
 | **LFM3-VL-2B**: teks, gambar, dan tool, LFM Open License | LiquidAI, dari QAD-Q4_0 sampai BF16 (atau checkpoint yang dikonversi) | CUDA, Vulkan | Q4_K_M: 235.1 tok/s dengan CUDA, 214.1 dengan Vulkan, 34.5 di CPU (D) |
-| **Hy4-flash** (220B): teks, penalaran, dan tool, lisensi Tencent Hy | alesha-pro, IQ2_XXS 114 GB (trunk 51 GB, tabel Engram 63 GB) | tidak ada, hanya CPU | 2.8-3.4 tok/s di CPU, prompt 17.5-18.2 (Ryzen 9 5900X dengan RAM 62 GB) |
+| **Hy4-flash** (220B): teks, penalaran, dan tool, lisensi Tencent Hy | alesha-pro, IQ2_XXS 114 GB (trunk 51 GB, tabel Engram 63 GB) | Vulkan (expert yang dirutekan) | 3.8-3.9 tok/s dengan Vulkan, prompt 25.5; 2.8-3.4 di CPU, prompt 17.5-18.2 (Ryzen 9 5900X dengan RAM 62 GB, Radeon RX 6900 XT) |
 
 Model yang lebih besar dari tabel di atas, dari GGUF-nya, di mesin yang sama: [Benchmark](#large-models-on-the-same-machine).
 
