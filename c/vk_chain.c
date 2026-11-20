@@ -140,6 +140,7 @@ typedef struct {
     VkShaderModule mod_grpw[2]; VkPipeline grpw[2][64]; uint8_t grpw_tried[2][64];   /* qmatmul_grp*_bdcw.comp: their wider item */
     VkShaderModule mod_bdgc; VkPipeline bdgc[64]; uint8_t bdgc_tried[64];             /* qmatmul_gemm_bdc.comp: a GGUF's prompt GEMM on them */
     VkShaderModule mod_bdgw; VkPipeline bdgw[64]; uint8_t bdgw_tried[64];             /* qmatmul_gemm_bdcw.comp: its 128 tile */
+    VkShaderModule mod_gq8; VkPipeline gq8; uint8_t gq8_tried;                         /* chain_gemm_q8.comp: Q8_0's prompt GEMM in integers */
     VkShaderModule mod_grpq[2]; VkPipeline grpq[2]; uint8_t grpq_tried[2];      /* our formats' (1, 2, 4) in floats: qmatmul_grp_q.comp */
     VkShaderModule mod_grpqc[2]; VkPipeline grpqc[2]; uint8_t grpqc_tried[2];   /* and on the matrix units: qmatmul_grp_qc.comp */
     int rows_tried;
@@ -1530,6 +1531,20 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
     }
     return KC.bdg[t];
 }
+/* chain_gemm_q8.comp's pipeline: Q8_0's prompt GEMM in packed 4 x 8 integer products (the CPU's
+ * integer form, as the GEMV's chain_gemv_bd_i8), where the device runs them at their rate and
+ * has no matrix units for qmatmul_gemm_bdc (an RX 6900 XT: the float GEMM's 7 TFLOPS); made on
+ * first use, COLI_VK_GEMM_Q8=0 never */
+static VkPipeline gq8_pipe(void) {
+    if (!(KC.idot_set >= 0 ? KC.idot_set && KC.idot : KC.idot == 2) || KC.bdgc[8]) return VK_NULL_HANDLE;
+    if (!KC.gq8_tried) {
+        const char *e = getenv("COLI_VK_GEMM_Q8");
+        KC.gq8_tried = 1;
+        if (!(e && *e == '0') && (KC.mod_gq8 = load_module(KC.core.spv_path, "chain_gemm_q8.spv")))
+            KC.gq8 = make_pipe(KC.mod_gq8, NULL);
+    }
+    return KC.gq8;
+}
 /* S rows of an op of Sw rows: the kernel is the whole op's (vkc_slice) */
 static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S, int Sw) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
@@ -1542,6 +1557,14 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
      * step's bits (the tiles gave a verify of 5 or 6 rows other bits, and speculative decoding's
      * output then followed the drafts' count) */
     VkPipeline gp = Sw > 4 && KC.gemm_rows != 0 && ti->fmt < 164 && ti->I % 64 == 0 ? bdg_pipe(ti->fmt - 100, ti->rowWords) : VK_NULL_HANDLE;
+    VkPipeline q8 = gp && ti->fmt == 108 && ti->I % 32 == 0 ? gq8_pipe() : VK_NULL_HANDLE;
+    if (q8) {
+        struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
+        KC.kind = PK_GEMM;
+        int ok = record(q8, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 63) / 64), 1);
+        KC.st.matmuls += ok; KC.st.gemms += ok; KC.st.gemm_q8 += ok;
+        return ok;
+    }
     if (gp) {
         struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
         KC.kind = PK_GEMM;
@@ -3772,6 +3795,8 @@ void vkc_shutdown(void) {
     if (KC.mod_bdgc) vkDestroyShaderModule(KC.dev, KC.mod_bdgc, NULL);
     for (int i = 0; i < 64; i++) if (KC.bdgw[i]) vkDestroyPipeline(KC.dev, KC.bdgw[i], NULL);
     if (KC.mod_bdgw) vkDestroyShaderModule(KC.dev, KC.mod_bdgw, NULL);
+    if (KC.gq8) vkDestroyPipeline(KC.dev, KC.gq8, NULL);
+    if (KC.mod_gq8) vkDestroyShaderModule(KC.dev, KC.mod_gq8, NULL);
     for (int v = 0; v < 2; v++) {
         for (int t = 0; t < 64; t++) if (KC.grpc[v][t]) vkDestroyPipeline(KC.dev, KC.grpc[v][t], NULL);
         if (KC.mod_grpc[v]) vkDestroyShaderModule(KC.dev, KC.mod_grpc[v], NULL);

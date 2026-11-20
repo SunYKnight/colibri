@@ -757,6 +757,8 @@ VK_SPV   += shaders/chain_moe_rows.spv
 # a GGUF's dense matrices on the chain, one pipeline per block type (vk_chain.c: matmul_bd)
 VK_SPV   += shaders/chain_gemv_bd.spv shaders/qmatmul_gemm_bd.spv
 VK_SPV   += shaders/chain_gemv_bd_i8.spv
+# Q8_0's prompt GEMM in packed integer products, where the device has no matrix units (matmul_bd)
+VK_SPV   += shaders/chain_gemm_q8.spv
 # the expert batch's grouped GEMM for a GGUF's experts, down and gate+up (backend_vulkan.c)
 VK_SPV   += shaders/qmatmul_grp_bd.spv shaders/qmatmul_grp_gate_up_bd.spv
 # and both on the matrix units (cooperative matrices at subgroups of 64 or 32)

@@ -1004,6 +1004,7 @@ typedef struct {
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
+    unsigned long long gemm_q8;        /* Q8_0 prompt GEMMs in packed integer products (chain_gemm_q8.comp) */
     unsigned long long frames_timed;   /* frames whose span the timestamps measured */
     double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
 } VkcStats;

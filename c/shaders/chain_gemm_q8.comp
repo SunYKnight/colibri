@@ -1,0 +1,126 @@
+#version 450
+// The dense chain's prompt GEMM for Q8_0 (vk_chain.c, matmul_bd: fmt 108, the file's rows) in
+// integers: y[s,o] = sum_b dx[s,b] * d[o,b] * sum_{i in b} xq[s,i] * q[o,i] over the blocks b of
+// 32 inputs, x quantized per block as the CPU quantizes its activations (bdstep_i8.glsl's
+// gq_quant_act_ref: d = amax / 127, codes rounded to nearest even and clamped to +-127) and
+// each block's 32 products in packed 4 x 8 integer dot products: the CPU's integers and
+// scales (gq_dot_i8, chain_gemv_bd_i8's Q8_0 step), the float sums in another order.
+// The float tiled GEMM (qmatmul_gemm_bd.comp) decoded every weight to f32 in shared memory and
+// did 64 multiply-adds per 128 bytes it read there: about 7 TFLOPS on an RX 6900 XT.
+// A workgroup of 256 computes 128 outputs (rows of W) for 64 rows of x, through I in tiles
+// of four blocks (128 inputs): every thread stages two weight blocks (34 bytes from an even
+// offset: nine words, the codes realigned) and quantizes one block of x, into shared memory
+// as words of four codes and a scale per block; then each thread holds 8 outputs x 4 rows,
+// outputs ty + 16 i and rows tx + 16 j (a phase's lanes read 2 weight rows, broadcast, and
+// 16 x rows 33 words apart: distinct banks), per block 32 integer sums of 8 dot products,
+// then into its float sums. Rows of W or x past O or S are read clamped and never written;
+// blocks past I are zero.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer W1 { uint w1[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform P {
+    int fmt, S, I, O, rowWords, gs;
+} p;
+
+#define BM 128
+#define BN 64
+#define NB 4            // blocks of 32 inputs a tile
+#define LW 33           // words a staged row (32 of codes and a pad)
+shared uint ws[BM * LW];
+shared uint xs[BN * LW];
+shared float wd[BM * NB];
+shared float xd[BN * NB];
+
+// a / b rounded to nearest even (bdstep_i8.glsl's bsi_div: the CPU's division, exactly)
+float q8_div(float a, float b) {
+    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+    int e = int(ua >> 23) - int(ub >> 23);
+    uint ma = (ua & 0x7FFFFFu) | 0x800000u, mb = (ub & 0x7FFFFFu) | 0x800000u;
+    if (ma < mb) { ma <<= 1; e--; }
+    if ((ua >> 23) - 1u > 253u || (ub >> 23) - 1u > 253u || e < -126 || e > 127) return a / b;
+    uint qv = uint(float(ma) / float(mb) * 16777216.0);
+    int r = int((ma << 24) - qv * mb);
+    for (int i = 0; i < 16 && r < 0; i++) { qv--; r += int(mb); }
+    for (int i = 0; i < 16 && r >= int(mb); i++) { qv++; r -= int(mb); }
+    uint m = qv >> 1;
+    if ((qv & 1u) != 0u && (r != 0 || (m & 1u) != 0u)) m++;
+    if (m > 0xFFFFFFu) { m >>= 1; e++; }
+    if (e > 127) return a / b;
+    return uintBitsToFloat((uint(e + 127) << 23) | (m & 0x7FFFFFu));
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int o0 = int(gl_WorkGroupID.x) * BM, s0 = int(gl_WorkGroupID.y) * BN;
+    int tx = tid & 15, ty = tid >> 4;
+    int nbr = p.I / 32;   // blocks a row
+    float acc[8][4];
+    [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 4; j++) acc[i][j] = 0.0;
+    for (int kb0 = 0; kb0 < nbr; kb0 += NB) {
+        barrier();   // the last tile is read
+        [[unroll]] for (int h = 0; h < 2; h++) {   // weight blocks tid and tid + 256: row q / 4, block q % 4
+            int q = tid + 256 * h, r = q >> 2, b = q & 3, kb = kb0 + b;
+            uint c[8]; float d = 0.0;
+            [[unroll]] for (int k = 0; k < 8; k++) c[k] = 0u;
+            if (kb < nbr) {
+                uint at = uint(min(o0 + r, p.O - 1)) * uint(p.rowWords) * 4u + uint(kb) * 34u, a = at >> 2u;
+                uint w[9];
+                [[unroll]] for (int k = 0; k < 9; k++) w[k] = w1[a + uint(k)];
+                if ((at & 2u) == 0u) {
+                    d = unpackHalf2x16(w[0]).x;
+                    [[unroll]] for (int k = 0; k < 8; k++) c[k] = (w[k] >> 16) | (w[k + 1] << 16);
+                } else {
+                    d = unpackHalf2x16(w[0] >> 16).x;
+                    [[unroll]] for (int k = 0; k < 8; k++) c[k] = w[k + 1];
+                }
+            }
+            [[unroll]] for (int k = 0; k < 8; k++) ws[r * LW + b * 8 + k] = c[k];
+            wd[r * NB + b] = d;
+        }
+        {   // x block: row tid / 4, block tid % 4, quantized
+            int r = tid >> 2, b = tid & 3, kb = kb0 + b;
+            uint c[8]; float d = 0.0;
+            [[unroll]] for (int k = 0; k < 8; k++) c[k] = 0u;
+            if (kb < nbr) {
+                uint base = uint(min(s0 + r, p.S - 1) * (p.I / 4) + kb * 8);
+                vec4 v[8]; float amax = 0.0;
+                [[unroll]] for (int k = 0; k < 8; k++) { v[k] = x4[base + uint(k)]; vec4 a = abs(v[k]); amax = max(amax, max(max(a.x, a.y), max(a.z, a.w))); }
+                d = q8_div(amax, 127.0);
+                float id = amax > 0.0 ? q8_div(127.0, amax) : 0.0;
+                [[unroll]] for (int k = 0; k < 8; k++) {
+                    ivec4 q4 = clamp(ivec4(roundEven(v[k] * id)), ivec4(-127), ivec4(127));
+                    c[k] = (uint(q4.x) & 255u) | ((uint(q4.y) & 255u) << 8) | ((uint(q4.z) & 255u) << 16) | ((uint(q4.w) & 255u) << 24);
+                }
+            }
+            [[unroll]] for (int k = 0; k < 8; k++) xs[r * LW + b * 8 + k] = c[k];
+            xd[r * NB + b] = d;
+        }
+        barrier();
+        [[unroll]] for (int b = 0; b < NB; b++) {
+            int is[8][4];
+            [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 4; j++) is[i][j] = 0;
+            [[unroll]] for (int k = 0; k < 8; k++) {
+                int wv[8], xv[4];
+                [[unroll]] for (int i = 0; i < 8; i++) wv[i] = int(ws[(ty + 16 * i) * LW + b * 8 + k]);
+                [[unroll]] for (int j = 0; j < 4; j++) xv[j] = int(xs[(tx + 16 * j) * LW + b * 8 + k]);
+                [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 4; j++) is[i][j] += dotPacked4x8EXT(wv[i], xv[j]);
+            }
+            [[unroll]] for (int i = 0; i < 8; i++) {
+                float dw = wd[(ty + 16 * i) * NB + b];
+                [[unroll]] for (int j = 0; j < 4; j++) acc[i][j] += xd[(tx + 16 * j) * NB + b] * dw * float(is[i][j]);
+            }
+        }
+    }
+    [[unroll]] for (int i = 0; i < 8; i++) {
+        int o = o0 + ty + 16 * i;
+        [[unroll]] for (int j = 0; j < 4; j++) {
+            int s = s0 + tx + 16 * j;
+            if (o < p.O && s < p.S) y[s * p.O + o] = acc[i][j];
+        }
+    }
+}

@@ -3701,7 +3701,8 @@ static void test_matmul_bd_i8(int t, int S, int I, int O) {
     vkc_stats(&s1);
     float *y = down(yb, 0, (size_t)S * O);
     double e = relerr(y, ref, (size_t)S * O, 1e-6);
-    if (ok && s1.gemv_i8 == s0.gemv_i8) printf("matmul_bd i8 %s S %d [%d x %d]: not on this device (its shared memory)\n", gq_type_name(t), S, O, I);
+    if (ok && s1.gemv_i8 == s0.gemv_i8 && s1.gemm_q8 == s0.gemm_q8)
+        printf("matmul_bd i8 %s S %d [%d x %d]: not on this device (its shared memory)\n", gq_type_name(t), S, O, I);
     else CHECK(ok && !bad(y, (size_t)S * O) && e < 2e-5, "matmul_bd i8 %s S %d [%d x %d]: err %.2e against the CPU's integer form",
                gq_type_name(t), S, O, I, e);
     coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb);
@@ -3728,6 +3729,9 @@ static void test_bd(void) {
             g_bd_wide = -1;
         }
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
+        if (t == GQ_Q8_0) {   /* a prompt's rows in integers (chain_gemm_q8.comp), partial tiles every way */
+            test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 130, 2560, 160); test_matmul_bd_i8(t, 300, 1280, 200);
+        }
     }
     printf("matmul_bd: %zu block types\n", sizeof types / sizeof *types);
 }

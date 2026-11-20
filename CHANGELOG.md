@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- vulkan: Q8_0's prompt GEMM on the dense chain in packed 4 x 8 integer
+  products (`chain_gemm_q8.comp`: x quantized per 32 as the CPU's activations,
+  the CPU's integers and scales) where the device has them and no matrix units
+  (`COLI_VK_GEMM_Q8=0`: the float GEMM). RX 6900 XT, Hy4-flash: the chain's
+  prompt GEMMs 22.3 -> 6.8 s at 10582 tokens, prompt 144.7 -> 187.1 tok/s;
+  teacher-forced next-token top-1 50.5% (49.8-50.2% with the float GEMM).
+  `HY4F_CHUNK_LOGITS=path` writes each prompt forward's last-row logits.
+
 - hy4f: a slot cache that holds every routed expert is filled at load
   (`HY4F_PRELOAD=0`: as they are routed): 41.4 GB in 11.4 s on a Ryzen 9 5900X
   with the GGUF in the page cache, and the first prompt reads no expert from

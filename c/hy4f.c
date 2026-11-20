@@ -1505,15 +1505,22 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
 }
 
 /* A prompt: forwards of HY4F_CHUNK positions, at most the chain's block when it runs the
- * layers (its block by default); logits after the last. */
+ * layers (its block by default); logits after the last. HY4F_CHUNK_LOGITS=path: every
+ * forward's last-row logits appended there (a prompt's predictions in the prompt's own
+ * arithmetic, for comparing two builds position by position). */
 static void prefill(Model *m, const int *ids, int n, float *logits) {
     int chunk = env_int("HY4F_CHUNK", hyc_block(m, 512));
     if (hyc_block(m, chunk) < chunk) chunk = hyc_block(m, chunk);
     if (chunk < 1) chunk = 1;
+    const char *cl = getenv("HY4F_CHUNK_LOGITS");
+    FILE *cf = cl && *cl ? fopen(cl, "ab") : NULL;
+    if (cl && *cl && !cf) die("HY4F_CHUNK_LOGITS %s: %s", cl, strerror(errno));
     for (int at = 0; at < n; at += chunk) {
         const int k = n - at < chunk ? n - at : chunk;
-        forward(m, ids + at, k, at + k == n ? logits : NULL);
+        forward(m, ids + at, k, at + k == n || cf ? logits : NULL);
+        if (cf && fwrite(logits, sizeof(float), (size_t)m->c.n_vocab, cf) != (size_t)m->c.n_vocab) die("HY4F_CHUNK_LOGITS: write failed");
     }
+    if (cf) fclose(cf);
 }
 
 /* Keep the first len positions of the held sequence (every per-position array is indexed by
