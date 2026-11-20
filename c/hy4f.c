@@ -600,6 +600,29 @@ static void model_load(Model *m, const char *gguf_path, int cap, int max_ctx) {
         for (int s = 0; s < cap; s++) l->slot[s].eid = -1;
         for (int e = 0; e < c->n_expert; e++) l->where[e] = -1;
     }
+    /* A cache that holds every expert is filled now (HY4F_PRELOAD=0: as they are routed): the
+     * first prompt and the decode after it then read none of them from the disk */
+    if (cap == c->n_expert && moe_layers && env_int("HY4F_PRELOAD", 1)) {
+        const double tp = now_s();
+        const int E = c->n_expert;
+        int bad = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(|:bad)
+        for (int64_t t = 0; t < (int64_t)c->n_layer * E; t++) {
+            Layer *l = &m->L[t / E];
+            const int e = (int)(t % E);
+            Slot *sl = l->moe ? &l->slot[e] : NULL;
+            if (sl && !(sl->buf = (uint8_t *)aligned_alloc(64, (size_t)l->ex_total))) bad = 1;
+            if (sl && sl->buf) {
+                for (int part = 0; part < 3; part++)
+                    bad |= gguf_read(&m->g, l->ex[part], sl->buf + l->ex_off[part], (int64_t)e * l->ex_bytes[part], l->ex_bytes[part]) != 0;
+                sl->eid = e; sl->stamp = 0;
+                l->where[e] = e;
+            }
+        }
+        if (bad) die("the expert preload could not read or hold every expert");
+        fprintf(stderr, "[hy4f] every routed expert in RAM in %.1fs (%.1f GB; HY4F_PRELOAD=0: as they are routed)\n",
+                now_s() - tp, (double)ex_max * E * moe_layers / 1e9);
+    }
     if (c->eng_n) {
         m->eng_tab = tensor_need(m, "per_layer_token_embd.weight");
         m->eng_type = m->eng_tab->type;

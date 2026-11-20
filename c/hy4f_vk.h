@@ -223,17 +223,18 @@ static void hy_vk_tier_start(Model *m, const char *snap) {
         const double t0 = now_s();
         int bad = 0;
         #pragma omp parallel for schedule(dynamic, 1) reduction(|:bad)
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n; i++) {   /* from the slot cache when it holds the expert (the preload) */
             const Layer *l = &m->L[pl[i]];
-            uint8_t *b = (uint8_t *)aligned_alloc(64, (size_t)l->ex_total);
+            const int s = l->where ? l->where[pe[i]] : -1;
+            uint8_t *own = s >= 0 ? NULL : (uint8_t *)aligned_alloc(64, (size_t)l->ex_total), *b = s >= 0 ? l->slot[s].buf : own;
             int ok = b != NULL;
-            for (int part = 0; part < 3; part++)
+            for (int part = 0; part < 3 && own; part++)
                 ok = ok && gguf_read(&m->g, l->ex[part], b + l->ex_off[part], (int64_t)pe[i] * l->ex_bytes[part], l->ex_bytes[part]) == 0;
             if (ok) {
                 const VktExpertSrc src = hy_vk_src(l, b);
                 vkt_put(pl[i], pe[i], &src);
             } else bad = 1;
-            free(b);
+            free(own);
         }
         if (bad) die("the tier's warm start could not read its experts");
         vkt_put_done();

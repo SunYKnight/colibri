@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: a slot cache that holds every routed expert is filled at load
+  (`HY4F_PRELOAD=0`: as they are routed): 41.4 GB in 11.4 s on a Ryzen 9 5900X
+  with the GGUF in the page cache, and the first prompt reads no expert from
+  the disk. 10582-token prompt: 132.5 -> 144.7 tok/s; 50.6 GB resident.
+
 - hy4f: a prompt step's routed rows are summed where the device's join leaves
   them (no serial copy of S x 16 rows into a buffer first), and the routing picks
   its top 16 in one pass. RX 6900 XT, 10582-token prompt: 110.8 -> 132.5 tok/s.
