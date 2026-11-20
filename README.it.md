@@ -20,10 +20,10 @@ tiene quella parte in RAM e legge il resto, gli expert, dal disco quando il
 modello li chiede. C puro, un file per famiglia di modelli, nessuna GPU
 necessaria.
 
-Oggi girano tredici motori. Dieci sono per modelli linguistici: **GLM-5.2/5.3** (che
-esegue anche **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
+Oggi girano quattordici motori. Undici sono per modelli linguistici: **GLM-5.2/5.3**
+(che esegue anche **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (e Pro),
-**Qwen3.8-Flash-Next**, **Qwen3.6** (che esegue anche Qwen3-Coder, il denso
+**Hy4-flash**, **Qwen3.8-Flash-Next**, **Qwen3.6** (che esegue anche Qwen3-Coder, il denso
 Qwen3.8-27B, **Flint**, **Muse Spark Open** e **LFM3-VL**) e **OLMoE**. Uno disegna
 immagini: **Qwen-Image-2.1**. Due prendono decisioni: **Laya** e
 **GLiNER2.5-Decide**, con un terzo modello di decisione, **Clef**, sul motore
@@ -255,7 +255,7 @@ velocità la decide il disco: un NVMe veloce è ciò che aiuta di più)
 cartella del modello lì vicino; poi si passa quella cartella a `--model`, come per ogni altro
 ([gguf.md](docs/gguf.md)). Niente viene convertito né quantizzato di nuovo: i blocchi girano come
 il file li contiene, da IQ1_S a Q8_0, F16, BF16 e MXFP4. Anche i motori di tutti i modelli di chat
-qui sopra leggono i GGUF ([le architetture](docs/gguf.md#supported-architectures)); questi quattro
+qui sopra leggono i GGUF ([le architetture](docs/gguf.md#supported-architectures)); questi cinque
 modelli arrivano come GGUF:
 
 | Modello | GGUF | GPU | Misurato |
@@ -264,6 +264,7 @@ modelli arrivano come GGUF:
 | **Muse Spark Open** (816B, 42B attivi): testo e tool, con l'accordo di licenza di Meta | unsloth, da UD-IQ1_S 176 GB a UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1.55-1.58 tok/s con Vulkan, 1.34-1.40 con CUDA, 0.83-0.89 sulla CPU (D) |
 | **Flint** (40B, 2.5B attivi): testo e tool, Apache 2.0 | unsloth, da UD-IQ1_M 11.4 GB a BF16 79.6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77.4 tok/s con CUDA, 77.7 con Vulkan, 15.8 sulla CPU (D) |
 | **LFM3-VL-2B**: testo, immagini e tool, LFM Open License | LiquidAI, da QAD-Q4_0 a BF16 (o il checkpoint, convertito) | CUDA, Vulkan | Q4_K_M: 235.1 tok/s con CUDA, 214.1 con Vulkan, 34.5 sulla CPU (D) |
+| **Hy4-flash** (220B): testo, ragionamento e tool, licenza Tencent Hy | alesha-pro, IQ2_XXS 114 GB (51 GB di tronco, 63 GB di tabella Engram) | nessuna, solo CPU | 2.8-3.4 tok/s sulla CPU, prompt 17.5-18.2 (un Ryzen 9 5900X con 62 GB di RAM) |
 
 I modelli più grandi delle tabelle qui sopra dai loro GGUF, sulla stessa macchina: [Benchmark](#large-models-on-the-same-machine).
 
@@ -536,7 +537,7 @@ API:
   disegnate anche dentro il terminale da `coli chat`
   ([qwen-image.md](docs/qwen-image.md));
 - **decisioni** su `POST /v1/systemone` ([sopra](#system-one-a-decision-with-a-probability));
-- **più conversazioni insieme** su ogni motore di testo: `coli serve --kv-slots N`
+- **più conversazioni insieme** su ogni motore di testo tranne Hy4-flash: `coli serve --kv-slots N`
   ne tiene fino a 16, ognuna con la sua cache, e decodifica insieme i loro token
   successivi ([api.md](docs/api.md#isolated-kv-contexts)).
 
@@ -808,6 +809,7 @@ c/
 ├── deepseek_v4.c         DeepSeek V4 Flash  (make deepseek-v4)
 ├── deepseek_v41.c        DeepSeek V4.1 Flash  (make deepseek_v41)
 ├── mimo.c                MiMo-V2.6 Flash and Pro  (make mimo)
+├── hy4f.c                Hy4-flash  (make hy4f)
 ├── qwen38.c              Qwen3.8-Flash-Next  (make qwen38)
 ├── qwen36.c              Qwen3.6, Qwen3-Coder, Qwen3.8-27B, Flint, Muse Spark,
 │                         LFM3-VL, Clef  (make qwen36)
@@ -873,8 +875,8 @@ disco.
 
 colibri è un motore; le menti che fa girare sono un dono. Grazie ai team che
 rilasciano apertamente i loro pesi: **Z.ai** (GLM), **Moonshot AI** (Kimi),
-**Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Thinking Machines**
-(Inkling), **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
+**Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Tencent** (Hy4-flash),
+**Thinking Machines** (Inkling), **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
 (GLiNER2.5-Decide) e **Cloudflare** (Clef); a chi pubblica i container
 convertiti; e a ogni contributore che ha fatto benchmark, bisect, replicato
 un'esecuzione dell'atlante o mandato una patch. Il codice di terze parti in

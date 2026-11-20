@@ -136,6 +136,16 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_VISION_TOWER,
         3, 8, 6, 64, UINT32_C(0x4d494d4f),
     },
+    {
+        "hy4f", "Hy4-flash", "fixture/hy4f-mla-kpool-engram-mhc-v1",
+        "MLA latent key rows + kpool indexer + engram + hyper-connection streams",
+        "tools/make_hy4f_tiny.py",
+        COLI_SEGMENT_FIXTURE_MLA_LATENT |
+            COLI_SEGMENT_FIXTURE_DSA_INDEXER |
+            COLI_SEGMENT_FIXTURE_ENGRAM |
+            COLI_SEGMENT_FIXTURE_MHC,
+        4, 8, 6, 64, UINT32_C(0x48593446),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -388,6 +398,7 @@ DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
 DECLARE_OPEN_WRAPPER(mimo, 9)
+DECLARE_OPEN_WRAPPER(hy4f, 10)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -415,6 +426,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(deepseek_v4),
     FIXTURE_ADAPTER(deepseek_v41),
     FIXTURE_ADAPTER(mimo),
+    FIXTURE_ADAPTER(hy4f),
 };
 
 int coli_segment_conformance_register_fixtures(void) {

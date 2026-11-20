@@ -159,6 +159,8 @@ OTHER_FAMILY_PATHS = {
     "mimo_v2":         "MiMo-V2.6 is NOT converted: its experts already ship MXFP4 and its "
                        "dense FP8/BF16, and the engine reads the release as downloaded; "
                        "see docs/mimo.md",
+    "hy_v4_flash":     "Hy4-flash is NOT converted by this tool: the hy4f engine runs its GGUF "
+                       "as the file has it (coli import), see docs/gguf.md",
     "qwenimage21pipeline": "Qwen-Image-2.1 is NOT converted: the image engine reads the "
                            "diffusers checkpoint as downloaded; see docs/qwen-image.md",
     "laya_modernbert": "Laya is NOT converted: the decision engine reads the release "

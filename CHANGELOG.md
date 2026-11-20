@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: Tencent Hy4-flash (GGUF architecture `hy_v4_flash`), a new engine on
+  the CPU: the GGUF read in place (`coli import`), the routed experts from the
+  file into a slot cache sized from free RAM or `RAM_GB`, the 63 GB Engram
+  table a row at a time, refusal directions (`HY4F_ABLATE`), prefix reuse and
+  `HY4F_STATE_FILE`; the gateway renders the GGUF's own chat template (thinking
+  on by default, off in `coli chat`) and parses its tool calls. The published
+  IQ2_XXS files on a Ryzen 9 5900X with 62 GB: the greedy reply is
+  RustingStrata's CPU reference token for token, decode 2.8-3.4 tok/s, prompt
+  17.5 tok/s at 1192 tokens and 18.2 at 8940, 50 GB resident at most.
+
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the

@@ -1087,6 +1087,8 @@ def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_mistral_tool_calls(reply, tools) + (None, None)
     if ARCH == "mimo":
         return _parse_mimo_tool_calls(reply, tools, track_spans)
+    if ARCH == "hy4f":
+        return parse_hy4f_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
 
 
@@ -3207,6 +3209,246 @@ def _parse_mimo_tool_calls(reply, tools, track_spans):
     return content, calls, box_map, _compose_span_maps(box_map, step)
 
 
+# ---- Hy4-flash (Tencent) ------------------------------------------------------------------
+# The GGUF's own chat template (tokenizer.chat_template; tests/fixtures/hy4f_chat_template.jinja
+# keeps a copy): <｜hy_start..｜>role<｜hy_middle..｜>content<｜hy_end..｜>, every assistant turn
+# opening a <think..> block, the reasoning mode in the leading system turn, calls as
+# <tool_calls..><tool_call..>name<arg_key..>k</arg_key..><arg_value..>v</arg_value..>...
+# The special tokens carry a release tag (HYTK: ':opensource' in Tencent's tokenizer,
+# ':6124c78e' in the published GGUFs): hy4f_tag() reads it from the model's template, and a
+# prompt spelled with the other tag would tokenize the markers as plain text.
+
+HY4F_TAG = ":opensource"
+
+
+def hy4f_tag(model_dir):
+    """The special-token tag of a hy4f model directory's chat template."""
+    try:
+        cfg = json.loads((Path(model_dir) / "tokenizer_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return HY4F_TAG
+    m = re.search(r"set HYTK = '([^']*)'", (cfg.get("chat_template") or "") if isinstance(cfg, dict) else "")
+    return m.group(1) if m else HY4F_TAG
+
+
+def _hy4f_tokens():
+    t = HY4F_TAG
+    return {"start": f"<｜hy_start{t}｜>", "mid": f"<｜hy_middle{t}｜>", "end": f"<｜hy_end{t}｜>",
+            "think": f"<think{t}>", "think_end": f"</think{t}>", "calls": f"<tool_calls{t}>",
+            "calls_end": f"</tool_calls{t}>", "call": f"<tool_call{t}>", "call_end": f"</tool_call{t}>",
+            "key": f"<arg_key{t}>", "key_end": f"</arg_key{t}>", "val": f"<arg_value{t}>",
+            "val_end": f"</arg_value{t}>", "resp": f"<tool_response{t}>", "resp_end": f"</tool_response{t}>",
+            "mode": f"<｜reasoning_mode{t}｜>"}
+
+
+def hy4f_think_marks():
+    """The engine's think markers as the <think> / </think> the reasoning splitters read."""
+    k = _hy4f_tokens()
+    return ((k["think"], THINK_OPEN), (k["think_end"], THINK_CLOSE))
+
+
+def _hy4f_effort(enable_thinking, reasoning_effort):
+    """The template's reasoning_effort: no_think, low, high or max."""
+    if not enable_thinking or reasoning_effort == "none":
+        return "no_think"
+    if reasoning_effort in ("minimal", "low"):
+        return "low"
+    if reasoning_effort in ("xhigh", "max"):
+        return "max"
+    return "high"
+
+
+def _hy4f_tool_json(tool):
+    """tool_to_json(): the keys in order but defer_loading and strict, values as transformers' tojson."""
+    return "{" + ", ".join(f'"{k}": {json.dumps(v, ensure_ascii=False)}' for k, v in tool.items()
+                           if k not in ("defer_loading", "strict")) + "}"
+
+
+def _hy4f_tools_prompt(tools):
+    k = _hy4f_tokens()
+    fns = []
+    for tool in tools:
+        fn = tool["function"] if isinstance(tool, dict) and "function" in tool else tool
+        if not isinstance(fn, dict):
+            raise APIError(400, "Each tool must be an object.", "tools")
+        if not fn.get("defer_loading"):
+            fns.append(_hy4f_tool_json(fn))
+    return ("# Tools\n\nYou may call one or more functions to assist with the user query."
+            "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+            + "\n".join(fns) + "\n</tools>\n\n"
+            f"For function call returns, you should first print {k['calls']}"
+            "\nFor each function call, you should return object like:\n"
+            f"{k['call']}{{function-name}}{k['key']}{{arg-key-1}}{k['key_end']}{k['val']}{{arg-value-1}}{k['val_end']}"
+            f"{k['key']}{{arg-key-2}}{k['key_end']}{k['val']}{{arg-value-2}}{k['val_end']}...{k['call_end']}"
+            f"\nAt the end of function call returns, you should print {k['calls_end']}")
+
+
+def _hy4f_calls(calls, index):
+    k = _hy4f_tokens()
+    out = [k["calls"]]
+    for position, call in enumerate(calls):
+        where = f"messages.{index}.tool_calls.{position}"
+        if not isinstance(call, dict):
+            raise APIError(400, "Each tool call must be an object.", where)
+        fn = call.get("function", call)
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+            raise APIError(400, "A tool call needs a `function.name`.", f"{where}.function")
+        args = fn.get("arguments")
+        # an OpenAI client sends the arguments back as a JSON string; the template iterates an object
+        if isinstance(args, str) and args.strip():
+            try:
+                args = json.loads(args)
+            except (TypeError, ValueError):
+                raise APIError(400, "`function.arguments` must be a JSON object.", f"{where}.function.arguments")
+        if args in (None, ""):
+            args = {}
+        if not isinstance(args, dict):
+            raise APIError(400, "`function.arguments` must be a JSON object.", f"{where}.function.arguments")
+        out.append(k["call"] + fn["name"])
+        for key, value in args.items():
+            out.append(f"{k['key']}{key}{k['key_end']}{k['val']}"
+                       f"{value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}{k['val_end']}")
+        out.append(k["call_end"])
+    out.append(k["calls_end"])
+    return "".join(out)
+
+
+def render_chat_hy4f(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                     tool_choice=None, add_generation_prompt=True, preserve_thinking=None):
+    """Hy4-flash's chat template (the GGUF's tokenizer.chat_template), text only.
+
+    Thinking follows the template's default (reasoning_effort high) unless the request turns it
+    off (no_think: the cue closes the think block itself). add_generation_prompt=False continues
+    a trailing assistant turn as the template's raw_last_assistant does: its content without the
+    think block and without the closing token, and no cue. Consecutive tool messages share one
+    tool turn, in the order of the preceding call ids when they all match."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice == "none":
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    k = _hy4f_tokens()
+    effort = _hy4f_effort(enable_thinking, reasoning_effort)
+    preserve = bool(tools) if preserve_thinking is None else bool(preserve_thinking)
+    merged = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        if message.get("role") == "tool":
+            if merged and merged[-1][0] == "tool":
+                merged[-1][1].append((index, message))
+            else:
+                merged.append(("tool", [(index, message)]))
+        else:
+            merged.append((message.get("role"), (index, message)))
+    last_user = max((i for i, (role, _) in enumerate(merged) if role == "user"), default=-1)
+    mode = k["mode"] + "reasoning_effort:" + effort
+    parts = []
+    if merged[0][0] not in ("system", "developer"):
+        parts.append(k["start"] + "system" + k["mid"] + (_hy4f_tools_prompt(tools) if tools else "") + mode + k["end"])
+    prev_ids = []
+    last = len(merged) - 1
+    for pos, (role, item) in enumerate(merged):
+        if role == "tool":
+            ids = [m.get("tool_call_id", m.get("id")) for _, m in item]
+            order = item
+            if prev_ids and len(prev_ids) == len(item):
+                picked = []
+                for cid in prev_ids:
+                    hits = [x for x, i in zip(item, ids) if i == cid]
+                    if len(hits) != 1:
+                        break
+                    picked.append(hits[0])
+                if len(picked) == len(item):
+                    order = picked
+            body = "".join(k["resp"] + (content_text(m.get("content"), f"messages.{i}.content")
+                                        if m.get("content") is not None else "") + k["resp_end"] for i, m in order)
+            parts.append(k["start"] + "tool" + k["mid"] + body + k["end"])
+            prev_ids = []
+            continue
+        index, message = item
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        body = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role == "system":
+            if pos == 0:
+                head = _hy4f_tools_prompt(tools) + ("\n\n" if body else "") if tools else ""
+                parts.append(k["start"] + "system" + k["mid"] + head + body + mode + k["end"])
+            else:
+                parts.append(k["start"] + "system" + k["mid"] + body + k["end"])
+            prev_ids = []
+        elif role == "user":
+            parts.append(k["start"] + "user" + k["mid"] + body + k["end"])
+            prev_ids = []
+        else:
+            reasoning = message.get("reasoning")
+            if not (isinstance(reasoning, str) and reasoning):
+                reasoning = message.get("reasoning_content")
+            if reasoning is not None and not isinstance(reasoning, str):
+                raise APIError(400, "`reasoning_content` must be a string.", f"messages.{index}.reasoning_content")
+            if effort != "no_think" and (preserve or pos > last_user) and reasoning:
+                content = k["think"] + reasoning + k["think_end"] + body
+            else:
+                content = k["think"] + k["think_end"] + body
+            open_turn = not add_generation_prompt and pos == last
+            turn = k["start"] + "assistant" + k["mid"]
+            calls = message.get("tool_calls")
+            if calls:
+                if not isinstance(calls, list):
+                    raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+                cids = [c.get("id") or c.get("tool_call_id") for c in calls if isinstance(c, dict)]
+                prev_ids = cids if len(cids) == len(calls) and all(cids) else []
+                turn += content + _hy4f_calls(calls, index)
+            else:
+                turn += body if open_turn else content
+                prev_ids = []
+            parts.append(turn if open_turn else turn + k["end"])
+    if add_generation_prompt and merged[-1][0] != "assistant":
+        parts.append(k["start"] + "assistant" + k["mid"] + k["think"] + (k["think_end"] if effort == "no_think" else ""))
+    return "".join(parts)
+
+
+def parse_hy4f_tool_calls(reply, tools=None):
+    """Hy4-flash's call block back into OpenAI `tool_calls`: the text before it is the content.
+    A value is JSON unless the tool's schema declares the parameter a string."""
+    k = _hy4f_tokens()
+    schema = {}
+    for tool in (tools or []):
+        fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+        params = (fn.get("parameters") or {}).get("properties") or {} if isinstance(fn, dict) else {}
+        if isinstance(fn.get("name") if isinstance(fn, dict) else None, str) and isinstance(params, dict):
+            schema[fn["name"]] = params
+    text = reply or ""
+    start = text.find(k["calls"])
+    if start < 0:
+        if tools and k["call"] in text:
+            sys.stderr.write("[api] hy4f tool markers present but no call block parsed -- "
+                             "possibly truncated or mangled output\n")
+            sys.stderr.flush()
+        return text.strip(), []
+    block = text[start + len(k["calls"]):].split(k["calls_end"])[0]
+    calls = []
+    for piece in block.split(k["call"])[1:]:
+        piece = piece.split(k["call_end"])[0]
+        name, *pairs = piece.split(k["key"])
+        args = {}
+        for pair in pairs:
+            if k["key_end"] not in pair or k["val"] not in pair:
+                continue
+            key, rest = pair.split(k["key_end"], 1)
+            value = rest.split(k["val"], 1)[1].split(k["val_end"])[0]
+            declared = (schema.get(name.strip()) or {}).get(key) or {}
+            kind = declared.get("type") if isinstance(declared, dict) else None
+            args[key] = _coerce_arg(value, kind if isinstance(kind, str) else None)
+        calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                      "function": {"name": name.strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
+    return text[:start].strip(), calls
+
+
 def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, tools=None,
                        tool_choice=None, add_generation_prompt=True):
     """Text-only Qwen3.8 chat-template subset with native reasoning hints.
@@ -4390,12 +4632,13 @@ def render_chat_mistral_large4(messages, enable_thinking=True, reasoning_effort=
     return "".join(out)
 
 
-def ml4_think_filter(on_text):
-    """Mistral-Large-4's [THINK] / [/THINK] in the engine's text as <think> / </think>, the
-    markers the reasoning splitters read; a tail that may be the start of one waits for the
-    next piece. feed(text, final) returns nothing; on_text gets the translated text."""
+def ml4_think_filter(on_text, marks=None):
+    """Mistral-Large-4's [THINK] / [/THINK] (or the given (theirs, ours) marks: Hy4-flash's
+    tagged think tokens) in the engine's text as <think> / </think>, the markers the reasoning
+    splitters read; a tail that may be the start of one waits for the next piece. feed(text,
+    final) returns nothing; on_text gets the translated text."""
     held = [""]
-    marks = ((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE))
+    marks = marks or ((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE))
 
     def feed(text, final=False):
         buf = held[0] + text
@@ -4555,7 +4798,7 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo"}
+                         "kimi", "deepseek_v41", "mimo", "hy4f"}
 
 
 _CPU_LAST = {}
@@ -4756,6 +4999,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
+    if ARCH == "hy4f":
+        return render_chat_hy4f(messages, enable_thinking, reasoning_effort, tools,
+                                tool_choice, add_generation_prompt, preserve_thinking or None)
     return render_chat(messages, enable_thinking, reasoning_effort, tools, tool_choice)
 
 
@@ -7395,8 +7641,8 @@ class Engine:
             raise APIError(400, "Grammar and audio cannot be combined.", "response_format")
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         tool_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        if chat_flavor() == "mistral_large4":   # [THINK] as <think> before every splitter
-            ml4_feed = ml4_think_filter(on_text)
+        if chat_flavor() == "mistral_large4" or ARCH == "hy4f":   # [THINK] as <think> before every splitter
+            ml4_feed = ml4_think_filter(on_text, hy4f_think_marks() if ARCH == "hy4f" else None)
             on_text = lambda text, _feed=ml4_feed: _feed(text)
 
         def decode(data):
@@ -7616,7 +7862,7 @@ class Engine:
                 tail = decoder.decode(b"", final=True)
                 if tail:
                     on_text(tail)
-                if chat_flavor() == "mistral_large4":
+                if chat_flavor() == "mistral_large4" or ARCH == "hy4f":
                     ml4_feed("", True)   # what waited as a possible marker's start
                 tool_tail = tool_decoder.decode(b"", final=True)
                 if tool_tail and on_tool is not None:
@@ -9610,8 +9856,8 @@ class APIHandler(BaseHTTPRequestHandler):
             # preserve the older opt-in default for the other families.
             if chat_flavor() in ("qwen38", "muse"):   # Muse Spark's template: xhigh unless told
                 reasoning_effort = "xhigh"
-            elif ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
-                # MiMo-V2.6's and LFM3's templates think unless told not to (enable_thinking false)
+            elif ARCH in ("mimo", "hy4f") or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
+                # MiMo-V2.6's, Hy4-flash's and LFM3's templates think unless told not to
                 reasoning_effort = "high"
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
         if not isinstance(enable_thinking, bool):
@@ -9895,7 +10141,7 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`thinking` must be an object.", "thinking")
         enable_thinking = bool(thinking and thinking.get("type") == "enabled")
         if not enable_thinking and thinking is None:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "lfm3") or ARCH in ("mimo", "hy4f"):
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
@@ -10314,9 +10560,11 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         family = pending_family or resolve_model(model).descriptor
-        global ARCH, CHAT_FLAVOR
+        global ARCH, CHAT_FLAVOR, HY4F_TAG
         ARCH = family.id
         CHAT_FLAVOR = detect_chat_flavor(family.id, model)
+        if ARCH == "hy4f":   # the release's special-token tag, from the model's own template
+            HY4F_TAG = hy4f_tag(model)
         if CHAT_FLAVOR:
             print(f"[gateway] {family.id} engine, {CHAT_FLAVOR} chat template "
                   "(from the checkpoint's chat_template.jinja)", file=sys.stderr)

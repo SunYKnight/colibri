@@ -20,10 +20,10 @@ sehingga colibri menyimpan bagian itu di RAM dan membaca sisanya, yaitu para
 pakar, dari disk ketika model membutuhkannya. C murni, satu file per keluarga
 model, tanpa memerlukan GPU.
 
-Saat ini ada tiga belas engine yang berjalan. Sepuluh untuk model bahasa:
+Saat ini ada empat belas engine yang berjalan. Sebelas untuk model bahasa:
 **GLM-5.2/5.3** (yang juga menjalankan **Mistral-Large-4**), **GLM-5.3-Flash**,
 **Inkling**, **Kimi K3**, **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**,
-**MiMo-V2.6 Flash** (dan Pro), **Qwen3.8-Flash-Next**, **Qwen3.6** (yang juga
+**MiMo-V2.6 Flash** (dan Pro), **Hy4-flash**, **Qwen3.8-Flash-Next**, **Qwen3.6** (yang juga
 menjalankan Qwen3-Coder, Qwen3.8-27B dense, **Flint**, **Muse Spark Open**, dan
 **LFM3-VL**), dan **OLMoE**. Satu menggambar: **Qwen-Image-2.1**. Dua menjawab
 keputusan: **Laya** dan **GLiNER2.5-Decide**, dengan model keputusan ketiga,
@@ -261,7 +261,7 @@ kecepatan: drive NVMe yang cepat paling membantu)
 menulis direktori model di sampingnya; lalu direktori itu dipakai untuk `--model`, seperti model
 lain ([gguf.md](docs/gguf.md)). Tidak ada yang dikonversi atau dikuantisasi ulang: blok berjalan
 seperti yang disimpan file, dari IQ1_S sampai Q8_0, F16, BF16, dan MXFP4. Engine semua model chat
-di atas juga membaca GGUF ([arsitekturnya](docs/gguf.md#supported-architectures)); empat model
+di atas juga membaca GGUF ([arsitekturnya](docs/gguf.md#supported-architectures)); lima model
 ini datang sebagai GGUF:
 
 | Model | GGUF | GPU | Terukur |
@@ -270,6 +270,7 @@ ini datang sebagai GGUF:
 | **Muse Spark Open** (816B, 42B aktif): teks dan tool, di bawah perjanjian lisensi Meta | unsloth, dari UD-IQ1_S 176 GB sampai UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1.55-1.58 tok/s dengan Vulkan, 1.34-1.40 dengan CUDA, 0.83-0.89 di CPU (D) |
 | **Flint** (40B, 2.5B aktif): teks dan tool, Apache 2.0 | unsloth, dari UD-IQ1_M 11.4 GB sampai BF16 79.6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77.4 tok/s dengan CUDA, 77.7 dengan Vulkan, 15.8 di CPU (D) |
 | **LFM3-VL-2B**: teks, gambar, dan tool, LFM Open License | LiquidAI, dari QAD-Q4_0 sampai BF16 (atau checkpoint yang dikonversi) | CUDA, Vulkan | Q4_K_M: 235.1 tok/s dengan CUDA, 214.1 dengan Vulkan, 34.5 di CPU (D) |
+| **Hy4-flash** (220B): teks, penalaran, dan tool, lisensi Tencent Hy | alesha-pro, IQ2_XXS 114 GB (trunk 51 GB, tabel Engram 63 GB) | tidak ada, hanya CPU | 2.8-3.4 tok/s di CPU, prompt 17.5-18.2 (Ryzen 9 5900X dengan RAM 62 GB) |
 
 Model yang lebih besar dari tabel di atas, dari GGUF-nya, di mesin yang sama: [Benchmark](#large-models-on-the-same-machine).
 
@@ -553,7 +554,7 @@ dengan beberapa API:
   ([qwen-image.md](docs/qwen-image.md));
 - **keputusan** pada `POST /v1/systemone`
   ([di atas](#system-one-a-decision-with-a-probability));
-- **beberapa percakapan sekaligus** di setiap engine teks: `coli serve
+- **beberapa percakapan sekaligus** di setiap engine teks kecuali Hy4-flash: `coli serve
   --kv-slots N` menyimpan hingga 16, masing-masing dengan cache sendiri, dan
   mendekode token berikutnya bersama-sama ([api.md](docs/api.md#isolated-kv-contexts)).
 
@@ -830,6 +831,7 @@ c/
 ├── deepseek_v4.c         DeepSeek V4 Flash  (make deepseek-v4)
 ├── deepseek_v41.c        DeepSeek V4.1 Flash  (make deepseek_v41)
 ├── mimo.c                MiMo-V2.6 Flash and Pro  (make mimo)
+├── hy4f.c                Hy4-flash  (make hy4f)
 ├── qwen38.c              Qwen3.8-Flash-Next  (make qwen38)
 ├── qwen36.c              Qwen3.6, Qwen3-Coder, Qwen3.8-27B, Flint, Muse Spark,
 │                         LFM3-VL, Clef  (make qwen36)
@@ -896,7 +898,7 @@ core CPU, dan banyak kesabaran menghadapi disk.
 colibri adalah sebuah engine; kecerdasan yang dijalankannya merupakan hasil
 karya banyak pihak. Terima kasih kepada tim yang merilis bobot model mereka
 secara terbuka: **Z.ai** (GLM), **Moonshot AI** (Kimi), **Alibaba Qwen**,
-**DeepSeek**, **Xiaomi** (MiMo), **Thinking Machines** (Inkling),
+**DeepSeek**, **Xiaomi** (MiMo), **Tencent** (Hy4-flash), **Thinking Machines** (Inkling),
 **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
 (GLiNER2.5-Decide), dan **Cloudflare** (Clef); kepada mereka yang menerbitkan
 container hasil konversi; serta kepada setiap kontributor yang melakukan

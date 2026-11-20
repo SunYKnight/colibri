@@ -999,6 +999,84 @@ def _mimo_resident_inventory(name, size, _config, _dtype=None):
     return 0 if _MIMO_NOT_LOADED.match(name) else size
 
 
+def _hy4f_geometry(config, context, model_dir):
+    """Hy4-flash: what hy4f.c allocates per context (state_grow), in f32.
+
+        every layer          context * (kv_lora_rank + rope) * 4      the key row
+        indexer layers       context * 2 * index_head_dim * 4         value|gate row
+                             (context / kpool + 1) * index_head_dim * 4  pooled keys
+
+    The indexer sits on the layers that are not sliding-window ones (the engine
+    refuses one on a windowed layer). Workspace mirrors forward()'s per-chunk
+    buffers at the default 512-row chunk (HY4F_CHUNK) plus one score row per head.
+    The Engram row cache (HY4F_ENGRAM_ROWS) is a runtime knob, not a function of
+    the context, as deepseek_v41's engram LRU above.
+    """
+    layers = _required_int(config, "num_hidden_layers", "hy4f")
+    experts = _required_int(config, "n_routed_experts", "hy4f")
+    hidden = _required_int(config, "hidden_size", "hy4f")
+    rank = _required_int(config, "kv_lora_rank", "hy4f")
+    rope = _required_int(config, "qk_rope_head_dim", "hy4f")
+    heads = _required_int(config, "num_attention_heads", "hy4f")
+    head_dim = _required_int(config, "head_dim", "hy4f")
+    v_dim = _required_int(config, "v_head_dim", "hy4f")
+    q_rank = _required_int(config, "q_lora_rank", "hy4f")
+    hc = _required_int(config, "hc_mult", "hy4f")
+    ffn = _required_int(config, "intermediate_size", "hy4f")
+    pattern = config.get("sliding_window_pattern")
+    if not isinstance(pattern, list) or len(pattern) < layers:
+        raise ValueError("hy4f: sliding_window_pattern must list every layer")
+    # tools/gguf_import.py writes the kpool indexer's key length and pool size (0: none)
+    index_dim = _optional_int(config, "index_head_dim")
+    kpool = _optional_int(config, "index_kpool")
+    if index_dim and not kpool:
+        raise ValueError("hy4f: index_head_dim without index_kpool")
+    indexed = sum(1 for windowed in pattern[:layers] if not windowed) if index_dim else 0
+    state = context * (layers * (rank + rope) + 1) * 4   # + the held token ids
+    if indexed:
+        state += indexed * (context * 2 + context // kpool + 1) * index_dim * 4
+    block = min(512, context)
+    workspace = (block * (2 * hc * hidden + 2 * hidden + q_rank + 2 * ffn + rank + rope +
+                          heads * (head_dim + 2 * v_dim + 3 * rank + rope)) +
+                 heads * context) * 4
+    return PlannerGeometry(state, 0, workspace, experts)
+
+
+# A GGUF holds every routed expert of a layer in one tensor per projection; the
+# planner's GGUF scan already splits them per expert (model.layers.L.mlp.experts.E.*)
+_HY4F_FUSED_EXPERTS = re.compile(r"^blk\.(\d+)\.ffn_(?:gate|up|down)_exps\.weight$")
+# the layer a tensor belongs to, in either naming; past the trunk is the MTP block,
+# which hy4f.c does not load
+_HY4F_LAYER = re.compile(r"^(?:blk|model\.layers)\.(\d+)\.")
+
+
+def _hy4f_expert_inventory(name, size, config, _dtype=None):
+    layers = _required_int(config, "num_hidden_layers", "hy4f")
+    match = _GLM_EXPERT.search(name)
+    if match is not None:
+        layer = int(match.group(1))
+        return () if layer >= layers else ((layer, int(match.group(2)), size),)
+    match = _HY4F_FUSED_EXPERTS.match(name)
+    if match is None or int(match.group(1)) >= layers:
+        return ()
+    experts = _required_int(config, "n_routed_experts", "hy4f")
+    if size % experts:
+        raise ValueError(f"hy4f: fused expert tensor {name!r} is not divisible by {experts} experts")
+    layer = int(match.group(1))
+    return tuple((layer, expert, size // experts) for expert in range(experts))
+
+
+def _hy4f_resident_inventory(name, size, config, _dtype=None):
+    """The dense weights as the file has them. The Engram table (63 GB on the
+    published files) is read a row at a time, never held; the MTP block is not loaded."""
+    if name == "per_layer_token_embd.weight":
+        return 0
+    match = _HY4F_LAYER.match(name)
+    if match and int(match.group(1)) >= _required_int(config, "num_hidden_layers", "hy4f"):
+        return 0
+    return size
+
+
 _DSV41_MTP_EXPERT = re.compile(r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.")
 
 
@@ -1753,6 +1831,57 @@ FAMILIES = (
         # the gateway's cue with thinking on (render_chat_mimo): the template's
         # ChatML with no newline after <|im_end|>, and the <think> the model writes
         tune_prompt_template="<|im_start|>user\n{prompt}<|im_end|><|im_start|>assistant\n<think>",
+    ),
+    FamilyDescriptor(
+        id="hy4f",
+        # Tencent Hy4-flash, from a GGUF (tools/gguf_import.py; llama.cpp's hy_v4_flash)
+        model_types=("hy_v4_flash",),
+        display_name="Hy4-flash",
+        display_scale="220B",
+        reference_experts=512,
+        # The published GGUFs name themselves "Huggingface", "512x71B": the geometry
+        # names the model instead of the file.
+        display_variants=(
+            DisplayVariant((("hidden_size", 3072), ("num_hidden_layers", 42),
+                            ("n_routed_experts", 512)),
+                           "Hy4-flash", "220B"),
+        ),
+        engine_artifact="hy4f",
+        engine_aliases=(),
+        engine_group="hy4f",
+        internal_arch="hy4f",
+        build_target="hy4f",
+        process_names=("hy4f",),
+        default_model_id="hy4-flash-colibri",
+        cli_adapter="hy4f",
+        gateway_adapter="hy4f",
+        planner_id="hy4f",
+        planner_geometry=_hy4f_geometry,
+        planner_unsupported_reason="",
+        # CPU-only: hy4f.c links no accelerator backend (see deepseek_v41 above for
+        # why the planner must not offer a VRAM tier the engine cannot use).
+        supports_accelerator=False,
+        expert_inventory=_hy4f_expert_inventory,
+        resident_inventory=_hy4f_resident_inventory,
+        config_section="root",
+        # one sequence; implicit_cap 0: the engine sizes its expert cache from the
+        # free RAM (or RAM_GB), never below one top-16 route
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 0, "CTX"),
+        # tools (the template's arg_key/arg_value calls, parse_hy4f_tool_calls),
+        # thinking (on by default, as the template has it); text only, no grammars
+        capabilities=FamilyCapabilities(True, False, False, True),
+        has_gateway_adapter=True,
+        # the engine speaks the SERVE protocol only; coli run has no hy4f branch and
+        # would fall through to GLM's binary, as for deepseek_v41
+        has_cli_adapter=False,
+        # the gateway's cue with thinking on (render_chat_hy4f, the published GGUFs'
+        # token tag): the synthesized system turn with the reasoning mode, and the
+        # opening think token the template leaves the cue on
+        tune_prompt_template=("<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜>"
+                              "<｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜>"
+                              "<｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>{prompt}"
+                              "<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant"
+                              "<｜hy_middle:6124c78e｜><think:6124c78e>"),
     ),
     FamilyDescriptor(
         id="qwen_image",

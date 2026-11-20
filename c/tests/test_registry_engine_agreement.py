@@ -62,8 +62,9 @@ class RegistryEngineAgreementTest(unittest.TestCase):
                 env = family.limits.context_env
                 source = (ROOT / f"{family.engine_artifact}.c").read_text(
                     encoding="utf-8", errors="replace")
+                # env_int(name, default) is hy4f.c's getenv-and-parse helper
                 self.assertTrue(
-                    f'getenv("{env}")' in source,
+                    f'getenv("{env}")' in source or f'env_int("{env}",' in source,
                     f"{family.id} declares context_env={env!r} but "
                     f"{family.engine_artifact}.c never reads it, so `coli --ctx` "
                     f"is silently ignored and the planner and the engine disagree "

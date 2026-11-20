@@ -20,10 +20,10 @@ por isso o colibri mantém essa parte na RAM e lê o resto — os especialistas 
 disco, quando o modelo os pede. C puro, um arquivo por família de modelos, sem
 necessidade de GPU.
 
-Treze motores rodam hoje. Dez são para modelos de linguagem: **GLM-5.2/5.3** (que
+Catorze motores rodam hoje. Onze são para modelos de linguagem: **GLM-5.2/5.3** (que
 também roda o **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (e Pro),
-**Qwen3.8-Flash-Next**, **Qwen3.6** (que também roda o Qwen3-Coder, o denso
+**Hy4-flash**, **Qwen3.8-Flash-Next**, **Qwen3.6** (que também roda o Qwen3-Coder, o denso
 Qwen3.8-27B, o **Flint**, o **Muse Spark Open** e o **LFM3-VL**) e **OLMoE**. Um
 desenha figuras: **Qwen-Image-2.1**. Dois respondem decisões: **Laya** e
 **GLiNER2.5-Decide**, com um terceiro modelo de decisão, **Clef**, no motor
@@ -253,7 +253,7 @@ escreve um diretório de modelo ao lado dele; depois esse diretório vai em `--m
 qualquer outro ([gguf.md](docs/gguf.md)). Nada é convertido nem quantizado de novo: os blocos
 rodam como o arquivo os guarda, de IQ1_S a Q8_0, F16, BF16 e MXFP4. Os motores de todos os
 modelos de chat acima também leem GGUFs ([as arquiteturas](docs/gguf.md#supported-architectures));
-estes quatro modelos vêm como GGUF:
+estes cinco modelos vêm como GGUF:
 
 | Modelo | GGUF | GPU | Medido |
 |---|---|---|---|
@@ -261,6 +261,7 @@ estes quatro modelos vêm como GGUF:
 | **Muse Spark Open** (816B, 42B ativos): texto e ferramentas, sob o acordo de licença da Meta | unsloth, de UD-IQ1_S 176 GB a UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1,55-1,58 tok/s com Vulkan, 1,34-1,40 com CUDA, 0,83-0,89 na CPU (D) |
 | **Flint** (40B, 2.5B ativos): texto e ferramentas, Apache 2,0 | unsloth, de UD-IQ1_M 11,4 GB a BF16 79,6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77,4 tok/s com CUDA, 77,7 com Vulkan, 15,8 na CPU (D) |
 | **LFM3-VL-2B**: texto, figuras e ferramentas, LFM Open License | LiquidAI, de QAD-Q4_0 a BF16 (ou o checkpoint, convertido) | CUDA, Vulkan | Q4_K_M: 235,1 tok/s com CUDA, 214,1 com Vulkan, 34,5 na CPU (D) |
+| **Hy4-flash** (220B): texto, raciocínio e ferramentas, licença Tencent Hy | alesha-pro, IQ2_XXS 114 GB (51 GB de tronco, 63 GB de tabela Engram) | nenhuma, só CPU | 2,8-3,4 tok/s na CPU, prompt 17,5-18,2 (um Ryzen 9 5900X com 62 GB de RAM) |
 
 Os modelos maiores das tabelas acima a partir dos seus GGUFs, na mesma máquina: [Benchmarks](#large-models-on-the-same-machine).
 
@@ -531,7 +532,7 @@ O `coli serve` (que a configuração inicia para você) é um servidor com vári
   e desenhadas dentro do terminal pelo `coli chat`
   ([qwen-image.md](docs/qwen-image.md));
 - **decisões** em `POST /v1/systemone` ([acima](#system-one-a-decision-with-a-probability));
-- **várias conversas ao mesmo tempo** em todo motor de texto: `coli serve
+- **várias conversas ao mesmo tempo** em todo motor de texto exceto o Hy4-flash: `coli serve
   --kv-slots N` mantém até 16, cada uma com o seu próprio cache, e decodifica os
   próximos tokens delas juntos ([api.md](docs/api.md#isolated-kv-contexts)).
 
@@ -803,6 +804,7 @@ c/
 ├── deepseek_v4.c         DeepSeek V4 Flash  (make deepseek-v4)
 ├── deepseek_v41.c        DeepSeek V4.1 Flash  (make deepseek_v41)
 ├── mimo.c                MiMo-V2.6 Flash and Pro  (make mimo)
+├── hy4f.c                Hy4-flash  (make hy4f)
 ├── qwen38.c              Qwen3.8-Flash-Next  (make qwen38)
 ├── qwen36.c              Qwen3.6, Qwen3-Coder, Qwen3.8-27B, Flint, Muse Spark,
 │                         LFM3-VL, Clef  (make qwen36)
@@ -867,7 +869,7 @@ de beija-flor: 25 GB de RAM, doze núcleos de CPU e muita paciência de disco.
 
 O colibri é um motor; as mentes que ele roda são um presente. Obrigado às equipes
 que liberam os seus pesos aberta e publicamente: **Z.ai** (GLM), **Moonshot AI**
-(Kimi), **Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Thinking Machines**
+(Kimi), **Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Tencent** (Hy4-flash), **Thinking Machines**
 (Inkling), **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
 (GLiNER2.5-Decide) e **Cloudflare** (Clef); às pessoas que publicam contêineres
 convertidos; e a todo colaborador que mediu, bissectou, replicou uma execução do

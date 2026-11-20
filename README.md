@@ -19,12 +19,12 @@ parameters uses only a small part of itself for each token, so colibri keeps
 that part in RAM and reads the rest, the experts, from the disk when the model
 asks for them. Pure C, one file per model family, no GPU required.
 
-Thirteen engines run today. Ten are for language models: **GLM-5.2/5.3** (which
-also runs **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
+Fourteen engines run today. Eleven are for language models: **GLM-5.2/5.3**
+(which also runs **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (and Pro),
-**Qwen3.8-Flash-Next**, **Qwen3.6** (which also runs Qwen3-Coder, the dense
-Qwen3.8-27B, **Flint**, **Muse Spark Open** and **LFM3-VL**) and **OLMoE**. One
-draws pictures: **Qwen-Image-2.1**. Two answer decisions: **Laya** and
+**Hy4-flash**, **Qwen3.8-Flash-Next**, **Qwen3.6** (which also runs Qwen3-Coder,
+the dense Qwen3.8-27B, **Flint**, **Muse Spark Open** and **LFM3-VL**) and
+**OLMoE**. One draws pictures: **Qwen-Image-2.1**. Two answer decisions: **Laya** and
 **GLiNER2.5-Decide**, with a third decision model, **Clef**, on the Qwen3.6
 engine. The language models also run from the GGUF files already published,
 read as they are ([GGUF](docs/gguf.md)), on the CPU, on any GPU through Vulkan
@@ -243,7 +243,7 @@ a fast NVMe drive helps most)
 directory beside it; `--model` that directory, as any other ([gguf.md](docs/gguf.md)). Nothing is
 converted or quantized again: the blocks run as the file holds them, from IQ1_S to Q8_0, F16, BF16
 and MXFP4. The engines of every chat model above read GGUFs too
-([the architectures](docs/gguf.md#supported-architectures)); these four models come as GGUFs:
+([the architectures](docs/gguf.md#supported-architectures)); these five models come as GGUFs:
 
 | Model | GGUF | GPU | Measured |
 |---|---|---|---|
@@ -251,6 +251,7 @@ and MXFP4. The engines of every chat model above read GGUFs too
 | **Muse Spark Open** (816B, 42B active): text and tools, under Meta's licence agreement | unsloth, UD-IQ1_S 176 GB to UD-Q4_K_XL 505 GB | CUDA, Vulkan | 1.55-1.58 tok/s with Vulkan, 1.34-1.40 with CUDA, 0.83-0.89 on the CPU (D) |
 | **Flint** (40B, 2.5B active): text and tools, Apache 2.0 | unsloth, UD-IQ1_M 11.4 GB to BF16 79.6 GB | CUDA, Vulkan | UD-Q4_K_XL: 77.4 tok/s with CUDA, 77.7 with Vulkan, 15.8 on the CPU (D) |
 | **LFM3-VL-2B**: text, pictures and tools, LFM Open License | LiquidAI, QAD-Q4_0 to BF16 (or the checkpoint, converted) | CUDA, Vulkan | Q4_K_M: 235.1 tok/s with CUDA, 214.1 with Vulkan, 34.5 on the CPU (D) |
+| **Hy4-flash** (220B): text, reasoning and tools, Tencent Hy licence | alesha-pro, IQ2_XXS 114 GB (51 GB trunk, 63 GB Engram table) | none, CPU only | 2.8-3.4 tok/s on the CPU, prompt 17.5-18.2 (a Ryzen 9 5900X with 62 GB of RAM) |
 
 The larger models of the tables above from their GGUFs, on the same machine: [Benchmarks](#large-models-on-the-same-machine).
 
@@ -518,7 +519,7 @@ with the last 30 turns as a trend.
   and drawn inside the terminal by `coli chat`
   ([qwen-image.md](docs/qwen-image.md));
 - **decisions** on `POST /v1/systemone` ([above](#system-one-a-decision-with-a-probability));
-- **several conversations at once** on every text engine: `coli serve
+- **several conversations at once** on every text engine but Hy4-flash: `coli serve
   --kv-slots N` keeps up to 16, each with its own cache, and decodes their next
   tokens together ([api.md](docs/api.md#isolated-kv-contexts)).
 
@@ -773,6 +774,7 @@ c/
 ├── deepseek_v4.c         DeepSeek V4 Flash  (make deepseek-v4)
 ├── deepseek_v41.c        DeepSeek V4.1 Flash  (make deepseek_v41)
 ├── mimo.c                MiMo-V2.6 Flash and Pro  (make mimo)
+├── hy4f.c                Hy4-flash  (make hy4f)
 ├── qwen38.c              Qwen3.8-Flash-Next  (make qwen38)
 ├── qwen36.c              Qwen3.6, Qwen3-Coder, Qwen3.8-27B, Flint, Muse Spark,
 │                         LFM3-VL, Clef  (make qwen36)
@@ -835,8 +837,8 @@ hummingbird rations: 25 GB of RAM, twelve CPU cores, and a lot of disk patience.
 
 colibri is an engine; the minds it runs are a gift. Thank you to the teams who
 release their weights in the open: **Z.ai** (GLM), **Moonshot AI** (Kimi),
-**Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Thinking Machines**
-(Inkling), **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
+**Alibaba Qwen**, **DeepSeek**, **Xiaomi** (MiMo), **Tencent** (Hy4-flash),
+**Thinking Machines** (Inkling), **Allen AI** (OLMoE), **Convai Innovations** (Laya), **fastino**
 (GLiNER2.5-Decide) and **Cloudflare** (Clef); to the people who publish
 converted containers; and to every contributor who benchmarked, bisected,
 replicated an atlas run or sent a patch. Third-party code in this repository

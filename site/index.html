@@ -380,6 +380,15 @@ cd colibri
           <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>mimo.c</span></div>
         <div class="mget"><code>hf download XiaomiMiMo/MiMo-V2.6-Pro-MOPD --local-dir ~/Models/MiMo-V2.6-Pro --exclude "dflash/*" --exclude "audio_tokenizer/*" --exclude "model_mtp.safetensors"</code><button class="cp" type="button">copy</button></div>
       </article>
+      <article class="mrow" data-find="hy4-flash hy4 hy4f hunyuan tencent hy4f.c moe gguf iq2_xxs engram tools" data-tags="moe gguf tools">
+        <h3><a href="https://github.com/JustVugg/colibri/blob/main/docs/gguf.md">hy4-flash</a></h3>
+        <p class="d">Tencent's MoE from its published GGUF: 16 of 512 experts per token, gated MLA with a pooled-key indexer, four hyper-connection streams, and a 63 GB Engram table read a row at a time. CPU only for now.</p>
+        <div class="tg"><span class="">MoE</span><span class="e">GGUF</span><span class="b">tools</span></div>
+        <div class="mm"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>220B total</span>
+          <a href="https://huggingface.co/tencent/Hy4-flash"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>Tencent Hy licence</a>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>hy4f.c</span></div>
+        <div class="mget"><code>./coli import ~/Models/Hy4-flash/Hy4-flash-IQ2_XXS-00001-of-00002.gguf</code><button class="cp" type="button">copy</button></div>
+      </article>
       <article class="mrow" data-find="kimi k3 kimi-k3 kimi moonshot kimi_k3.c moe mxfp4 kda largest" data-tags="moe mxfp4 kda largest setup">
         <h3><a href="https://github.com/JustVugg/colibri/blob/main/docs/kimi_k3.md">kimi-k3</a></h3>
         <p class="d">The largest model colibri runs. 93 layers, 69 Kimi Delta Attention plus 24 gated MLA, and 16 of 896 experts per token. QAT-trained MXFP4 streams straight from the original shards.</p>
@@ -514,18 +523,18 @@ cd colibri
 
     <div class="block" id="open">
       <h2>Frontier open models</h2>
-      <p class="sub">Thirteen engines run today: ten for language models, one for pictures and two
+      <p class="sub">Fourteen engines run today: eleven for language models, one for pictures and two
         for decisions, one hand-written C file each. Not a wrapper around someone else's runtime.</p>
       <div class="chart"><div class="crow"><span class="cl">kimi-k3<s>104B active</s></span><span class="ct"><i style="width:100.0%"></i></span><span class="cv">2.8T</span></div><div class="crow"><span class="cl">mimo-v2.6-pro<s>42B active</s></span><span class="ct"><i style="width:36.4%"></i></span><span class="cv">1.02T</span></div><div class="crow"><span class="cl">inkling<s>41B active</s></span><span class="ct"><i style="width:34.8%"></i></span><span class="cv">975B</span></div><div class="crow"><span class="cl">glm-5.2 / glm-5.3<s>40B active</s></span><span class="ct"><i style="width:26.6%"></i></span><span class="cv">744B</span></div><div class="crow"><span class="cl">deepseek-v4.1-flash<s>16B active</s></span><span class="ct"><i style="width:19.7%"></i></span><span class="cv">552B</span></div><div class="crow"><span class="cl">glm-5.3-flash<s>18B active</s></span><span class="ct"><i style="width:11.4%"></i></span><span class="cv">320B</span></div><div class="crow"><span class="cl">mimo-v2.6-flash<s>15B active</s></span><span class="ct"><i style="width:11.0%"></i></span><span class="cv">309B</span></div><div class="crow"><span class="cl">deepseek-v4-flash<s>13B active</s></span><span class="ct"><i style="width:10.1%"></i></span><span class="cv">284B</span></div><div class="crow"><span class="cl">qwen3.8-flash-next<s>6B active</s></span><span class="ct"><i style="width:6.4%"></i></span><span class="cv">180B</span></div><div class="crow"><span class="cl">qwen3.6-35b-a3b<s>3B active</s></span><span class="ct"><i style="width:1.2%"></i></span><span class="cv">35B</span></div><div class="crow"><span class="cl">qwen3-coder-30b-a3b<s>3B active</s></span><span class="ct"><i style="width:1.1%"></i></span><span class="cv">30B</span></div><div class="crow"><span class="cl">qwen3.8-27b<s>dense, all active</s></span><span class="ct"><i style="width:1.0%"></i></span><span class="cv">27B</span></div><div class="crow"><span class="cl">olmoe<s>1B active</s></span><span class="ct"><i style="width:0.8%"></i></span><span class="cv">7B</span></div></div>
       <p class="src">Total parameters. Only the active ones are computed per token, and only the
         routed experts move. The engines, by the names the docs use:
         GLM-5.3-Flash, GLM-5.2/5.3, Inkling, Kimi K3, OLMoE, Qwen3.6-35B-A3B (which also runs
         Qwen3-Coder-30B-A3B and the dense Qwen3.8-27B), Qwen3.8-Flash-Next, DeepSeek V4 Flash,
-        DeepSeek V4.1 Flash, MiMo-V2.6 Flash (and Pro, on the same engine).
+        DeepSeek V4.1 Flash, MiMo-V2.6 Flash (and Pro, on the same engine), Hy4-flash.
         And for images, Qwen-Image-2.1: text to picture, drawn inside the terminal.
         And for decisions, Laya and GLiNER2.5-Decide, with Clef on the Qwen3.6 engine: typed
-        questions in, a probability per option out. Every language engine serves up to 16
-        conversations at once, their next tokens decoded together.</p>
+        questions in, a probability per option out. Every language engine but Hy4-flash serves up
+        to 16 conversations at once, their next tokens decoded together.</p>
       <a class="more" href="#models">Browse all models &rarr;</a>
     </div>
 

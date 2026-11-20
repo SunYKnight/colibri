@@ -1160,6 +1160,11 @@ class FamilyRegistryTest(unittest.TestCase):
             "deepseek_v41": "hello {world}",
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
+            # Hy4-flash: render_chat_hy4f's cue with thinking on, the published GGUFs' tag
+            "hy4f": "<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜><｜reasoning_mode:6124c78e｜>"
+                    "reasoning_effort:high<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user"
+                    "<｜hy_middle:6124c78e｜>hello {world}<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>"
+                    "assistant<｜hy_middle:6124c78e｜><think:6124c78e>",
             # An image model has no chat template and nothing to tune; the
             # template is the identity and `coli tune` refuses the modality.
             "qwen_image": "hello {world}",
