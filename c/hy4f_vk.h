@@ -242,19 +242,21 @@ static void hy_vk_tier_start(Model *m, const char *snap) {
     free(pl); free(pe);
 }
 
-/* The routed pairs of S rows (sel[S][K]) into contrib[S][K][n_lat]: per block of rows the
- * device's resident (and streamed) experts as one batch, the CPU's pairs meanwhile. */
-static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel, float *contrib) {
+/* The routed pairs of S rows (sel[S][K], weights wt[S][K]) summed into mix[S][n_lat]: per block
+ * of rows the device's resident (and streamed) experts as one batch, the CPU's pairs meanwhile
+ * into a buffer of their own; then each row's pairs in rank order, the device's read where the
+ * join left them (a prompt step's are hundreds of MB: a copy took longer than the device). */
+static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel, const float *wt, float *mix) {
     const int K = m->c.n_used, nl = m->c.n_lat;
     const int B = vkt_step_rows(S, HY_VK_ROWS);
     uint8_t *taken = (uint8_t *)malloc((size_t)B * K), *want = (uint8_t *)malloc((size_t)B * K);
     const float **dev = (const float **)malloc(sizeof(float *) * (size_t)B * K);
+    float *cb = falloc((int64_t)B * K * nl);
     if (!taken || !want || !dev) die("out of memory");
     for (int s0 = 0; s0 < S; s0 += B) {
         const int rows = S - s0 < B ? S - s0 : B, n = rows * K;
         const float *xb = rin + (int64_t)s0 * nl;
         const int *ib = sel + (int64_t)s0 * K;
-        float *cb = contrib + (int64_t)s0 * K * nl;
         const double t0 = now_s();
         const int ndev = vkt_issue(il, xb, rows, K, ib, taken);
         const double t1 = now_s();
@@ -265,8 +267,8 @@ static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel,
             experts_cpu(m, il, xb, rows, ib, taken, cb);
             memset(taken, 0, (size_t)n);
         }
-        for (int i = 0; i < n; i++)
-            if (taken[i]) memcpy(cb + (int64_t)i * nl, dev[i], sizeof(float) * (size_t)nl);
+        for (int i = 0; i < n; i++) if (!taken[i]) dev[i] = cb + (int64_t)i * nl;
+        mix_rows((const float *const *)dev, wt + (int64_t)s0 * K, rows, K, nl, mix + (int64_t)s0 * nl);
         double *t = g_vk_t[rows == 1];
         t[0] += t1 - t0; t[1] += t2 - t1; t[2] += now_s() - t2;
         if (rows == 1) {
@@ -274,12 +276,12 @@ static void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel,
             for (int i = 0; i < n; i++) g_vk_dec_dev += taken[i];
         }
     }
-    free(taken); free(want); free(dev);
+    free(taken); free(want); free(dev); free(cb);
 }
 
 /* The tier's line for a run or a turn, with the decode steps' share on the device, and where
  * the host's expert steps spent their time: the issue (a prompt step's streaming loads and
- * uploads), the CPU's pairs, the join (the device's rest and the rows back). */
+ * uploads), the CPU's pairs, the join and the sum (the device's rest, the rows added). */
 static void hy_vk_report(Model *m, const char *scope) {
     if (!vkt_ready()) return;
     vkt_report(scope, (unsigned long long)m->ex_hits, (unsigned long long)m->ex_miss);
@@ -289,7 +291,7 @@ static void hy_vk_report(Model *m, const char *scope) {
                 (unsigned long long)g_vk_dec_routes);
     for (int d = 0; d < 2; d++)
         if (g_vk_t[d][0] + g_vk_t[d][1] + g_vk_t[d][2] > 0)
-            fprintf(stderr, "[VK] hy4f: %s expert steps: issue %.2fs, CPU %.2fs, join %.2fs\n", d ? "decode" : "prompt",
+            fprintf(stderr, "[VK] hy4f: %s expert steps: issue %.2fs, CPU %.2fs, join and sum %.2fs\n", d ? "decode" : "prompt",
                     g_vk_t[d][0], g_vk_t[d][1], g_vk_t[d][2]);
     g_vk_dec_dev = g_vk_dec_routes = 0;
     memset(g_vk_t, 0, sizeof g_vk_t);
@@ -297,8 +299,8 @@ static void hy_vk_report(Model *m, const char *scope) {
 
 #else
 static inline void hy_vk_tier_start(Model *m, const char *snap) { (void)m; (void)snap; }
-static inline void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel, float *contrib) {
-    (void)m; (void)il; (void)rin; (void)S; (void)sel; (void)contrib;
+static inline void hy_vk_moe(Model *m, int il, const float *rin, int S, const int *sel, const float *wt, float *mix) {
+    (void)m; (void)il; (void)rin; (void)S; (void)sel; (void)wt; (void)mix;
 }
 static inline void hy_vk_report(Model *m, const char *scope) { (void)m; (void)scope; }
 static inline void hy_vk_save(void) {}

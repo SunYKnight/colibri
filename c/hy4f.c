@@ -1295,6 +1295,19 @@ static void experts_cpu(Model *m, int il, const float *rin, int S, const int *se
     free(cnt); free(first); free(ord); free(uniq); free(buf);
 }
 
+/* mix[s] = the sum over k in rank order of wt[s][k] * rows[s * K + k] (n_lat floats each) */
+static void mix_rows(const float *const *rows, const float *wt, int S, int K, int nl, float *mix) {
+    #pragma omp parallel for schedule(static)
+    for (int s = 0; s < S; s++) {
+        float *o = mix + (int64_t)s * nl;
+        memset(o, 0, sizeof(float) * (size_t)nl);
+        for (int k = 0; k < K; k++) {
+            const float w = wt[(int64_t)s * K + k], *d = rows[(int64_t)s * K + k];
+            for (int j = 0; j < nl; j++) o[j] += w * d[j];
+        }
+    }
+}
+
 static void hyc_start(Model *m);   /* hy4f_chain.h: the dense chain, before the tier sizes itself */
 #include "hy4f_vk.h"
 
@@ -1312,15 +1325,14 @@ static void moe_mix(Model *m, int il, const float *logits, const float *rin, int
     for (int s = 0; s < S; s++) {
         float *pr = falloc(E), *sc = falloc(E);
         for (int e = 0; e < E; e++) { pr[e] = sigmoidf(logits[(int64_t)s * E + e]); sc[e] = pr[e] + l->exp_bias[e]; }
-        int *si = sel + (int64_t)s * K;
-        for (int k = 0; k < K; k++) {
-            int best = -1;
-            for (int e = 0; e < E; e++) {
-                int taken = 0;
-                for (int j = 0; j < k; j++) taken |= si[j] == e;
-                if (!taken && (best < 0 || route_cmp_probs(sc, e, best))) best = e;
-            }
-            si[k] = best;
+        /* the top K by score, ties to the lower index, in rank order: one pass, each
+         * expert inserted into the sorted list when it beats its last */
+        int *si = sel + (int64_t)s * K, cnt = 0;
+        for (int e = 0; e < E; e++) {
+            if (cnt == K && !route_cmp_probs(sc, e, si[K - 1])) continue;
+            int at = cnt < K ? cnt++ : K - 1;
+            while (at > 0 && route_cmp_probs(sc, e, si[at - 1])) { si[at] = si[at - 1]; at--; }
+            si[at] = e;
         }
         float sum = 1.0f;
         if (c->exp_norm) {
@@ -1332,20 +1344,18 @@ static void moe_mix(Model *m, int il, const float *logits, const float *rin, int
         free(pr); free(sc);
     }
     for (int s = 0; s < S; s++) rt_count(il, sel + (int64_t)s * K, K);   /* the history, when kept */
-    float *contrib = falloc((int64_t)S * K * nl);
-    if (vkt_ready()) hy_vk_moe(m, il, rin, S, sel, contrib);
-    else experts_cpu(m, il, rin, S, sel, NULL, contrib);
-    #pragma omp parallel for schedule(static)
-    for (int s = 0; s < S; s++) {
-        float *o = mix + (int64_t)s * nl;
-        memset(o, 0, sizeof(float) * (size_t)nl);
-        for (int k = 0; k < K; k++) {
-            const float w = wt[(int64_t)s * K + k], *d = contrib + ((int64_t)s * K + k) * nl;
-            for (int j = 0; j < nl; j++) o[j] += w * d[j];
-        }
+    if (vkt_ready()) hy_vk_moe(m, il, rin, S, sel, wt, mix);
+    else {
+        float *contrib = falloc((int64_t)S * K * nl);
+        const float **rows = (const float **)malloc(sizeof(float *) * (size_t)S * K);
+        if (!rows) die("out of memory");
+        experts_cpu(m, il, rin, S, sel, NULL, contrib);
+        for (int64_t i = 0; i < (int64_t)S * K; i++) rows[i] = contrib + i * nl;
+        mix_rows((const float *const *)rows, wt, S, K, nl, mix);
+        free(contrib); free(rows);
     }
     if (g_dump) for (int s = 0; s < S; s++) dump("ffn_moe_out", il, mix + (int64_t)s * nl, nl);
-    free(sel); free(wt); free(contrib);
+    free(sel); free(wt);
 }
 
 /* The latent MoE of layer il on the normed inputs h[S][n]: out[S][n]. */

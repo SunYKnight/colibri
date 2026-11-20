@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: a prompt step's routed rows are summed where the device's join leaves
+  them (no serial copy of S x 16 rows into a buffer first), and the routing picks
+  its top 16 in one pass. RX 6900 XT, 10582-token prompt: 110.8 -> 132.5 tok/s.
+
 - hy4f: a prompt's streamed experts come from the slot cache, read into it when
   it holds every expert of a layer (no copy, and the decode after the prompt
   finds them in RAM), and a cache with free slots fills them before it gives up
