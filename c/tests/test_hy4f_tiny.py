@@ -10,8 +10,11 @@ from --ref, HY4F_REF or ~/src/RustingStrata/target/release/rustingstrata, its ch
 when there is none): the prompt's token ids, the greedy tokens and the logits of every step,
 with and without HY4F_ABLATE. Against itself: a prompt in one chunk and token by token, and
 SERVE=1 turns that reuse the held prefix or the state file give the cold run's tokens. With
---vulkan, the routed experts on the Vulkan tier (COLI_VULKAN=1) against the CPU's: every
-expert resident from the warm start, and none at first (the prompt streams them).
+--vulkan, the routed experts on the Vulkan tier (COLI_VULKAN=1, COLI_VK_CHAIN=0) against the
+CPU's: every expert resident from the warm start, and none at first (the prompt streams them);
+and the dense chain (hy4f_chain.h) with the tier against the CPU, with and without
+HY4F_ABLATE: the prompt in one chunk, in chunks, token by token, in several blocks, a partial
+chain, prompts only, a device lost midway, and the serve turns on the chain.
 
   python3 tests/test_hy4f_tiny.py --binary ./hy4f [--ref PATH] [--keep DIR] [--vulkan]
 """
@@ -117,7 +120,7 @@ def run_colibri(binary, model, prompt, chunk, ablate=None, env_extra=None):
     with tempfile.TemporaryDirectory() as td:
         lpath = Path(td) / "logits.f32"
         env = dict(os.environ, SNAP=str(model), HY4F_PROMPT=prompt, NGEN=str(NGEN), HY4F_LOGITS=str(lpath),
-                   HY4F_CHUNK=str(chunk), COLI_NO_OMP_TUNE="1")
+                   HY4F_CHUNK=str(chunk), COLI_NO_OMP_TUNE="1", COLI_VULKAN="0")
         env.pop("HY4F_ABLATE", None)
         if ablate:
             env["HY4F_ABLATE"] = str(ablate)
@@ -155,7 +158,7 @@ def serve(binary, model, prompts, env_extra=None):
     """One SERVE=1 engine, the prompts as turns in order, greedy: the token text of each.
 
     Its stdin ends right after the last SUBMIT: every turn must still run to its DONE."""
-    env = dict(os.environ, SNAP=str(model), SERVE="1", COLI_NO_OMP_TUNE="1", COLI_PREFIX_LOG="1")
+    env = dict(os.environ, SNAP=str(model), SERVE="1", COLI_NO_OMP_TUNE="1", COLI_PREFIX_LOG="1", COLI_VULKAN="0")
     env.update(env_extra or {})
     payload = b""
     for i, pr in enumerate(prompts):
@@ -231,18 +234,47 @@ def main():
                     check(ids == rids, f"{tag} prompt token ids are the reference's ({len(ids)} tokens)")
                     compare(tag, "the reference", until_eos(out, eos), lg, rout, rlg, tol, tie)
             if a.vulkan:
-                # every expert on the device from the warm start, then none at first: the prompt's
-                # step streams the cold ones, decode computes the rest on the CPU and promotes them
+                # COLI_VK_STAGED=0 for every device run: the staged uploads' mapped window takes
+                # 13 GiB at the start, and what it leaves depends on how much of it the run before
+                # has given back yet (then the tier or the chain's fit may find no room)
+                chain_env = {"COLI_VULKAN": "1", "COLI_VK_STAGED": "0", "USAGE_SAVE": "0"}
+                # the tier alone (COLI_VK_CHAIN=0): every expert on the device from the warm start,
+                # then none at first: the prompt's step streams the cold ones, decode computes the
+                # rest on the CPU and promotes them
                 _, out, lg, _ = run_colibri(binary, model, PROMPTS[2], 512)
                 for warm in ("1", "0"):
                     tag = f"[{types} vulkan, warm start {'on' if warm == '1' else 'off'}]"
                     _, vout, vlg, log = run_colibri(binary, model, PROMPTS[2], 512, env_extra={
-                        "COLI_VULKAN": "1", "COLI_VK_TIER_WARM": warm, "USAGE_SAVE": "0"})
+                        **chain_env, "COLI_VK_CHAIN": "0", "COLI_VK_TIER_WARM": warm})
                     check("[VK] tier hy4f: on" in log, f"{tag} the tier is on")
                     if warm == "0":
                         streamed = sum(int(x) for x in re.findall(r"(\d+) streamed", log))
                         check(streamed > 0, f"{tag} the prompt streams cold experts ({streamed})")
                     compare(tag, "the CPU", vout, vlg.reshape(-1, vocab), out, lg.reshape(-1, vocab), tol, tie)
+                # the dense chain (hy4f_chain.h) with the tier: the prompt in one chunk, in chunks
+                # of 7 rows, token by token, in blocks of 16 (each forward's mirrors from the host),
+                # the first 3 layers only, prompts only, and a device lost after some frames (the
+                # CPU runs the forward again and the rest)
+                runs = [("one chunk", {}), ("chunks of 7 rows", {"HY4F_CHAIN_ROWS": "7"}),
+                        ("token by token", {"HY4F_CHUNK": "1"}),
+                        ("blocks of 16 in chunks of 5", {"HY4F_BLOCK": "16", "HY4F_CHAIN_ROWS": "5"}),
+                        ("the first 3 layers", {"COLI_VK_CHAIN_LAYERS": "3"}), ("prompts only", {"COLI_VK_CHAIN": "2"}),
+                        ("a lost device", {"COLI_VK_CHAIN_FAULT": "60"})]
+                for ab in (None, abl):
+                    _, out, lg, _ = run_colibri(binary, model, PROMPTS[2], 512, ab)
+                    for what, extra in runs:
+                        tag = f"[{types} chain, {what}{', ablate' if ab else ''}]"
+                        _, vout, vlg, log = run_colibri(binary, model, PROMPTS[2], 512, ab,
+                                                        env_extra={**chain_env, **extra})
+                        on = re.search(r"\[VK\] hy4f chain: (\d+) of (\d+) layers on the device \(", log)
+                        fw = re.search(r"\[VK\] hy4f chain: (\d+) forwards", log)
+                        say = [x for x in log.splitlines() if x.startswith("[VK]")]
+                        check(on is not None and fw is not None and int(fw.group(1)) > 0,
+                              f"{tag} the chain ran ({on.group(0) if on else 'not on'}; "
+                              f"{fw.group(1) if fw else 0} forwards){'' if on else ': ' + ' | '.join(say)[-600:]}")
+                        if "COLI_VK_CHAIN_FAULT" in extra:
+                            check("a frame failed" in log, f"{tag} the failed frame hands the layers to the CPU")
+                        compare(tag, "the CPU", vout, vlg.reshape(-1, vocab), out, lg.reshape(-1, vocab), tol, tie)
             # serving: a turn that extends the previous one reuses its positions, and a new engine
             # restores them from the state file; both give the cold run's tokens
             cold = [serve(binary, model, [p])[0][0] for p in PROMPTS[:2]]
@@ -258,6 +290,21 @@ def main():
             again, log = serve(binary, model, [PROMPTS[1] + " and"], {"HY4F_STATE_FILE": str(state)})
             check("state: restored" in log and again[0] == ext,
                   f"[{types} serve] a new engine restores the state file and continues from it")
+            if a.vulkan:
+                # the same on the chain: a reused prefix, a truncation and a restored state are the
+                # host's, and the device's copies follow them (hyc_lower)
+                vk = chain_env
+                vext = serve(binary, model, [PROMPTS[1] + " and"], vk)[0][0]
+                vturns, log = serve(binary, model, [PROMPTS[1], PROMPTS[1] + " and", PROMPTS[1]], vk)
+                check("hy4f chain:" in log and vturns[0] == vturns[2] and vturns[1] == vext,
+                      f"[{types} serve, chain] the held prefix and a repeated prompt give the cold tokens")
+                if tie is None:
+                    check(vturns == turns, f"[{types} serve, chain] the turns give the CPU's tokens")
+                state.unlink(missing_ok=True)
+                serve(binary, model, [PROMPTS[1]], {**vk, "HY4F_STATE_FILE": str(state)})
+                again, log = serve(binary, model, [PROMPTS[1] + " and"], {**vk, "HY4F_STATE_FILE": str(state)})
+                check("state: restored" in log and "hy4f chain:" in log and again[0] == vext,
+                      f"[{types} serve, chain] a new engine restores the state file and continues from it")
     finally:
         if not a.keep:
             shutil.rmtree(work, ignore_errors=True)

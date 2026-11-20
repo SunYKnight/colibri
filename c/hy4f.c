@@ -1294,16 +1294,15 @@ static void experts_cpu(Model *m, int il, const float *rin, int S, const int *se
     free(cnt); free(first); free(ord); free(uniq); free(buf);
 }
 
+static void hyc_start(Model *m);   /* hy4f_chain.h: the dense chain, before the tier sizes itself */
 #include "hy4f_vk.h"
 
-/* The latent MoE of layer il on the normed inputs h[S][n]: out[S][n]. */
-static void moe(Model *m, int il, const float *h, int S, float *out) {
+/* The routing and the routed experts of layer il from the router's logits[S][E] and the
+ * latent rows rin[S][n_lat]: mix[S][n_lat], each row's experts summed in its rank order. */
+static void moe_mix(Model *m, int il, const float *logits, const float *rin, int S, float *mix) {
     const Cfg *c = &m->c;
     Layer *l = &m->L[il];
-    const int n = c->n_embd, E = c->n_expert, K = c->n_used, nl = c->n_lat;
-    float *logits = falloc((int64_t)S * E), *rin = falloc((int64_t)S * nl);
-    mm(logits, &l->gate_inp, h, S);
-    mm(rin, &l->routed_down, h, S);
+    const int E = c->n_expert, K = c->n_used, nl = c->n_lat;
     if (g_dump) for (int s = 0; s < S; s++) dump("ffn_moe_logits", il, logits + (int64_t)s * E, E);
     int *sel = (int *)malloc(sizeof(int) * (size_t)S * K);
     float *wt = falloc((int64_t)S * K);
@@ -1335,8 +1334,6 @@ static void moe(Model *m, int il, const float *h, int S, float *out) {
     float *contrib = falloc((int64_t)S * K * nl);
     if (vkt_ready()) hy_vk_moe(m, il, rin, S, sel, contrib);
     else experts_cpu(m, il, rin, S, sel, NULL, contrib);
-    /* each row sums its experts in its own rank order */
-    float *mix = falloc((int64_t)S * nl);
     #pragma omp parallel for schedule(static)
     for (int s = 0; s < S; s++) {
         float *o = mix + (int64_t)s * nl;
@@ -1347,6 +1344,18 @@ static void moe(Model *m, int il, const float *h, int S, float *out) {
         }
     }
     if (g_dump) for (int s = 0; s < S; s++) dump("ffn_moe_out", il, mix + (int64_t)s * nl, nl);
+    free(sel); free(wt); free(contrib);
+}
+
+/* The latent MoE of layer il on the normed inputs h[S][n]: out[S][n]. */
+static void moe(Model *m, int il, const float *h, int S, float *out) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[il];
+    const int n = c->n_embd, E = c->n_expert, nl = c->n_lat;
+    float *logits = falloc((int64_t)S * E), *rin = falloc((int64_t)S * nl), *mix = falloc((int64_t)S * nl);
+    mm(logits, &l->gate_inp, h, S);
+    mm(rin, &l->routed_down, h, S);
+    moe_mix(m, il, logits, rin, S, mix);
     mm(out, &l->routed_up, mix, S);
     const int sf = l->sh_gate.rows;
     float *sg = falloc((int64_t)S * sf), *su = falloc((int64_t)S * sf), *sh = falloc((int64_t)S * n);
@@ -1355,8 +1364,7 @@ static void moe(Model *m, int il, const float *h, int S, float *out) {
     for (int64_t i = 0; i < (int64_t)S * sf; i++) sg[i] = swiglu(sg[i], su[i], 0.0f);
     mm(sh, &l->sh_down, sg, S);
     for (int64_t i = 0; i < (int64_t)S * n; i++) out[i] += sh[i];
-    free(logits); free(rin); free(sel); free(wt); free(contrib);
-    free(mix); free(sg); free(su); free(sh);
+    free(logits); free(rin); free(mix); free(sg); free(su); free(sh);
 }
 
 static void dense_ffn(Model *m, int il, const float *h, int S, float *out) {
@@ -1369,6 +1377,8 @@ static void dense_ffn(Model *m, int il, const float *h, int S, float *out) {
     mm(out, &l->ffn_down, g, S);
     free(g); free(u);
 }
+
+#include "hy4f_chain.h"
 
 /* ---------------- forward ---------------- */
 
@@ -1400,7 +1410,11 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
         eng_fetch(m, p0, S, erows, elive);
         m->t_eng += now_s() - t0;
     }
-    for (int il = 0; il < c->n_layer; il++) {
+    /* the layers the chain runs (hy4f_chain.h), from the first; the CPU the rest */
+    int head = 0;
+    const int il0 = hyc_forward(m, x, S, p0, erows, elive, logits, &head);
+    if (il0 == 0) hyc_lower(m, p0);   /* the CPU writes these positions' state */
+    for (int il = il0; il < c->n_layer; il++) {
         Layer *l = &m->L[il];
         if (m->abl.v) for (int s = 0; s < S; s++) ablate_apply(m, il, x + (int64_t)s * HY_HC * n);
         if (c->eng_of[il] >= 0) {
@@ -1436,7 +1450,7 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
     m->n_past = p0 + S;
     m->forwards++;
     double t0 = now_s();
-    if (logits || g_dump) {
+    if (!head && (logits || g_dump)) {
         /* the head: only the rows asked for (every row while dumping) */
         const int r0 = g_dump ? 0 : S - 1, nr = S - r0;
         float *xh = x + (int64_t)r0 * HY_HC * n;
@@ -1456,9 +1470,11 @@ static void forward(Model *m, const int *ids, int S, float *logits) {
     free(x); free(h); free(y); free(post); free(erows); free(elive);
 }
 
-/* A prompt: chunks of HY4F_CHUNK positions; logits after the last. */
+/* A prompt: forwards of HY4F_CHUNK positions, at most the chain's block when it runs the
+ * layers (its block by default); logits after the last. */
 static void prefill(Model *m, const int *ids, int n, float *logits) {
-    int chunk = env_int("HY4F_CHUNK", 512);
+    int chunk = env_int("HY4F_CHUNK", hyc_block(m, 512));
+    if (hyc_block(m, chunk) < chunk) chunk = hyc_block(m, chunk);
     if (chunk < 1) chunk = 1;
     for (int at = 0; at < n; at += chunk) {
         const int k = n - at < chunk ? n - at : chunk;
@@ -1470,6 +1486,7 @@ static void prefill(Model *m, const int *ids, int n, float *logits) {
  * position, so nothing past len is read again). */
 static void truncate_to(Model *m, int len) {
     if (len < m->n_past) m->n_past = len;
+    hyc_lower(m, len);
 }
 
 static void stats_line(Model *m, const char *what, double wall, int tokens) {

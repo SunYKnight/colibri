@@ -162,15 +162,23 @@ static size_t hy_vk_state_later(const Model *m) {
 
 static void hy_vk_save(void) { if (g_vk_usage[0]) rt_save(g_vk_usage, 1); }
 
-/* COLI_VULKAN=1: open the device, describe the experts, read the history and warm the
- * device from it (the hottest first, the rest of its room filled: COLI_VK_TIER_FILL). */
+/* COLI_VULKAN=1: open the device, place the dense chain (hy4f_chain.h: its matrices count
+ * as used before the tier sizes itself), describe the experts, read the history and warm
+ * the device from it (the hottest first, the rest of its room filled: COLI_VK_TIER_FILL). */
 static void hy_vk_tier_start(Model *m, const char *snap) {
     const Cfg *c = &m->c;
     int moe_layers = 0;
     int64_t ex = 0;
     for (int il = 0; il < c->n_layer; il++)
         if (m->L[il].moe) { moe_layers++; ex = m->L[il].ex_total > ex ? m->L[il].ex_total : ex; }
-    if (!coli_vk_init_env_tier("hy4f", vkt_wanted() && moe_layers > 0) || !vkt_wanted() || !moe_layers) return;
+    const int tier = vkt_wanted() && moe_layers > 0;
+    if (!coli_vk_init_env_tier("hy4f", tier)) return;
+    /* the device goes at exit after the chain's and the tier's teardown (atexit: last
+     * registered first), and whether or not the tier starts: vkt_init makes its pipelines
+     * before it can refuse */
+    atexit(coli_vk_shutdown);
+    hyc_start(m);
+    if (!tier) return;
     VktFmt gu, dn, *lgu = NULL, *ldn = NULL;
     if (!hy_vk_forms(m, &gu, &dn, &lgu, &ldn)) return;
     float clamp = 0;
@@ -192,9 +200,6 @@ static void hy_vk_tier_start(Model *m, const char *snap) {
     else snprintf(g_vk_usage, sizeof g_vk_usage, "%s/.coli_usage", snap);
     const int64_t hist = rt_load(g_vk_usage);
     if (hist > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)hist, g_vk_usage);
-    /* the device goes at exit after the tier's teardown (atexit: last registered first), and
-     * whether or not the tier starts: vkt_init makes its pipelines before it can refuse */
-    atexit(coli_vk_shutdown);
     const int on = vkt_init(&vc, rt_counts_all());
     free(lgu); free(ldn);   /* read during vkt_init only */
     if (!on) { rt_destroy(); g_vk_usage[0] = 0; return; }

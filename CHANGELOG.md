@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- hy4f: with `COLI_VULKAN=1` the dense layers run on the Vulkan chain
+  (`hy4f_chain.h`): the hyper-connection sites, the gated MLA with sinks over a
+  sliding layer's window ring or a sparse layer's indexer groups, the Engram
+  gate, the refusal directions, the shared expert, the router's logits and the
+  head, layer by layer over a prompt's block (`HY4F_BLOCK`, 4096 rows, in chunks
+  of `HY4F_CHAIN_ROWS`, 256), so each cold routed expert is fetched once a layer
+  a forward. New chain ops: `chain_hy4.comp` (`vkc_hy4_*`), chain_dsattn rows of
+  576 floats, `vkc_mla_core_sink` for decode steps. Radeon RX 6900 XT with
+  `COLI_VK_STAGED=0 COLI_VK_TIER_HOST=0`: prompt 83.6 tok/s at 1549 tokens (26.2
+  with the tier alone) and 118.5 at 4037; decode 5.96-6.29 tok/s after those
+  prompts (3.49), 8.2 after a short one; 25.8-29.4 GB resident.
+  `tests/test_hy4f_tiny.py --vulkan` holds the chain to the CPU's logits.
+
 - hy4f: with `COLI_VULKAN=1` the routed experts go to the Vulkan expert tier
   (`hy4f_vk.h`): the GGUF's IQ2_XXS and IQ2_S rows as the file has them, the
   latent rows in and out, warmed from the routing history (`COLI_USAGE`, else
