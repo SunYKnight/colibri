@@ -116,6 +116,11 @@ int  vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes);
 
 /* y[S][O] = x[S][I] @ W^T for a resident tensor (its fmt, I, O); x and y at float offsets */
 int  vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+/* 1 when vkc_matmul takes fmt 15 (int8 codes with an f16 scale per 32, two scales a word: a
+ * Q8_0 split at its own 34 bytes per 32 weights): chain_gemv.comp for up to 4 rows (both
+ * staged and x from its buffer) and chain_gemm_q8.comp past them. Elsewhere a fmt 15 matmul
+ * fails; take fmt 13 (f32 scales) instead. */
+int  vkc_i8h_ready(void);
 /* Rows from which vkc_matmul takes the tiled GEMM: -1 = the backend's rule (S >= 2 and
  * S*O >= 4096), 0 = never (an MTP verify, whose rows must get a decode step's bits). */
 void vkc_gemm_rows(int rows);

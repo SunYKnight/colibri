@@ -925,7 +925,7 @@ static size_t bd_row_bytes(int fmt, int I) {
  * float weights the newer engines keep resident; they carry no scales. */
 static size_t cpu_row_bytes(int fmt, int I) {
     if (bd_fmt(fmt)) return bd_row_bytes(fmt, I);
-    return fmt == 1 || fmt == 12 || fmt == 13 ? (size_t)I   // int8, fp8: one byte per weight
+    return fmt == 1 || fmt == 12 || fmt == 13 || fmt == 15 ? (size_t)I   // int8, fp8: one byte per weight
          : fmt == 5  ? ((size_t)I + 63) / 64 * 24            // int3-g64: 24B per 64-group
          : fmt == 10 ? (size_t)I * 4
          : fmt == 11 || fmt == 14 ? (size_t)I * 2            // bf16, f16
@@ -935,12 +935,14 @@ static int rowwords(int fmt, int I) {
     return (int)((cpu_row_bytes(fmt, I) + 3) / 4);           // padded to uint32 (24|4: exact)
 }
 /* Scale floats per tensor: per-row formats carry O, int3-g64 carries O*ceil(I/64)
- * (one f32 per 64-input group). upload_tensor and tensor_free must agree on this. */
+ * (one f32 per 64-input group), fmt 15 its f16 group scales two a float's word.
+ * upload_tensor and tensor_free must agree on this. */
 static size_t scale_floats(int fmt, int I, int O, int gs) {
     if (fmt == 10 || fmt == 11 || fmt == 14 || bd_fmt(fmt)) return 1;    // unused by the shader; bound anyway
     if (fmt == 5) return (size_t)O * (((size_t)I + 63) / 64);
     if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13)
         return (size_t)O * (((size_t)I + gs - 1) / gs);   // per-group [O,ng]
+    if (fmt == 15) return ((size_t)O * (((size_t)I + gs - 1) / gs) + 1) / 2;
     return (size_t)O;
 }
 
@@ -2112,7 +2114,7 @@ static ColiVkTensor *tensor_alloc_pad(VkWPool *P, int fmt, int I, int O, int gs,
     ColiVkTensor *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I);
-    t->gs = (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) ? gs : 0;
+    t->gs = (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13 || fmt == 15) ? gs : 0;
     t->dev = P->dev; t->pool = P;
     t->wbytes = (size_t)t->rowWords * 4 * (size_t)O;
     size_t sbytes = scale_floats(fmt, I, O, gs) * sizeof(float);
@@ -2151,7 +2153,7 @@ static ColiVkTensor *tensor_alloc(VkWPool *P, int fmt, int I, int O, int gs, voi
 static int fmt_uploadable(int fmt, int gs) {
     return fmt == 1 || fmt == 2 || fmt == 5 || fmt == 10 || fmt == 11 || fmt == 14 || bd_fmt(fmt) ||   /* fmt=4/7: word-aligned groups only */
            ((fmt == 4 || fmt == 7) && gs >= 8 && gs % 8 == 0) ||
-           ((fmt == 12 || fmt == 13) && gs >= 4 && gs % 4 == 0);           /* fp8 / int8: 4 per word */
+           ((fmt == 12 || fmt == 13 || fmt == 15) && gs >= 4 && gs % 4 == 0);   /* fp8 / int8: 4 per word */
 }
 
 /* The cooperative-matrix GEMMs (qmatmul_coop.comp, chain_gemm.comp) hold the dequantised weights, code
@@ -2388,7 +2390,7 @@ int coli_vk_tensor_import(ColiVkTensor **tensor, const void *weights, size_t all
         free(t); vkDestroyBuffer(G.dev, buf, NULL); vkFreeMemory(G.dev, mem, NULL); return 0;
     }
     t->fmt = fmt; t->I = I; t->O = O; t->rowWords = rowwords(fmt, I);
-    t->gs = (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) ? gs : 0;
+    t->gs = (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13 || fmt == 15) ? gs : 0;
     t->dev = 0; t->pool = &g_wpool; t->wbuf = buf; t->wbytes = wbytes; t->imp = mem;
     if (fmt == 10 || fmt == 11 || fmt == 14) ((float *)sp)[0] = 1.0f;
     else memcpy(sp, scales, sbytes);
@@ -5979,7 +5981,7 @@ int coli_vk_tier_tensor_dev(int dev, ColiVkTensor **t, int fmt, int I, int O, in
     return coli_vk_tier_tensor_pad(dev, t, fmt, I, O, gs, 0, 0, rows, stride, scales);
 }
 size_t coli_vk_tensor_alloc_bytes(int fmt, int I, int O, int gs, size_t *scale_bytes) {
-    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) { if (gs < 1) return 0; } else gs = 0;
+    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13 || fmt == 15) { if (gs < 1) return 0; } else gs = 0;
     if (scale_bytes) *scale_bytes = scale_floats(fmt, I, O, gs) * sizeof(float);
     return (size_t)rowwords(fmt, I) * 4 * (size_t)O;
 }
@@ -6146,7 +6148,7 @@ int coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float
 int coli_vk_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs,
                              uint8_t **rows, size_t *stride, float **scales) {
     if (!G.ready || !t || t->pool != &g_tpool) return 0;
-    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) { if (gs < 1) return 0; } else gs = 0;
+    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13 || fmt == 15) { if (gs < 1) return 0; } else gs = 0;
     if (t->fmt != fmt || t->I != I || t->O != O || t->gs != gs) {
         if (!fmt_uploadable(fmt, gs) || bd_fmt(fmt) != bd_fmt(t->fmt)) return 0;   /* its sets name the table or its scales */
         size_t wb = (size_t)rowwords(fmt, I) * 4 * (size_t)O, sb = scale_floats(fmt, I, O, gs) * sizeof(float);
@@ -6182,7 +6184,7 @@ int coli_vk_set_vq2_books(const int8_t *a, const int8_t *b) {
     return built && !same ? -1 : 0;
 }
 size_t coli_vk_tensor_payload(int fmt, int I, int O, int gs) {
-    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) { if (gs < 1) return 0; } else gs = 0;
+    if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13 || fmt == 15) { if (gs < 1) return 0; } else gs = 0;
     return (size_t)rowwords(fmt, I) * 4 * (size_t)O + scale_floats(fmt, I, O, gs) * sizeof(float);
 }
 size_t coli_vk_buffer_alignment(void) { return G.buf_align ? G.buf_align : 256; }

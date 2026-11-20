@@ -142,6 +142,18 @@ static void test_matmul(int fmt, int S, int I, int O, size_t xo, size_t yo) {
             q[(size_t)o * I + i] = (int8_t)((int)(rnd() % 255) - 127); W[(size_t)o * I + i] = q[(size_t)o * I + i] * sc[o * ng + i / 32];
         }
         codes = q;
+    } else if (fmt == 15) {              /* int8, an f16 scale per 32 two a word (a Q8_0 split, the file's scales) */
+        gs = 32; int ng = I / 32;
+        int8_t *q = malloc((size_t)O * I); float *d = malloc((size_t)O * ng * sizeof *d);
+        uint16_t *h = calloc(((size_t)O * ng + 1) / 2, sizeof(float));
+        for (int o = 0; o < O; o++) for (int g = 0; g < ng; g++) {   /* (1 + m/1024) * 2^-9: exact in f16 */
+            int m = (int)(rnd() % 1024);
+            h[o * ng + g] = (uint16_t)(6 << 10 | m); d[o * ng + g] = ldexpf(1.f + m / 1024.f, -9);
+        }
+        for (int o = 0; o < O; o++) for (int i = 0; i < I; i++) {
+            q[(size_t)o * I + i] = (int8_t)((int)(rnd() % 255) - 127); W[(size_t)o * I + i] = q[(size_t)o * I + i] * d[o * ng + i / 32];
+        }
+        free(d); sc = (float *)h; codes = q;
     } else if (fmt == 10) {
         float *w = fvec((size_t)O * I, 0.05f); memcpy(W, w, (size_t)O * I * sizeof(float)); codes = w;
     } else {                             /* 11 bf16 */
@@ -3403,15 +3415,18 @@ static void bench_gemv(void) {
  * them; the formats it reads (int8, int4 per 64, f32, bf16, f16), a staged row, a row past
  * the staging (x from its buffer) and a matrix of few long rows (a row a workgroup). */
 static void test_verify_rows(int fmt, int I, int O) {
-    size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
+    size_t rb = fmt == 1 || fmt == 15 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
     uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
     for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
     if (fmt == 10) for (size_t i = 0; i < (size_t)I * O; i++) ((float *)w)[i] = frnd() * 0.05f;
     if (fmt == 11) for (size_t i = 0; i < (size_t)I * O; i++) ((uint16_t *)w)[i] = f2bf(frnd() * 0.05f);
     if (fmt == 14) for (size_t i = 0; i < (size_t)I * O; i++) ((uint16_t *)w)[i] = (uint16_t)(0x2000 + rnd() % 0x1000 + (rnd() & 1) * 0x8000);
     for (size_t i = 0; i < (size_t)O * (I / 64 + 1); i++) sc[i] = 0.005f + (rnd() % 100) / 10000.f;
+    if (fmt == 15) for (size_t i = 0; i < (size_t)O * (I / 32); i++) ((uint16_t *)sc)[i] = (uint16_t)(0x1800 + rnd() % 0x400);
     ColiVkTensor *t = NULL;
-    if (!coli_vk_tensor_ensure(&t, w, sc, fmt, I, O, fmt == 4 ? 64 : 0)) { CHECK(0, "verify rows fmt %d: upload", fmt); free(w); free(sc); return; }
+    if (!coli_vk_tensor_ensure(&t, w, sc, fmt, I, O, fmt == 4 ? 64 : fmt == 15 ? 32 : 0)) {
+        CHECK(0, "verify rows fmt %d: upload", fmt); free(w); free(sc); return;
+    }
     float *x = fvec((size_t)4 * I, 1.f), *one = malloc((size_t)4 * O * 4);
     VkcBuf *xb = up(x, (size_t)4 * I), *yb = vkc_buf((size_t)4 * O * 4, VKC_DOWN);
     vkc_gemm_rows(0);
@@ -3751,7 +3766,8 @@ static void test_matmul_bd(int t, int S, int I, int O) {
 }
 /* The dense GEMV in the CPU's integer form (chain_gemv_bd_i8: vkc_moe_set_idot(1)) against
  * gq_matmul's integer path (gq_quant_act's int8 rows, gq_dot's integer sums); g_bd_split: a
- * Q8_0 split into int8 codes and a scale per 32 (fmt 13, as hy4f's chain holds it) */
+ * Q8_0 split into int8 codes and a scale per 32 (1: fmt 13's f32, 2: fmt 15's f16 two a
+ * word, as hy4f's chain holds it) */
 static int g_bd_split;
 static void test_matmul_bd_i8(int t, int S, int I, int O) {
     int fmt = 100 + t, bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes;
@@ -3765,15 +3781,17 @@ static void test_matmul_bd_i8(int t, int S, int I, int O) {
     ColiVkTensor *tt = NULL;
     int8_t *q8 = NULL; float *q8s = NULL;
     if (g_bd_split && t == GQ_Q8_0) {
-        q8 = malloc((size_t)O * I); q8s = malloc((size_t)O * (I / 32) * sizeof *q8s);
+        q8 = malloc((size_t)O * I); q8s = calloc((size_t)O * (I / 32), sizeof *q8s);
         for (int o = 0; o < O; o++) for (int b = 0; b < I / 32; b++) {
             const uint8_t *blk = w + (size_t)o * rb + (size_t)b * 34;
             uint16_t h; memcpy(&h, blk, 2);
-            q8s[(size_t)o * (I / 32) + b] = gq_f16(h);
+            if (g_bd_split == 2) ((uint16_t *)q8s)[(size_t)o * (I / 32) + b] = h;
+            else q8s[(size_t)o * (I / 32) + b] = gq_f16(h);
             memcpy(q8 + (size_t)o * I + (size_t)b * 32, blk + 2, 32);
         }
     }
-    if (!(q8 ? coli_vk_tensor_ensure(&tt, q8, q8s, 13, I, O, 32) : coli_vk_tensor_ensure(&tt, w, NULL, fmt, I, O, 0))) {
+    if (!(q8 ? coli_vk_tensor_ensure(&tt, q8, q8s, g_bd_split == 2 ? 15 : 13, I, O, 32)
+             : coli_vk_tensor_ensure(&tt, w, NULL, fmt, I, O, 0))) {
         CHECK(0, "matmul_bd i8 %s: upload", gq_type_name(t)); free(w); free(x); free(ref); free(q8); free(q8s); return;
     }
     free(q8); free(q8s);
@@ -3815,8 +3833,10 @@ static void test_bd(void) {
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
         if (t == GQ_Q8_0) {   /* a prompt's rows in integers (chain_gemm_q8.comp), partial tiles every way */
             test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 130, 2560, 160); test_matmul_bd_i8(t, 300, 1280, 200);
-            g_bd_split = 1;   /* and split into codes and scales (fmt 13) */
+            g_bd_split = 1;   /* and split into codes and scales (fmt 13), and with the f16 scales (fmt 15) */
             test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 300, 1280, 200);
+            g_bd_split = 2;
+            test_matmul_bd_i8(t, 70, 1344, 33); test_matmul_bd_i8(t, 300, 1280, 200); test_matmul_bd_i8(t, 9, 96, 7);
             g_bd_split = 0;
         }
     }
@@ -4686,6 +4706,12 @@ int main(int argc, char **argv) {
     /* int8 with a scale per 32 (hy4f's Q8_0 split): chain_gemv.comp's decode rows */
     test_matmul(13, 1, 192, 70, 0, 0); test_matmul(13, 3, 128, 96, 64, 128); test_matmul(13, 2, 64, 33, 3, 5);
     test_matmul(13, 2, 3072, 40, 0, 0); test_matmul(13, 2, 20480, 40, 0, 0); test_matmul(13, 1, 20480, 1100, 0, 0);
+    if (vkc_i8h_ready()) {   /* the same with the file's f16 scales (fmt 15: hy4f's chain where the shaders are) */
+        test_matmul(15, 1, 192, 70, 0, 0); test_matmul(15, 3, 128, 96, 64, 128); test_matmul(15, 2, 64, 33, 3, 5);
+        test_matmul(15, 2, 3072, 40, 0, 0); test_matmul(15, 2, 20480, 40, 0, 0); test_matmul(15, 1, 20480, 1100, 0, 0);
+        test_matmul(15, 1, 96, 7, 0, 0);   /* an odd count of scales: the last word's high half unused */
+        test_verify_rows(15, 2048, 300); test_verify_rows(15, 20480, 40); test_verify_rows(15, 4096, 24);
+    } else printf("  matmul fmt 15: not on this device\n");
     {
         int vf[5] = {1, 4, 10, 11, 14};
         for (int k = 0; k < 5; k++) {

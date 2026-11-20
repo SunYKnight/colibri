@@ -1,8 +1,9 @@
 #version 450
 // The dense chain's prompt GEMM for int8 weights with a scale per 32 inputs in integers: Q8_0
 // as the file has it (vk_chain.c, matmul_bd: fmt 108, 34-byte blocks) or split (matmul_aligned:
-// fmt 13 at gs 32, the codes 16-byte aligned and an f32 scale per block at binding 2, the same
-// numbers): y[s,o] = sum_b dx[s,b] * d[o,b] * sum_{i in b} xq[s,i] * q[o,i] over the blocks b
+// fmt 13 at gs 32, the codes 16-byte aligned and an f32 scale per block at binding 2, or fmt 15
+// with f16 scales two a word, low half first: the same numbers): y[s,o] = sum_b dx[s,b] * d[o,b]
+// * sum_{i in b} xq[s,i] * q[o,i] over the blocks b
 // of 32 inputs, x quantized per block as the CPU quantizes its activations (bdstep_i8.glsl's
 // gq_quant_act_ref: d = amax / 127, codes rounded to nearest even and clamped to +-127) and
 // each block's 32 products in packed 4 x 8 integer dot products: the CPU's integers and
@@ -24,6 +25,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer W1 { uint w1[]; };
 layout(std430, binding = 2) readonly buffer Sc { float sc[]; };   // fmt 13's scales
+layout(std430, binding = 2) readonly buffer Sh { uint sc2[]; };   // fmt 15's f16 pairs
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform P {
@@ -70,10 +72,11 @@ void main() {
             int q = tid + 256 * h, r = q >> 2, b = q & 3, kb = kb0 + b;
             uint c[8]; float d = 0.0;
             [[unroll]] for (int k = 0; k < 8; k++) c[k] = 0u;
-            if (kb < nbr && p.fmt == 13) {   // eight aligned words of codes, the block's scale
+            if (kb < nbr && (p.fmt == 13 || p.fmt == 15)) {   // eight aligned words of codes, the block's scale
                 uint o = uint(min(o0 + r, p.O - 1)), a = o * uint(p.rowWords) + uint(kb) * 8u;
+                uint si = o * uint(nbr) + uint(kb);
                 [[unroll]] for (int k = 0; k < 8; k++) c[k] = w1[a + uint(k)];
-                d = sc[o * uint(nbr) + uint(kb)];
+                d = p.fmt == 15 ? unpackHalf2x16(sc2[si >> 1u])[si & 1u] : sc[si];
             } else if (kb < nbr) {
                 uint at = uint(min(o0 + r, p.O - 1)) * uint(p.rowWords) * 4u + uint(kb) * 34u, a = at >> 2u;
                 uint w[9];

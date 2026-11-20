@@ -1545,6 +1545,7 @@ static VkPipeline gq8_pipe(void) {
     }
     return KC.gq8;
 }
+int vkc_i8h_ready(void) { return vkc_ready() && KC.gemv4 && KC.gemv4x && gq8_pipe() != VK_NULL_HANDLE; }
 /* S rows of an op of Sw rows: the kernel is the whole op's (vkc_slice) */
 static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S, int Sw) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
@@ -1609,10 +1610,11 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     return ok;
 }
 /* The kernel a matmul of S rows takes, decided for the whole op: its slices (vkc_slice)
- * keep it, so no row's arithmetic changes. A GEMM slot, -1 the GEMV. */
+ * keep it, so no row's arithmetic changes. A GEMM slot, -1 the GEMV. fmt 15 has no GEMM
+ * slot: chain_gemm_q8.comp past 4 rows, chain_gemv.comp's rows below (matmul_aligned). */
 static int matmul_path(const ColiVkTensorInfo *ti, int S) {
     int path = -1;
-    if (KC.ngemm && S >= 2) {
+    if (KC.ngemm && S >= 2 && ti->fmt != 15) {
         int take = KC.gemm_rows < 0 ? (KC.core.gemm_min_s && S >= KC.core.gemm_min_s &&
                                       (int64_t)S * ti->O >= KC.core.gemm_min_so)
                                    : (KC.gemm_rows > 0 && S >= KC.gemm_rows);
@@ -1631,7 +1633,8 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     int ok;
     /* int8 with a scale per 32 (a Q8_0 split into codes and scales): a prompt's rows in
      * integers (chain_gemm_q8.comp), as matmul_bd takes the file's blocks */
-    VkPipeline q8 = Sw > 4 && KC.gemm_rows != 0 && ti->fmt == 13 && ti->gs == 32 && ti->I % 32 == 0 ? gq8_pipe() : VK_NULL_HANDLE;
+    VkPipeline q8 = Sw > 4 && KC.gemm_rows != 0 && (ti->fmt == 13 || ti->fmt == 15) && ti->gs == 32 && ti->I % 32 == 0
+                    ? gq8_pipe() : VK_NULL_HANDLE;
     if (q8) {
         KC.kind = PK_GEMM;
         ok = record(q8, bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 127) / 128), (uint32_t)((S + 63) / 64), 1);
@@ -1643,11 +1646,12 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
      * whole steps, a power of two for the shader's shift (COLI_VK_CHAIN_GEMV_FP8=0: not) */
     const char *e8 = ti->fmt == 12 ? getenv("COLI_VK_CHAIN_GEMV_FP8") : NULL;
     int fp8 = ti->fmt == 12 && !(e8 && *e8 == '0') && ti->gs >= 16 && !(ti->gs & (ti->gs - 1));
-    int per = ti->fmt == 1 || fp8 || (ti->fmt == 13 && ti->gs > 0 && ti->gs % 16 == 0) ? 16 : ti->fmt == 4 ? 32
-            : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
+    int per = ti->fmt == 1 || fp8 || ((ti->fmt == 13 || ti->fmt == 15) && ti->gs > 0 && ti->gs % 16 == 0) ? 16
+            : ti->fmt == 4 ? 32 : ti->fmt == 11 || ti->fmt == 14 ? 8 : ti->fmt == 10 ? 4 : 0;
     int xg = (ti->rowWords / 4) * per / 4 + (ti->rowWords / 4) * per / 32 > KC.gemv4_xs;
     int v4 = path < 0 && KC.gemv4 && per && ti->rowWords % 4 == 0 && ti->I % 4 == 0 &&
              (ti->fmt != 4 || (ti->gs > 0 && ti->gs % 32 == 0)) && (xg ? KC.gemv4x : KC.gemv4);
+    if (ti->fmt == 15 && !v4) return 0;   /* only chain_gemv.comp and chain_gemm_q8.comp read it */
     KC.kind = path >= 0 ? PK_GEMM : ti->fmt == 1 ? PK_GEMV8 : PK_GEMV;
     int xv = ti->I / 4 + ti->I / 32;   /* a row of x staged, with chain_gemv2's padding */
     /* a matrix of few long rows: a row a workgroup with every lane on it (an RTX PRO 4000,
@@ -1743,7 +1747,7 @@ static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_
     if (!open_frame() || KC.lost || S < 1 || S > 65535 || !vkc_tensor_info(t, &ti)) return 0;
     size_t xn = (size_t)S * ti.I * 4, yn = (size_t)S * ti.O * 4;
     if (xo * 4 + xn > x->bytes || yo * 4 + yn > y->bytes) { fprintf(stderr, "[VK] chain: matmul out of range\n"); return 0; }
-    int gemm = ti.fmt >= 100 ? S > 4 && KC.gemm_rows != 0 : matmul_path(&ti, S) >= 0;
+    int gemm = ti.fmt >= 100 || ti.fmt == 15 ? S > 4 && KC.gemm_rows != 0 : matmul_path(&ti, S) >= 0;
     double per = (double)ti.I * ti.O * (gemm ? VKC_W_GEMM : VKC_W_GEMV);
     for (int r0 = 0; r0 < S; ) {
         int n = slice_rows(per, S - r0);

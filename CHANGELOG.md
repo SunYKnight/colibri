@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- vulkan: fmt 15, int8 codes with the file's f16 scale per 32 two a word (a
+  Q8_0 split at its own 34 bytes per 32 weights), in `chain_gemv.comp` and
+  `chain_gemm_q8.comp` (`vkc_i8h_ready`); hy4f takes it with
+  `HY4F_Q8_SPLIT=15`: 0.5 GB less device memory, 3300 -> 3572 tier experts,
+  same numbers. Off by default: on an RX 6900 XT decode at 10.6K fell 11.35 ->
+  9.6-9.8 tok/s with it (the CPU's expert steps 35 -> 50 ms a token, at the
+  old tier size too; cause not found), prompt unchanged (230 tok/s).
+
 - vulkan: a prompt's MQA attention as two tiled GEMMs per 128 listed keys
   (`chain_mqattn.comp`, `vkc_mqa_attn`: 32 heads a workgroup, 4 x 4 scores and
   4 queries x 16 dims of values a lane, online softmax across tiles, a row's own

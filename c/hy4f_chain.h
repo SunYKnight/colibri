@@ -88,18 +88,23 @@ static long long hyc_slice(void) {
 }
 
 /* ---- the matrices -------------------------------------------------------------------- */
-/* A matrix's device form: Q8_0 as int8 with a scale per 32 (13, the same numbers, the codes
- * 16-byte aligned: the decode GEMV reads them at chain_gemv.comp's 16 bytes a lane, where the
- * file's 34-byte blocks took chain_gemv_bd's unaligned words at about half the memory's rate;
- * a prompt's rows go to chain_gemm_q8.comp either way; the f32 scales cost the tier about 270
- * experts: HY4F_Q8_SPLIT=0 keeps the blocks), any other GGUF block type as its blocks (100 +
- * type), f32 10, bf16 11, f16 14; for the per-head reader (vkc_mla_hgemm) Q8_0 split and any
- * other type as floats. -1: none. */
+/* A matrix's device form: Q8_0 as int8 codes and an f32 scale per 32 (13, the same numbers, the
+ * codes 16-byte aligned: the decode GEMV reads them at chain_gemv.comp's 16 bytes a lane, where
+ * the file's 34-byte blocks took chain_gemv_bd's unaligned words at about half the memory's
+ * rate; a prompt's rows go to chain_gemm_q8.comp either way); HY4F_Q8_SPLIT=15 keeps the file's
+ * f16 scales two a word (15: 0.5 GB of device memory less, about 270 more tier experts, where
+ * the device has those shaders; an RX 6900 XT measured decode at 10.6K 11.35 -> 9.6-9.8 tok/s
+ * with it, the CPU's expert steps 35 -> 50 ms a token, cause not found), HY4F_Q8_SPLIT=0 the
+ * blocks; any other GGUF block type as its blocks (100 + type), f32 10, bf16 11, f16 14; for the
+ * per-head reader (vkc_mla_hgemm) Q8_0 as 13 and any other type as floats. -1: none. */
 static int hyc_fmt(int t, int I, int hgemv, int *gs) {
     const int b = gq_r16_base(t), base = b >= 0 ? b : t;
     *gs = 0;
     if (base == GQ_F32) return 10;
-    if (base == GQ_Q8_0 && I % 32 == 0 && (hgemv || env_int("HY4F_Q8_SPLIT", 1))) { *gs = 32; return 13; }
+    if (base == GQ_Q8_0 && I % 32 == 0 && (hgemv || env_int("HY4F_Q8_SPLIT", 1))) {
+        *gs = 32;
+        return !hgemv && env_int("HY4F_Q8_SPLIT", 1) == 15 && vkc_i8h_ready() ? 15 : 13;
+    }
     if (hgemv) return 10;
     if (base == GQ_BF16) return 11;
     if (base == GQ_F16) return 14;
@@ -131,17 +136,20 @@ static ColiVkTensor *hyc_up(const Mat *w, int hgemv) {
         else { gq_r16_unpack(w->t, file, w->w, O, I); src = file; }
     }
     const void *weights = src;
-    if (ok && fmt == 13) {   /* Q8_0: the codes and the scales apart */
+    if (ok && (fmt == 13 || fmt == 15)) {   /* Q8_0: the codes and the scales apart */
         const int nb = I / 32;
         int8_t *q = (int8_t *)malloc((size_t)O * I);
-        sc = (float *)malloc(sizeof(float) * (size_t)O * nb);
+        sc = (float *)malloc(sizeof(float) * (fmt == 15 ? ((size_t)O * nb + 1) / 2 : (size_t)O * nb));
+        uint16_t *h16 = (uint16_t *)sc;
         if (!q || !sc) { free(q); ok = 0; }
         else {
+            if (fmt == 15 && (O * nb) % 2) h16[(size_t)O * nb] = 0;
             for (int r = 0; r < O; r++)
                 for (int k = 0; k < nb; k++) {
                     const uint8_t *blk = src + (size_t)r * rb + (size_t)k * 34;
                     uint16_t h; memcpy(&h, blk, 2);
-                    sc[(size_t)r * nb + k] = gq_f16(h);
+                    if (fmt == 15) h16[(size_t)r * nb + k] = h;
+                    else sc[(size_t)r * nb + k] = gq_f16(h);
                     memcpy(q + (size_t)r * I + (size_t)k * 32, blk + 2, 32);
                 }
             weights = conv = q;
