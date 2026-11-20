@@ -1213,8 +1213,10 @@ static void expert_rows(const Layer *l, const uint8_t *b, const float *X, int n,
     mm(D, &d, G, n);
 }
 
-/* Experts of a batch with a few rows each (a decode step), all in two parallel regions:
- * every expert's gate and up rows, then every expert's down rows. */
+/* Experts of a batch with a few rows each (a decode step), all in one parallel region:
+ * every expert's gate and up rows, each expert's SwiGLU and activation rows, then every
+ * expert's down rows. A region each cost a team switch and left the middle serial: a
+ * decode step has about ten experts a layer, under a millisecond of work. */
 static void experts_fused(const Layer *l, uint8_t **buf, int ne, const float *const *X, const int *nr, float clamp, float **D) {
     const int nf = l->ex_rows[0], nl = l->ex_cols[0];
     static gq_act *a1, *a2; static int na;
@@ -1231,26 +1233,32 @@ static void experts_fused(const Layer *l, uint8_t **buf, int ne, const float *co
     for (int e = 0; e < ne; e++) bad |= gq_act_set(&a1[e], X[e], nr[e], nl) != 0;
     if (bad) die("out of memory (activations)");
     const int64_t rb0 = gq_row_bytes(l->ex_t[0], nl), rb1 = gq_row_bytes(l->ex_t[1], nl);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < ne * 2 * nf; i++) {
-        const int e = i / (2 * nf), k = i % (2 * nf), up = k >= nf, r = up ? k - nf : k;
-        float *y = GU + ((int64_t)e * 2 * maxr) * nf + (up ? (int64_t)maxr * nf : 0) + r;
-        const uint8_t *w = buf[e] + (up ? l->ex_off[1] + r * rb1 : l->ex_off[0] + r * rb0);
-        gq_row_all(y, nf, &a1[e], w, l->ex_t[up], nl);
-    }
-    for (int e = 0; e < ne; e++) {
-        float *G = GU + (int64_t)e * 2 * maxr * nf, *U = G + (int64_t)maxr * nf;
-        for (int64_t i = 0; i < (int64_t)nr[e] * nf; i++) G[i] = swiglu(G[i], U[i], clamp);
-        bad |= gq_act_set(&a2[e], G, nr[e], nf) != 0;
-    }
-    if (bad) die("out of memory (activations)");
     const int nd = l->ex_rows[2];
     const int64_t rb2 = gq_row_bytes(l->ex_t[2], nf);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < ne * nd; i++) {
-        const int e = i / nd, r = i % nd;
-        gq_row_all(D[e] + r, nd, &a2[e], buf[e] + l->ex_off[2] + r * rb2, l->ex_t[2], nf);
+    #pragma omp parallel
+    {
+        #pragma omp for schedule(static)
+        for (int i = 0; i < ne * 2 * nf; i++) {
+            const int e = i / (2 * nf), k = i % (2 * nf), up = k >= nf, r = up ? k - nf : k;
+            float *y = GU + ((int64_t)e * 2 * maxr) * nf + (up ? (int64_t)maxr * nf : 0) + r;
+            const uint8_t *w = buf[e] + (up ? l->ex_off[1] + r * rb1 : l->ex_off[0] + r * rb0);
+            gq_row_all(y, nf, &a1[e], w, l->ex_t[up], nl);
+        }
+        #pragma omp for schedule(static) reduction(|:bad)
+        for (int e = 0; e < ne; e++) {
+            float *G = GU + (int64_t)e * 2 * maxr * nf, *U = G + (int64_t)maxr * nf;
+            for (int64_t i = 0; i < (int64_t)nr[e] * nf; i++) G[i] = swiglu(G[i], U[i], clamp);
+            bad |= gq_act_set(&a2[e], G, nr[e], nf) != 0;
+        }
+        if (!bad) {
+            #pragma omp for schedule(static)
+            for (int i = 0; i < ne * nd; i++) {
+                const int e = i / nd, r = i % nd;
+                gq_row_all(D[e] + r, nd, &a2[e], buf[e] + l->ex_off[2] + r * rb2, l->ex_t[2], nf);
+            }
+        }
     }
+    if (bad) die("out of memory (activations)");
     free(GU);
 }
 

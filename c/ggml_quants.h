@@ -1611,13 +1611,68 @@ GQ_EXACT_FN static void NAME(float *y, int ystride, const uint8_t *row, const in
     } \
 }
 GQ_DOT_SB256(gq_dot_iq4_xs, 136, gq_bd_iq4_xs, gq_sb_iq4_xs)
-GQ_DOT_SB256(gq_dot_iq2_xxs, 66, gq_bd_f16, gq_sb_iq2_xxs)
 GQ_DOT_SB256(gq_dot_iq2_xs, 74, gq_bd_f16, gq_sb_iq2_xs)
-GQ_DOT_SB256(gq_dot_iq2_s, 82, gq_bd_f16, gq_sb_iq2_s)
 GQ_DOT_SB256(gq_dot_iq3_xxs, 98, gq_bd_f16, gq_sb_iq3_xxs)
 GQ_DOT_SB256(gq_dot_iq3_s, 110, gq_bd_f16, gq_sb_iq3_s)
 GQ_DOT_SB256(gq_dot_iq1_s, 50, gq_bd_f16, gq_sb_iq1_s)
 GQ_DOT_SB256(gq_dot_iq1_m, 56, gq_bd_iq1_m, gq_sb_iq1_m)
+/* IQ2_XXS and IQ2_S the same way with fewer operations a sub-block: the grid's bytes are
+ * unsigned, so they go into maddubs as they are and the signs onto the activation (sign(x,
+ * +-1)), where gq_sb_* signs the grid and the dot takes it apart again (abs, sign); the same
+ * products, lanes, scales and fma order, so the same bits. IQ2_S's rows by four scalar loads:
+ * on Zen 3 the gather took longer. One Zen 3 core, decode rows: IQ2_XXS 2.9 -> 3.7 GB/s,
+ * IQ2_S 2.2 -> 3.8 GB/s. */
+GQ_SB_FN __m256i gq_su_iq2_xxs(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
+    const uint8_t *qs = b + 2, *G = GGML_IQ2XXS_GRID;
+    const uint32_t a0 = gq_rd32(qs + 8 * ib), a1 = gq_rd32(qs + 8 * ib + 4);
+    int64_t g[4], k[4];
+    for (int l = 0; l < 4; l++) {
+        memcpy(&g[l], G + 8 * ((a0 >> (8 * l)) & 0xFF), 8);
+        memcpy(&k[l], GGML_KSIGNS_PM1 + 8 * ((a1 >> (7 * l)) & 127), 8);
+    }
+    s[0] = s[1] = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+    *sg = _mm256_set_epi64x(k[3], k[2], k[1], k[0]);
+    return _mm256_set_epi64x(g[3], g[2], g[1], g[0]);
+}
+GQ_SB_FN __m256i gq_su_iq2_s(const uint8_t *b, float d, int ib, float *s, __m256i *sg) {
+    const uint8_t *q = b + 2 + 4 * ib, *G = GGML_IQ2S_GRID;
+    const unsigned h = b[66 + ib], v = b[74 + ib];
+    s[0] = d * (0.5f + (float)(v & 15)) * 0.25f; s[1] = d * (0.5f + (float)(v >> 4)) * 0.25f;
+    int64_t g[4];
+    for (int l = 0; l < 4; l++) memcpy(&g[l], G + 8 * (q[l] | ((h >> (2 * l)) & 3) << 8), 8);
+    const __m256i pick = _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL, 0x0101010101010101LL, 0);
+    const __m256i bit = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
+    const __m256i m = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)gq_rd32(b + 34 + 4 * ib)), pick), bit), bit);
+    *sg = _mm256_or_si256(m, _mm256_set1_epi8(1));
+    return _mm256_set_epi64x(g[3], g[2], g[1], g[0]);
+}
+#define GQ_DOT_SBU(NAME, BYTES, SU) \
+GQ_SB_FN void NAME##_body(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, const int S) { \
+    __m256 vacc[GQ_FUSED_ROWS]; for (int s = 0; s < S; s++) vacc[s] = _mm256_setzero_ps(); \
+    for (int64_t blk = 0; blk < I / 256; blk++) { \
+        const uint8_t *b = row + blk * (BYTES); const float d = gq_bd_f16(b); \
+        for (int ib = 0; ib < 8; ib++) { \
+            float s2[2]; __m256i sg; const __m256i u = SU(b, d, ib, s2, &sg); const int64_t xb = blk * 8 + ib; \
+            for (int s = 0; s < S; s++) { \
+                const __m256i x = _mm256_loadu_si256((const __m256i *)(xq + (int64_t)s * I + xb * 32)); \
+                const __m256i p = GQ_DP32(u, _mm256_sign_epi8(x, sg)); \
+                const float dd = dx[(int64_t)s * (I / 32) + xb]; \
+                vacc[s] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set_m128(_mm_set1_ps(s2[1] * dd), _mm_set1_ps(s2[0] * dd)), vacc[s]); \
+            } \
+        } \
+    } \
+    for (int s = 0; s < S; s++) y[(int64_t)s * ystride] = GQ_HSUM8(vacc[s]); \
+} \
+GQ_EXACT_FN static void NAME(float *y, int ystride, const uint8_t *row, const int8_t *xq, const float *dx, int I, int S) { \
+    switch (S) { \
+    case 1: NAME##_body(y, ystride, row, xq, dx, I, 1); break; \
+    case 2: NAME##_body(y, ystride, row, xq, dx, I, 2); break; \
+    case 3: NAME##_body(y, ystride, row, xq, dx, I, 3); break; \
+    default: NAME##_body(y, ystride, row, xq, dx, I, 4); break; \
+    } \
+}
+GQ_DOT_SBU(gq_dot_iq2_xxs, 66, gq_su_iq2_xxs)
+GQ_DOT_SBU(gq_dot_iq2_s, 82, gq_su_iq2_s)
 /* The K-quants the same way, with gq_dot_i8's min term accumulated per row in its
  * order (explicit fmaf) beside the vector part. */
 #define GQ_DOT_SBK(NAME, BYTES, SB, HASMIN) \
