@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- vulkan: a prompt's MQA attention as two tiled GEMMs per 128 listed keys
+  (`chain_mqattn.comp`, `vkc_mqa_attn`: 32 heads a workgroup, 4 x 4 scores and
+  4 queries x 16 dims of values a lane, online softmax across tiles, a row's own
+  count bounds its tiles); Hy4-flash's prompt attention takes it
+  (`COLI_VK_MQATTN=0`: chain_dsattn). RX 6900 XT, 256 rows x 64 heads over
+  512 keys of 576: 7.6 -> 2.0 ms (2.4 -> 9.3 TFLOPS); 10582-token prompt: the
+  chain's attention 17.9 -> 6.5 s, prompt 168.6-186.8 -> 231.5 tok/s.
+
 - hy4f: the chain holds its Q8_0 matrices split into 16-byte-aligned int8 codes
   and an f32 scale per 32 (`HY4F_Q8_SPLIT=0`: the file's blocks); the decode
   GEMV reads them through `chain_gemv.comp` (new fmt 13 path) instead of the

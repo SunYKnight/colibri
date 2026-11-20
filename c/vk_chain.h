@@ -658,6 +658,18 @@ int vkc_dsv4_ready(void);
 typedef struct { int S, H, hd, cnt, l_off, l_row, nwin, w_off, c_off, q_off, q_row, o_off, o_row, sink_off, flags;
                  float scale; } VkcDsAttn;
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p);
+/* vkc_mqa_attn: a prompt's attention over listed key rows every head shares (MQA: Hy4-flash's
+ * MLA latent and rope rows) through chain_mqattn.comp, 32 heads a workgroup as two tiled
+ * GEMMs per 128 keys. Row s's list at l_off + s*l_row: its count, then its entries (at most
+ * cnt are read; e < 0 skipped); entry e reads the key row at k_off + e*k_row; q[s][h] at q_off
+ * + s*q_row + h*hd, out[s][h] at o_off + s*o_row + h*hd, its first vd floats written; the
+ * scores (q . k) * scale, the sink (prm[sink_off + h]) in the denominator only, the values
+ * the keys' first vd floats. A row with no entry gives 0. 0 without the shader or outside its
+ * shapes: H % 32, hd % 32, vd % 128 (vd <= 512, vd <= hd), offsets and strides multiples of
+ * 4 (the caller then takes vkc_dsv4_attn); COLI_VK_MQATTN=0 declines too. */
+typedef struct { int S, H, hd, vd, cnt, l_off, l_row, q_off, q_row, o_off, o_row, sink_off, k_off, k_row;
+                 float scale; } VkcMqAttn;
+int vkc_mqa_attn(VkcBuf *q, VkcBuf *keys, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcMqAttn *p);
 typedef struct { int nseg, per_row, rd, x_off, x_row, x_seg, cs_off, cs_row, inverse, flags; } VkcDsRope;
 int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p);
 typedef struct { int S, pos_base, ratio, P, D, overlap, kv_off, kv_row, sc_off, sc_row, ape_off, out_off, out_row,
@@ -1001,6 +1013,7 @@ typedef struct {
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
     unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
+    unsigned long long mq_attn;        /* prompt attentions through chain_mqattn.comp (tiled, MQA) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */

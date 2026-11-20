@@ -3852,12 +3852,13 @@ void vkc_shutdown(void) {
 }
 
 /* ---- DeepSeek V4.1 Flash and DeepSeek V4 attention (chain_dsv4.comp) ------------------
- * Its own optional pipeline: without the shader only these ops decline. With it, two
+ * Its own optional pipeline: without the shader only these ops decline. With it, three
  * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
- * memory) and chain_hgemm.comp (vkc_mla_hgemv's tiled form). */
+ * memory), chain_hgemm.comp (vkc_mla_hgemv's tiled form) and chain_mqattn.comp
+ * (vkc_mqa_attn: subgroups of 32 or more, about 49 KiB of shared memory). */
 /* apipe: chain_dsattn at KMAX 16 (hd <= 512); apipe2 at KMAX 18 (hd <= 576: Hy4-flash's
  * latent and rope key rows), made beside it so a shorter row keeps the first's registers */
-static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, apipe2, hpipe; int ksz; } g_d4[2];
+static struct { VkShaderModule mod, amod, hmod, qmod; VkPipeline pipe, apipe, apipe2, hpipe, qpipe; int ksz, qdc; } g_d4[2];
 #define D4 (g_d4[g_kd])
 /* a shader next to qmatmul.spv, or none without a message: the optional ones */
 static VkShaderModule opt_module(const char *file) {
@@ -3889,12 +3890,22 @@ static void dsv4_init(void) {
         if (D4.apipe) D4.apipe2 = make_pipe(D4.amod, &si);
     }
     if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
+    /* chain_mqattn's dims a scores chunk (COLI_VK_MQATTN_DC: 64, or 32) and keys a values chunk
+     * (COLI_VK_MQATTN_VKC: 16, or 8); 64 and 16 measured best on an RX 6900 XT */
+    const char *dc = getenv("COLI_VK_MQATTN_DC"), *vk = getenv("COLI_VK_MQATTN_VKC");
+    int32_t qv[2] = {dc && atoi(dc) == 32 ? 32 : 64, vk && atoi(vk) == 8 ? 8 : 16};
+    if ((sgp.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) && (sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        sg >= 32 && p2.properties.limits.maxComputeSharedMemorySize >= 65536 && (D4.qmod = opt_module("chain_mqattn.spv"))) {
+        VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+        VkSpecializationInfo si = {2, me, 8, qv};
+        if ((D4.qpipe = make_pipe(D4.qmod, &si))) D4.qdc = qv[0];
+    }
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[4] = {D4.pipe, D4.apipe, D4.apipe2, D4.hpipe};
-    VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
-    for (int i = 0; i < 4; i++) if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
-    for (int i = 0; i < 3; i++) if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
+    VkPipeline pp[5] = {D4.pipe, D4.apipe, D4.apipe2, D4.hpipe, D4.qpipe};
+    VkShaderModule mm[4] = {D4.mod, D4.amod, D4.hmod, D4.qmod};
+    for (int i = 0; i < 5; i++) if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
+    for (int i = 0; i < 4; i++) if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
@@ -3964,6 +3975,28 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
             VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
             if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
         }
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
+}
+int vkc_mqa_attn(VkcBuf *q, VkcBuf *keys, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcMqAttn *p) {
+    const char *e = getenv("COLI_VK_MQATTN");
+    if (!D4.qpipe || (e && *e == '0') || p->S < 1 || p->S > 65535 || p->H < 32 || p->H % 32 || p->hd % D4.qdc ||
+        p->vd < 128 || p->vd > 512 || p->vd % 128 || p->vd > p->hd || p->cnt < 1 ||
+        !al4(p->q_off, p->q_row, p->o_off, p->o_row, p->k_off, p->k_row))
+        return 0;
+    double per = 2.0 * p->H * p->cnt * p->hd * VKC_W_GEMM;
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        int v[16] = {n, p->H, p->hd, p->vd, p->cnt, p->l_off + r0 * p->l_row, p->l_row, p->q_off + r0 * p->q_row, p->q_row,
+                     p->o_off + r0 * p->o_row, p->o_row, p->sink_off, 0, p->k_off, p->k_row, 0};
+        memcpy(&v[12], &p->scale, sizeof(float));
+        VkcBind bd[5] = {B(q, 0), B(keys, 0), B(list, 0), B(prm, 0), B(out, 1)};
+        KC.kind = PK_ATTN;
+        if (!record(D4.qpipe, bd, 5, v, sizeof v, (uint32_t)(p->H / 32), (uint32_t)n, 1)) return 0;
+        KC.st.mq_attn++;
         slice_used(per * n);
         r0 += n;
     }

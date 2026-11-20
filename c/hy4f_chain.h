@@ -576,9 +576,12 @@ static int hyc_attention(const Model *m, int il, const HcF *f) {
         VkcMlaCore mc = { nr, nh, kr, nrot, pb, 0, 0, nh * kw, kw, kr, nh * kw, kw, 0, kw, kr, kw, l_off, l_row,
                           0, nh * kw, kw, scale };
         ok = vkc_mla_core_sink(ch->qcat, ch->qcat, cl->keys, cl->keys, list, ch->att, ch->prm, cl->o_sink, &mc);
-    } else {         /* a prompt's rows: the listed rows shared by the heads (chain_dsattn) */
+    } else {         /* a prompt's rows: the heads as tiled GEMMs over the listed rows (chain_mqattn),
+                      * else the listed rows shared by the heads (chain_dsattn); v_b reads the latent */
+        VkcMqAttn qa = { nr, nh, kw, kr, cnt, l_off, l_row, 0, nh * kw, 0, nh * kw, cl->o_sink, 0, kw, scale };
         VkcDsAttn a = { nr, nh, kw, cnt, l_off + 1, l_row, nwin, 0, 0, 0, nh * kw, 0, nh * kw, cl->o_sink, 0, scale };
-        ok = vkc_dsv4_attn(ch->qcat, cl->keys, NULL, list, ch->prm, ch->att, &a);
+        ok = vkc_mqa_attn(ch->qcat, cl->keys, list, ch->prm, ch->att, &qa) ||
+             vkc_dsv4_attn(ch->qcat, cl->keys, NULL, list, ch->prm, ch->att, &a);
     }
     VkcHgemv vb = { 0, nr, nh, vl, vl, 0, 0, nh * kw, kw, 0, nh * vl, vl, 0, nh * vl, 1 };
     return ok && vkc_mla_hgemm(cl->v_b, ch->att, ch->av, ch->gt, &vb) && vkc_matmul(cl->out, ch->av, 0, ch->y, 0, nr) &&
