@@ -35,13 +35,14 @@ colibri runs the GGUF files people already have on disk. The ggml blocks are com
 | `mimo2` | MiMo-V2.6 | mimo |
 | `olmoe` | OLMoE | olmoe |
 | `kimi-k3` | Kimi K3 | kimi_k3 |
+| `hy_v4_flash` | Tencent Hy4-flash, text (the MTP block and the `mmproj` are not read; the Engram table stays in the file, read a row at a time) | hy4f |
 
 A GGUF of another architecture is refused by `coli import` with the list above.
 
 ## Two modes
 
 - **`--mode link`** (the default): the engine reads the GGUF where it is. Nothing is copied.
-- **`--mode copy`**: also writes `model.colibri.gguf`, with every dense tensor byte for byte and each layer's routed experts re-laid out one expert per 4 KiB-aligned slot (gate, up and down contiguous), so that an expert is one aligned read. It works for every architecture with routed experts but `qwen4exp`, whose engine reads in place only.
+- **`--mode copy`**: also writes `model.colibri.gguf`, with every dense tensor byte for byte and each layer's routed experts re-laid out one expert per 4 KiB-aligned slot (gate, up and down contiguous), so that an expert is one aligned read. It works for every architecture with routed experts but `qwen4exp` and `hy_v4_flash`, whose engines read in place only.
 
 Both are lossless: the same blocks, the same tokens.
 

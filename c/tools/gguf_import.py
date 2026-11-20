@@ -26,7 +26,7 @@ engine), lfm3 (LFM3-VL's text model -> qwen36 engine), qwen4exp (Qwen3.8-Flash-N
 Flash -> deepseek_v4 engine), inkling (Inkling -> inkling engine), glm5-next (GLM-5.3-Flash ->
 glm53 engine), glm-dsa (GLM-5.2 / GLM-5.3 -> colibri engine), mimo2 (MiMo-V2.6 -> mimo engine),
 deepseek41 (DeepSeek V4.1 Flash, files with the config whole and the published K-quant and IQ ones ->
-deepseek_v41 engine), olmoe (OLMoE -> olmoe engine).
+deepseek_v41 engine), olmoe (OLMoE -> olmoe engine), hy_v4_flash (Tencent Hy4-flash -> hy4f engine).
 
 Usage:
   python3 tools/gguf_import.py MODEL.gguf OUT_DIR [--mode link|copy]
@@ -1026,8 +1026,54 @@ def qwen4exp_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
-COPY_UNREAD = {"qwen4exp"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config}
+def hy4f_config(meta, tensors, overrides=None):
+    """Tencent Hy4-flash (llama.cpp's hy_v4_flash). The hy4f engine reads every hyperparameter
+    from the GGUF itself; config.json names the family and gives the planner the trunk's shape.
+    The MTP block (nextn_predict_layers) sits after the trunk and is not one of its layers."""
+    p = "hy_v4_flash."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count")) - int(meta.get(p + "nextn_predict_layers", 0))
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    heads = [int(h) for h in need("attention.head_count")][:layers]
+    swa = [bool(s) for s in need("attention.sliding_window_pattern")][:layers]
+    cfg = {
+        "model_type": "hy_v4_flash", "architectures": ["HYV4FlashForCausalLM"],
+        "hidden_size": int(need("embedding_length")),
+        "num_hidden_layers": layers,
+        "first_k_dense_replace": int(need("leading_dense_block_count")),
+        "num_attention_heads": max(heads),
+        "num_attention_heads_per_layer": heads,
+        "sliding_window": int(need("attention.sliding_window")),
+        "sliding_window_pattern": swa,
+        "q_lora_rank": int(need("attention.q_lora_rank")),
+        "kv_lora_rank": int(need("attention.kv_lora_rank")),
+        "qk_rope_head_dim": int(need("rope.dimension_count")),
+        "head_dim": int(need("attention.key_length_mla")),
+        "v_head_dim": int(need("attention.value_length_mla")),
+        "n_routed_experts": int(need("expert_count")),
+        "num_experts_per_tok": int(need("expert_used_count")),
+        "n_shared_experts": int(need("expert_shared_count")),
+        "moe_intermediate_size": int(need("expert_feed_forward_length")),
+        "expert_latent_size": int(need("expert_latent_length")),
+        "intermediate_size": int(need("feed_forward_length")),
+        "hc_mult": int(need("hyper_connection.count")),
+        "vocab_size": int(emb["dims"][1]),
+        "rms_norm_eps": float(need("attention.layer_norm_rms_epsilon")),
+        "max_position_embeddings": int(meta.get(p + "context_length", 262144)),
+        "engram_layer_ids": [int(x) for x in meta.get(p + "ple.layers", [])],
+        # the kpool indexer of the layers without a window, for the planner (0: none)
+        "index_head_dim": int(meta[p + "attention.indexer.key_length"]) if p + "attention.indexer.top_k" in meta else 0,
+        "index_kpool": int(meta[p + "attention.indexer.kpool"]) if p + "attention.indexer.top_k" in meta else 0,
+        "num_nextn_predict_layers": int(meta.get(p + "nextn_predict_layers", 0)),
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    return cfg, layers
+
+
+COPY_UNREAD = {"qwen4exp", "hy_v4_flash"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "hy_v4_flash": hy4f_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
