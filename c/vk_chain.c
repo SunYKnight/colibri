@@ -481,6 +481,8 @@ static int coop_on(const char *env) {
 }
 
 static void dsv4_init(void);       /* chain_dsv4.comp (DeepSeek V4.1 / V4), below */
+static void hy4_init(void);        /* chain_hy4.comp (Hy4-flash), below */
+static void hy4_shutdown(void);
 static void dsv4_shutdown(void);
 static void kvs_shutdown(void);    /* chain_kvs.comp (the split KV cache), below */
 /* The compute shared memory a workgroup may declare: the device's
@@ -677,6 +679,7 @@ int vkc_init(void) {
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
     dsv4_init();
+    hy4_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
      * four subgroups of 64, or eight of 32 as NVIDIA's cooperative matrices run);
      * COLI_VK_CHAIN_GEMM=0 leaves those formats to the GEMMs below */
@@ -2259,23 +2262,35 @@ static VkPipeline mdec_pipe(void) {
     if ((KC.mod_mdec = load_module(KC.core.spv_path, "chain_mla_dec.spv"))) KC.mdec = make_pipe(KC.mod_mdec, NULL);
     return KC.mdec;
 }
-static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b) {
+/* snk: a sink logit per head at snk[sink_off + h] joining the denominator (NULL none);
+ * force: whatever the positions (a list's room, not the causal range, sizes the blocks) */
+static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b,
+                   VkcBuf *snk, int sink_off, int force) {
     int S = b->S, n = b->pos_base + S - b->kv_start;
-    if (b->sel_row > 0 && b->sel_row - 1 > n) n = b->sel_row - 1;   /* a list holds at most its row's room */
-    if (S > 4 || n < VKC_MLA_DEC_MIN || !mdec_pipe()) return 0;
+    if (b->sel_row > 0 && (force || b->sel_row - 1 > n)) n = b->sel_row - 1;   /* a list holds at most its row's room */
+    if (S > 4 || (!force && n < VKC_MLA_DEC_MIN) || n < 1 || !mdec_pipe()) return 0;
     int L = 64, nb = (n + L - 1) / L;
     while (L < 256 && (int64_t)b->H * nb > 4096) { L *= 2; nb = (n + L - 1) / L; }
     VkcBuf *xs = adec_scratch((size_t)S * b->H * nb * (b->K + 2) * 4);
     if (!xs) return 0;
-    struct { int mode; VkcMlaCore b; int dmode, L, nb; } pc = {0, *b, 0, L, nb};
+    struct { int mode; VkcMlaCore b; int dmode, L, nb, sink_on, sink_off; } pc = {0, *b, 0, L, nb, snk != NULL, sink_off};
     VkcBind bd[8] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(b->R > 0 ? rope : NULL, 0), B(b->sel_row > 0 ? sel : NULL, 0),
-                     B(clat, 1), B(NULL, 0), B(xs, 1)};
+                     B(clat, 1), B(snk, 0), B(xs, 1)};
     int ok = record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)nb, (uint32_t)S);
     pc.dmode = 1;
     bd[7].written = 0;
     ok = ok && record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)S, 1);
     KC.st.attn_dec += ok;
     return ok;
+}
+int vkc_mla_core_sink(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, VkcBuf *snk, int sink_off,
+                      const VkcMlaCore *p) {
+    KC.kind = PK_MLA;
+    if (!KC.mla_ok || !snk || p->S < 1 || p->H < 1 || p->K < 1 || p->K > 1024 || p->R < 0 || p->R > 128 ||
+        (p->R > 0 && !rope) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base) return 0;
+    VkcMlaCore b = *p;
+    if (!sel) b.sel_row = 0;
+    return mla_dec(qabs, qr, lat, rope, sel, clat, &b, snk, sink_off, 1);
 }
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p) {
     KC.kind = PK_MLA;
@@ -2284,7 +2299,7 @@ int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *se
     typedef struct { int mode; VkcMlaCore b; } CorePC;
     CorePC pc = {0, *p};
     if (!sel) pc.b.sel_row = 0;
-    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b)) return 1;   /* a decode's rows: in blocks of positions */
+    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b, NULL, 0, 0)) return 1;   /* a decode's rows: in blocks of positions */
     VkcBind bd[6] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(p->R > 0 ? rope : NULL, 0), B(pc.b.sel_row > 0 ? sel : NULL, 0),
                      B(clat, 1)};
     /* a long prompt chunk in slices of rows, a submission each (attn_slice_rows) */
@@ -3796,6 +3811,7 @@ void vkc_shutdown(void) {
     if (KC.pl) vkDestroyPipelineLayout(KC.dev, KC.pl, NULL);
     if (KC.dsl) vkDestroyDescriptorSetLayout(KC.dev, KC.dsl, NULL);
     dsv4_shutdown();
+    hy4_shutdown();
     kvs_shutdown();
     memset(&KC, 0, sizeof KC);
     KC.cur = -1; KC.gemm_rows = -1;
@@ -3805,7 +3821,9 @@ void vkc_shutdown(void) {
  * Its own optional pipeline: without the shader only these ops decline. With it, two
  * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
  * memory) and chain_hgemm.comp (vkc_mla_hgemv's tiled form). */
-static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, hpipe; int ksz; } g_d4[2];
+/* apipe: chain_dsattn at KMAX 16 (hd <= 512); apipe2 at KMAX 18 (hd <= 576: Hy4-flash's
+ * latent and rope key rows), made beside it so a shorter row keeps the first's registers */
+static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, apipe2, hpipe; int ksz; } g_d4[2];
 #define D4 (g_d4[g_kd])
 /* a shader next to qmatmul.spv, or none without a message: the optional ones */
 static VkShaderModule opt_module(const char *file) {
@@ -3829,20 +3847,20 @@ static void dsv4_init(void) {
     if (ksz > 2064) ksz = 2064;                                                       /* 16 rows of 512 floats */
     if ((sgp.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) && (sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
         sg >= 8 && ksz >= 256 && (D4.amod = opt_module("chain_dsattn.spv"))) {
-        int32_t v = ksz;
-        VkSpecializationMapEntry me = {0, 0, 4};
-        VkSpecializationInfo si = {1, &me, 4, &v};
+        int32_t v[2] = {ksz, 16};
+        VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+        VkSpecializationInfo si = {2, me, 8, v};
         if ((D4.apipe = make_pipe(D4.amod, &si))) D4.ksz = ksz;
+        v[1] = 18;
+        if (D4.apipe) D4.apipe2 = make_pipe(D4.amod, &si);
     }
     if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[3] = {D4.pipe, D4.apipe, D4.hpipe};
+    VkPipeline pp[4] = {D4.pipe, D4.apipe, D4.apipe2, D4.hpipe};
     VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
-    for (int i = 0; i < 3; i++) {
-        if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
-        if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
-    }
+    for (int i = 0; i < 4; i++) if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
+    for (int i = 0; i < 3; i++) if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
@@ -3868,7 +3886,7 @@ static int dsv4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd
 static int dsattn_pick(int S, int H, int hd, int *T) {
     const char *e = getenv("COLI_VK_DSV41_ATTN"), *g = getenv("COLI_VK_DSV41_ATTN_HG");
     const char *r = getenv("COLI_VK_DSV41_ATTN_HG_ROWS");
-    if (!D4.apipe || (e && !strcmp(e, "upstream")) || hd % 32 || hd > 512) return 0;
+    if (!D4.apipe || (e && !strcmp(e, "upstream")) || hd % 32 || hd > (D4.apipe2 ? 576 : 512)) return 0;
     int t = 16, hd4 = hd / 4;
     while (t > 1 && t * (hd4 + 1) > D4.ksz) t /= 2;
     int hg = S < (r && *r ? atoi(r) : 8) ? 2 : 8;
@@ -3887,7 +3905,7 @@ static int dsattn_rec(int mode, const VkcDsAttn *a, int hg, int T, int flags, in
                  a->o_off, a->o_row, a->sink_off, 0, hg, T, flags, B, bt_off, nblk};
     memcpy(&v[15], &a->scale, sizeof(float));
     KC.kind = PK_ATTN;
-    int ok = record(D4.apipe, bd, 8, v, sizeof v, (uint32_t)((a->H + hg - 1) / hg), (uint32_t)a->S, 1);
+    int ok = record(a->hd > 512 ? D4.apipe2 : D4.apipe, bd, 8, v, sizeof v, (uint32_t)((a->H + hg - 1) / hg), (uint32_t)a->S, 1);
     KC.st.ds_attn += ok;
     return ok;
 }
@@ -4064,6 +4082,76 @@ int vkc_dsv4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *x, const VkcDsEngram *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1) return 0;
     VkcBind bd[6] = {B(kv, 0), B(prm, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(x, 1)};
     return dsv4_rec(PK_EW, 6, p, sizeof *p, bd, 6, (uint32_t)p->H, (uint32_t)p->S);
+}
+
+/* ---- Hy4-flash (chain_hy4.comp) ------------------------------------------------------ */
+static struct { VkShaderModule mod; VkPipeline pipe; } g_h4[2];
+#define H4 (g_h4[g_kd])
+static void hy4_init(void) {
+    if ((H4.mod = opt_module("chain_hy4.spv"))) H4.pipe = make_pipe(H4.mod, NULL);
+}
+static void hy4_shutdown(void) {
+    if (H4.pipe) vkDestroyPipeline(KC.dev, H4.pipe, NULL);
+    if (H4.mod) vkDestroyShaderModule(KC.dev, H4.mod, NULL);
+    memset(&H4, 0, sizeof H4);
+}
+int vkc_hy4_ready(void) { return vkc_ready() && H4.pipe; }
+/* the mode, then the op's words (32 at most), as the shader reads them */
+static int hy4_rec(int kind, int mode, const void *w, size_t bytes, VkcBind *bd, uint32_t gx, uint32_t gy) {
+    if (!H4.pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
+    int pc[32];
+    memset(pc, 0, sizeof pc);
+    pc[0] = mode;
+    memcpy(pc + 1, w, bytes);
+    KC.kind = kind;
+    return record(H4.pipe, bd, 6, pc, sizeof pc, gx, gy, 1);
+}
+int vkc_hy4_split(VkcBuf *x, VkcBuf *mix, VkcBuf *prm, VkcBuf *pre, VkcBuf *post, const VkcHy4Split *p) {
+    if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 8 || p->HD < 1 || (p->has_post && !post)) return 0;
+    int w[17] = {p->S, p->HD, p->x_off, p->x_row, p->m_off, p->m_row, p->pre_off, p->pre_row, p->post_off, p->post_row,
+                 p->sc_off, p->base_off, p->has_post, 0, 0, 0, p->H};
+    memcpy(&w[13], &p->eps, 4); memcpy(&w[14], &p->hc_eps, 4); memcpy(&w[15], &p->mag, 4);
+    VkcBind bd[6] = {B(x, 0), B(mix, 0), B(prm, 0), B(pre, 1), B(p->has_post ? post : NULL, 1), B(NULL, 0)};
+    return hy4_rec(PK_MHC, 0, w, sizeof w, bd, (uint32_t)p->S, 1);
+}
+int vkc_hy4_bias(VkcBuf *y, VkcBuf *prm, int n, int D, int y_off, int b_off) {
+    if (n < 0 || D < 1) return 0;
+    if (n == 0) return open_frame() && !KC.lost;
+    int w[4] = {n, D, y_off, b_off};
+    VkcBind bd[6] = {B(y, 1), B(NULL, 0), B(prm, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0)};
+    uint32_t gx, gy; grid(((uint64_t)n + 255) / 256, &gx, &gy);
+    return hy4_rec(PK_EW, 1, w, sizeof w, bd, gx, gy);
+}
+int vkc_hy4_engram(VkcBuf *x, VkcBuf *kv, VkcBuf *prm, VkcBuf *sig, const VkcHy4Engram *p) {
+    if (p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1) return 0;
+    VkcBind bd[6] = {B(x, 1), B(kv, 0), B(prm, 0), B(sig, 0), B(NULL, 0), B(NULL, 0)};
+    return hy4_rec(PK_EW, 2, p, sizeof *p, bd, (uint32_t)p->H, (uint32_t)p->S);
+}
+int vkc_hy4_ablate(VkcBuf *x, VkcBuf *dir, const VkcHy4Ablate *p) {
+    if (p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1 || p->k < 1) return 0;
+    VkcBind bd[6] = {B(x, 1), B(dir, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0)};
+    return hy4_rec(PK_EW, 3, p, sizeof *p, bd, (uint32_t)p->H, (uint32_t)p->S);
+}
+int vkc_hy4_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *pk, VkcBuf *sc, VkcBuf *list, const VkcHy4Select *p) {
+    if (p->S < 1 || p->S > 65535 || p->pos_base < 0 || p->IH < 1 || p->IH > 64 || p->ID < 1 || p->IH * p->ID > 4096 ||
+        p->top < 1 || p->kp < 1 || p->l_row < 1 + (p->top + 1) * p->kp || p->sc_row < (p->pos_base + p->S) / p->kp) return 0;
+    VkcBind bd[6] = {B(NULL, 0), B(iq, 0), B(hw, 0), B(pk, 0), B(sc, 1), B(list, 1)};
+    /* a row scores every group behind it: the frames cut by that work (vkc_slice) */
+    double per = (double)((p->pos_base + p->S) / p->kp) * p->IH * p->ID * VKC_W_LIST;
+    for (int r0 = 0; r0 < p->S; ) {
+        int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        VkcHy4Select a = *p;
+        a.S = n; a.pos_base += r0; a.q_off += r0 * p->q_row; a.w_off += r0 * p->w_row; a.l_off += r0 * p->l_row;
+        /* the scores on a grid (mode 5), then the selection (mode 4); the scores' rows are
+         * the dispatch's own: a slice starts at row 0 of sc */
+        const int ng = (a.pos_base + n - 1) / p->kp;
+        if ((ng > p->top && !hy4_rec(PK_DSA, 5, &a, sizeof a, bd, (uint32_t)((ng + 255) / 256), (uint32_t)n)) ||
+            !hy4_rec(PK_DSA, 4, &a, sizeof a, bd, (uint32_t)n, 1)) return 0;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 int vkc_dsv4_round(VkcBuf *x, VkcBuf *y, const VkcDsRound *p) {
     if (!x || !y || p->kind < VKC_DS_BF16 || p->kind > VKC_DS_HADAMARD || p->nseg < 0 || p->per_row < 1 || p->len < 1)

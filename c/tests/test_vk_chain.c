@@ -2169,6 +2169,45 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
 
+/* vkc_mla_core_sink (chain_mla_dec.comp's blocks with a sink): Hy4-flash's decode attention.
+ * A key row is the latent (K) and the rope key (R) side by side and its value the latent, so
+ * the scalar sparse kernel over rows of K + R with the same list and sink gives the latent
+ * part of the result. Rows of fewer entries than their room, -1 among them. */
+static void test_mla_sink(int S, int H, int K, int R, int T, int cnt) {
+    int hd = K + R, lrow = 1 + cnt + 3, qrow = H * hd;
+    size_t no = (size_t)S * qrow;
+    float *q = fvec(no, 1.f), *kv = fvec((size_t)T * hd, 1.f), *sink = fvec((size_t)H + 3, 2.f);
+    float *ref = calloc(no, 4), *sc = malloc((size_t)lrow * 4);
+    int *list = malloc((size_t)S * lrow * 4);
+    for (int s = 0; s < S; s++) {
+        int n = cnt - 3 * s;
+        list[s * lrow] = n;
+        for (int j = 0; j < lrow - 1; j++)
+            list[s * lrow + 1 + j] = j < n && rnd() % 5 ? (int)(rnd() % (unsigned)T) : -1;
+    }
+    float scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++)
+        for (int h = 0; h < H; h++)
+            coli_sparse_attend_scalar(ref + (size_t)s * qrow + h * hd, q + (size_t)s * qrow + h * hd, kv, list + s * lrow + 1,
+                                      list[s * lrow], hd, sink[3 + h], scale, sc);
+    VkcBuf *qb = up(q, no), *kb = up(kv, (size_t)T * hd), *sb = up(sink, (size_t)H + 3), *ob = vkc_buf(no * 4, VKC_DEV);
+    VkcBuf *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+    VkcMlaCore p = {S, H, K, R, 0, 0, 0, qrow, hd, K, qrow, hd, 0, hd, K, hd, 0, lrow, 0, qrow, hd, scale};
+    int ok = vkc_begin() && vkc_write(lb, 0, list, (size_t)S * lrow * 4) && vkc_mla_core_sink(qb, qb, kb, kb, lb, ob, sb, 3, &p) &&
+             vkc_submit(1);
+    float *got = down(ob, 0, no);
+    double e = 0;
+    for (int s = 0; s < S; s++)
+        for (int h = 0; h < H; h++) {
+            double r = relerr(got + (size_t)s * qrow + h * hd, ref + (size_t)s * qrow + h * hd, (size_t)K, 1e-3);
+            if (r > e) e = r;
+        }
+    CHECK(ok && e < 2e-5 && !bad(got, no), "mla core sink S %d H %d K %d R %d cnt %d: rel err %.2e", S, H, K, R, cnt, e);
+    printf("  mla core sink S %d H %d K %d R %d cnt %d: rel err %.2e against the scalar sparse kernel\n", S, H, K, R, cnt, e);
+    vkc_free(qb); vkc_free(kb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
+    free(q); free(kv); free(sink); free(ref); free(sc); free(list); free(got);
+}
+
 /* deepseek_v41.c's rope_apply: interleaved pairs, forward and inverse, segments at a stride */
 static void test_ds_rope(int flags) {
     int rows = 3, per = 4, seg = 40, rd = 16, xrow = per * seg + 2, csrow = rd + 1;
@@ -4923,6 +4962,13 @@ int main(int argc, char **argv) {
         test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
         test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
         test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        {   /* Hy4-flash's rows of 576 (the latent and the rope key: chain_dsattn's KMAX 18) and its
+             * decode core with a sink; the random stream kept for the tests after these */
+            unsigned was = rng;
+            test_ds_attn_tiled(3, 32, 576, 128, 40, 300); test_ds_attn_tiled(1, 64, 576, 128, 600, 640);
+            test_mla_sink(1, 32, 512, 64, 3000, 2048); test_mla_sink(3, 4, 64, 32, 40, 13); test_mla_sink(2, 64, 512, 64, 700, 512);
+            rng = was;
+        }
         /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks); V4.1 Flash's indexer
          * at decode; a long row past its candidate blocks' list (many ranges, many passes) */
         test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);

@@ -290,6 +290,11 @@ int vkc_mla_ready(void);
 typedef struct { int S, H, K, R, pos_base, kv_start, qa_off, qa_row, qa_seg, qr_off, qr_row, qr_seg,
                  lat_off, lat_row, rope_off, rope_row, sel_off, sel_row, o_off, o_row, o_seg; float scale; } VkcMlaCore;
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p);
+/* The same for a decode's few rows (S <= 4, chain_mla_dec.comp's blocks of positions however
+ * few), with a sink logit per head at snk[sink_off + h] in the denominator only (Hy4-flash's
+ * attention); 0 (nothing recorded) for more rows. */
+int vkc_mla_core_sink(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, VkcBuf *snk, int sink_off,
+                      const VkcMlaCore *p);
 /* chain_mla.comp modes 1 and 2: nseg segments, segment g at row g / per_row, index
  * g % per_row: x_off + row*x_row + j*x_seg (y likewise; y may be x).
  * RoPE: the first rd floats rotate with the cos/sin pairs at cs_off + row*cs_row, the
@@ -599,8 +604,9 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p);
  *                     denominator only, the value sum and the denominator in list order.
  *                     flags 1: the weights round to bf16 before the value sum and the
  *                     output to bf16 (DeepSeek V4). Limits: hd <= 1024, cnt <= 3072.
- *                     Without flags 1, hd a multiple of 32 up to 512 and offsets and
- *                     strides multiples of 4: chain_dsattn.comp (heads share each
+ *                     Without flags 1, hd a multiple of 32 up to 576 (512 without the
+ *                     second pipeline, KMAX 18) and offsets and strides multiples of 4:
+ *                     chain_dsattn.comp (heads share each
  *                     listed row through shared memory; online softmax, so the sums
  *                     run in another order) unless COLI_VK_DSV41_ATTN=upstream; its
  *                     heads per workgroup follow S (dsattn_pick in vk_chain.c).
@@ -693,6 +699,45 @@ typedef struct { int kind, nseg, per_row, len, block, flags, x_off, x_row, x_seg
 int vkc_dsv4_round(VkcBuf *x, VkcBuf *y, const VkcDsRound *p);
 typedef struct { int n, a_off, b_off, y_off; float lim; } VkcDsSwiglu;
 int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p);
+
+/* ---- Hy4-flash's own steps (chain_hy4.comp) -----------------------------------------
+ * What hy4f.c computes that no op above does (hy4f_chain.h); optional like the MLA ops:
+ * vkc_hy4_ready() says whether the shader is there. Offsets and strides in floats.
+ *   vkc_hy4_split   a hyper-connection site's mix: per row s the H streams' rms (eps, over
+ *                   x_off + s*x_row, HD floats) scales the matmul's mix logits m (m_off +
+ *                   s*m_row); pre[i] = sigmoid(m[i]*scale0 + base[i]) + hc_eps (pre_off +
+ *                   s*pre_row), with has_post post[i] = sigmoid(m[H+i]*scale1 + base[H+i])
+ *                   * mag + hc_eps (post_off + s*post_row); scale at sc_off, base at
+ *                   base_off in prm. H <= 8.
+ *   vkc_hy4_bias    y[y_off + i] += prm[b_off + i % D], i < n.
+ *   vkc_hy4_engram  the Engram gate, a workgroup per (stream c, row s): the stream x
+ *                   (x_off + s*x_row + c*D) and key (k_off + s*k_row + c*D of kv), t =
+ *                   sum(x * key * gate[c]) / (rms(x) rms(key) sqrt(D)) (eps inside the
+ *                   roots), g = sigmoid(sign(t) sqrt(max(|t|, 1e-6))); x += sig * (g +
+ *                   hs[c]), sig the row's normed signal (g_off + s*g_row), gate and hs at
+ *                   gw_off and hs_off in prm, [H][D] each.
+ *   vkc_hy4_ablate  per stream c of row s its k directions (dir at v_off + (c*k + j)*D), in
+ *                   order: x -= ((x . v_j) * scale) v_j.
+ *   vkc_hy4_select  a sparse layer's key list: row s at position pos = pos_base + s keeps
+ *                   min(top, pos / kp) of the complete groups behind its own, all of them
+ *                   or the top best by sum_h [dot > 0] w_h * dot (dot = q_h . pk[g], q at
+ *                   q_off + s*q_row, IH x ID; w at w_off + s*w_row; pk[g] at pk_off + g*ID;
+ *                   equal scores the earlier group first), each filling kp slots with its
+ *                   positions, then its own group's positions after them; the row (l_off +
+ *                   s*l_row, ints) holds its count, then its (top + 1) * kp slots, -1 past
+ *                   the entries (vkc_mla_core's list format). The scores on a grid first,
+ *                   at sc[s*sc_row + g] of the dispatch's rows. IH <= 64, IH*ID <= 4096. */
+int vkc_hy4_ready(void);
+typedef struct { int S, H, HD, x_off, x_row, m_off, m_row, pre_off, pre_row, post_off, post_row, sc_off, base_off, has_post;
+                 float eps, hc_eps, mag; } VkcHy4Split;
+int vkc_hy4_split(VkcBuf *x, VkcBuf *mix, VkcBuf *prm, VkcBuf *pre, VkcBuf *post, const VkcHy4Split *p);
+int vkc_hy4_bias(VkcBuf *y, VkcBuf *prm, int n, int D, int y_off, int b_off);
+typedef struct { int S, H, D, x_off, x_row, k_off, k_row, g_off, g_row, gw_off, hs_off; float eps; } VkcHy4Engram;
+int vkc_hy4_engram(VkcBuf *x, VkcBuf *kv, VkcBuf *prm, VkcBuf *sig, const VkcHy4Engram *p);
+typedef struct { int S, H, D, x_off, x_row, v_off, k; float scale; } VkcHy4Ablate;
+int vkc_hy4_ablate(VkcBuf *x, VkcBuf *dir, const VkcHy4Ablate *p);
+typedef struct { int S, pos_base, IH, ID, top, kp, q_off, q_row, w_off, w_row, pk_off, sc_row, l_off, l_row; } VkcHy4Select;
+int vkc_hy4_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *pk, VkcBuf *sc, VkcBuf *list, const VkcHy4Select *p);
 
 /* Big prefill chunks: the prompt rows an engine's chain runs per chunk. COLI_VK_CHAIN_ROWS=n
  * takes n (1..65535). Unset (or "auto"): the most rows, up to COLI_VK_CHAIN_ROWS_MAX

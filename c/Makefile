@@ -743,6 +743,8 @@ VK_SPV   += shaders/chain_gemv2.spv
 # DeepSeek V4.1 Flash and DeepSeek V4 attention (vk_chain.h: vkc_dsv4_*); the coalesced
 # sparse attention and the tiled per-head block matmul beside it (optional at run time)
 VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsattn.spv shaders/chain_hgemm.spv
+# Hy4-flash's own steps on the chain (vk_chain.h: vkc_hy4_*; optional at run time)
+VK_SPV   += shaders/chain_hy4.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
 # the router's pick on the device, every MoE engine's kind (vk_chain.h: vkc_route)
@@ -1561,7 +1563,7 @@ ifneq ($(EXE),)
 .PHONY: hy4f
 hy4f: hy4f$(EXE)
 endif
-hy4f$(EXE): hy4f.c hy4f_vk.h $(VK_OBJ) $(VK_SPV) .build-config
+hy4f$(EXE): hy4f.c hy4f_vk.h hy4f_chain.h $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) hy4f.c $(VK_OBJ) -o hy4f$(EXE) $(LDFLAGS)
 
 .PHONY: hy4f-tiny-check

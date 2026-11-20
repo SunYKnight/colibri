@@ -11,9 +11,11 @@
 //           sum l of exp(score - m) and acc[i] = sum exp(score - m) lat[t][i] into the
 //           scratch (m -3e38, l 0 for a block with no live position);
 //   mode 1: workgroup (head h, row s): the blocks joined, acc / l into clat (0 for a row
-//           with no position, as chain_mla.comp).
-// The bindings and push constants are chain_mla.comp's mode 0, plus the scratch at
-// binding 7 and mode, L, nb. Limits: K <= 1024, R <= 128.
+//           with no position, as chain_mla.comp); with a sink (SINK_ON, vkc_mla_core_sink)
+//           exp(sink[h] - M) joins the denominator only, M the largest of the blocks' maxima
+//           and the sink (Hy4-flash's attention).
+// The bindings and push constants are chain_mla.comp's mode 0, plus the sinks at binding 6,
+// the scratch at binding 7 and mode, L, nb, sink_on, sink_off. Limits: K <= 1024, R <= 128.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 layout(local_size_x = 256) in;
@@ -24,6 +26,7 @@ layout(std430, binding = 2) readonly buffer LC { float lc[]; };
 layout(std430, binding = 3) readonly buffer RC { float rc[]; };
 layout(std430, binding = 4) readonly buffer SL { int sel[]; };
 layout(std430, binding = 5) writeonly buffer OB { float ob[]; };
+layout(std430, binding = 6) readonly buffer SK { float snk[]; };
 layout(std430, binding = 7) buffer XB { float xs[]; };   // per (row, head, block): m, l, acc[K]
 
 layout(push_constant) uniform P { int v[32]; } p;
@@ -52,6 +55,8 @@ layout(push_constant) uniform P { int v[32]; } p;
 #define MODE      p.v[23]
 #define BL        p.v[24]
 #define NB        p.v[25]
+#define SINK_ON   p.v[26]
+#define SINK_OFF  p.v[27]
 
 shared float qs[1024];
 shared float qrs[128];
@@ -133,8 +138,11 @@ void main() {
     int xo = (s * H_ + h) * NB * stride;
     float M = -3.0e38;
     for (int b = 0; b < nbr; b++) M = max(M, xs[xo + b * stride]);
+    float sk = SINK_ON != 0 ? snk[SINK_OFF + h] : 0.0;
+    if (SINK_ON != 0) M = max(M, sk);
     float Lt = 0.0;
     for (int b = 0; b < nbr; b++) Lt += xs[xo + b * stride + 1] * exp(xs[xo + b * stride] - M);
+    if (SINK_ON != 0) Lt += exp(sk - M);
     float inv = Lt > 0.0 ? 1.0 / Lt : 0.0;
     int ob0 = O_OFF + s * O_ROW + h * O_SEG;
     for (int i = tid; i < K_; i += 256) {

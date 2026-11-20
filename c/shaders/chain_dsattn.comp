@@ -25,7 +25,8 @@
 // mode 1 (vkc_kvs_ds, VKC_KVS_DSFIN): compressed row c = e - nwin in its block's slot
 //   (cmp at c_off + (slot*B + c % B)*hd, skipped without a slot); flags 16: e < -1 is
 //   staged cold row -2 - e (cold at (-2 - e)*hd).
-// Offsets and strides in floats, multiples of 4; hd a multiple of 32, at most 512.
+// Offsets and strides in floats, multiples of 4; hd a multiple of 32, at most 32 * KMAX
+// (512 in the default pipeline; Hy4-flash's MLA rows of 576 take a pipeline of KMAX 18).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
@@ -33,6 +34,8 @@ layout(local_size_x = 256) in;
 
 // the tiles' shared memory in vec4s: T * (hd/4 + 1) and HG * hd/4 fit (the host's pick)
 layout(constant_id = 0) const int KSZ = 2064;
+// vec4s per lane at most: hd <= 32 * KMAX (the registers each lane holds for q and o)
+layout(constant_id = 1) const int KMAX = 16;
 
 layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
 layout(std430, binding = 1) readonly buffer W4 { vec4 win4[]; };
@@ -46,7 +49,6 @@ layout(std430, binding = 7) readonly buffer T7 { int tab[]; };
 layout(push_constant) uniform P { int v[32]; } p;
 
 const int TMAX = 16;   // entries per tile at most
-const int KMAX = 16;   // vec4s per lane at most: hd <= 512
 
 shared vec4 ksh[KSZ];
 shared int ksrc[TMAX], koff[TMAX];
