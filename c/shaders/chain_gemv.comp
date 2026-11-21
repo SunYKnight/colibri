@@ -42,6 +42,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const int XS = 2048;
 layout(constant_id = 1) const int XG = 0;    // 1: x read from its buffer, not staged
 layout(constant_id = 2) const int NR = 1;    // rows of x a workgroup may take
+layout(constant_id = 3) const int F8L = 2;   // fmt 12: loads a lane issues before the first is used (2 or 4)
 
 layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
@@ -139,16 +140,19 @@ vec4 rowpart(int o, int nq, int q0, int qs, int nrow) {
             }
         }
     } else if (p.fmt == 12) {
-        // two steps a turn: two loads in flight; the scale group by a shift; a step's
+        // F8L steps a turn: two loads in flight, or four as fmt 1's (the same sums in the same
+        // order: a row's bits do not change with F8L); the scale group by a shift; a step's
         // four dots go to the four partial sums, the NaN codes' flag to the first
         int sbase = o * ng, gsh = findLSB(p.gs >> 4);
-        for (int q = q0; q < nq; q += 2 * qs) {
+        for (int q = q0; q < nq; q += F8L * qs) {
             uvec4 wv0 = w4[rb + q];
             uvec4 wv1 = q + qs < nq ? w4[rb + q + qs] : uvec4(0u);
-            [[unroll]] for (int t = 0; t < 2; t++) {
+            uvec4 wv2 = F8L > 2 && q + 2 * qs < nq ? w4[rb + q + 2 * qs] : uvec4(0u);
+            uvec4 wv3 = F8L > 2 && q + 3 * qs < nq ? w4[rb + q + 3 * qs] : uvec4(0u);
+            [[unroll]] for (int t = 0; t < F8L; t++) {
                 int qq = q + t * qs;
                 if (qq >= nq) break;
-                uvec4 w = t == 0 ? wv0 : wv1; int xb = qq * 4;
+                uvec4 w = t == 0 ? wv0 : t == 1 ? wv1 : t == 2 ? wv2 : wv3; int xb = qq * 4;
                 float sc = scale[sbase + (qq >> gsh)];
                 vec4 e0 = e4m3x4(w.x), e1 = e4m3x4(w.y), e2 = e4m3x4(w.z), e3 = e4m3x4(w.w);
                 bool nan = (nan8(w.x) | nan8(w.y) | nan8(w.z) | nan8(w.w)) != 0u;

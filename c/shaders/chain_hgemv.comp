@@ -31,6 +31,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const int XS = 1;   // mode 2's x staging in vec4s
+layout(constant_id = 1) const int F8L = 2;  // mode 2: loads a lane issues before the first is used (2 or 4)
 
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
@@ -119,6 +120,15 @@ void main() {
             uint row = uint(h * p.hstride + p.hoff + o), rb = row * uint(nq), sb = row * ng;
             int nql = live ? nq : 0, q = lane;
             vec4 a = vec4(0.0);
+            // F8L 4: four loads in flight first; the steps join `a` in the same order either way
+            if (F8L > 2) for (; q + 3 * lpr < nql; q += 4 * lpr) {
+                uvec4 wa = w4[rb + uint(q)], wb = w4[rb + uint(q + lpr)];
+                uvec4 wc = w4[rb + uint(q + 2 * lpr)], wd = w4[rb + uint(q + 3 * lpr)];
+                fp8_step(wa, q, sc[sb + uint(q >> gsh)], a);
+                fp8_step(wb, q + lpr, sc[sb + uint((q + lpr) >> gsh)], a);
+                fp8_step(wc, q + 2 * lpr, sc[sb + uint((q + 2 * lpr) >> gsh)], a);
+                fp8_step(wd, q + 3 * lpr, sc[sb + uint((q + 3 * lpr) >> gsh)], a);
+            }
             for (; q + lpr < nql; q += 2 * lpr) {   // two loads in flight a lane
                 uvec4 wa = w4[rb + uint(q)], wb = w4[rb + uint(q + lpr)];
                 float sa = sc[sb + uint(q >> gsh)], sc2 = sc[sb + uint((q + lpr) >> gsh)];

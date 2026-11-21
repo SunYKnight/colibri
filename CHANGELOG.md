@@ -5,6 +5,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_CHAIN_MERGE=1` (off by default, not measured on the model
+  yet) runs a decode step's layer on the Vulkan chain as one submission instead
+  of three
+  (the lookahead's frame, the attention's, the shared expert's: 121 a token on
+  V4.1 Flash's 40 layers, 41 merged). The host reads the lookahead's guess and
+  the FFN input at marks inside the frame (`vkc_mark`: a Vulkan event the host
+  polls beside the frame's fence), the shared expert still runs under the
+  routed experts, and the next layer's frame is recorded while this one runs
+  (`vkc_hold`: a cut by `COLI_VK_CHAIN_SLICE` runs the host's part first).
+  `V41_CHAIN_MERGE=2` merges without recording ahead. The same ops in the same
+  order: the logits are the unmerged chain's bit for bit (Lavapipe and RADV, the
+  tiny fixtures, cut frames included). A device without events, or whose
+  events show only with the frame's end, keeps the three frames. A Radeon RX
+  6900 XT with one tiny op a frame: the three frames 107 to 121 us a layer, one
+  frame with two marks 62 to 68.
+- vulkan: `COLI_VK_CHAIN_FP8_LOADS=4` (off by default): the fp8 GEMVs
+  (chain_gemv.comp, chain_hgemv.comp mode 2) issue four 16-byte loads a lane
+  before the first is used, as the int8 rows do, instead of two; the same sums
+  in the same order, the same bits (test_vk_chain prints them). The kernel
+  alone on a Radeon RX 6900 XT (`COLI_VK_CHAIN_BENCH=1 COLI_VK_BENCH_FMTS=12`,
+  which the bench now takes) reads 240 to 320 GB/s with two loads and within 8%
+  of that either way with four; not measured in a decode step yet.
+- deepseek_v41: a turn's `[VK] ... chain: a decode step` line gives the decode
+  steps' device time apart: submissions a step, ms the host waited for the
+  device, ms of frames on the device (their timestamps) and the weights the
+  GEMVs read over that time in GB/s; with `COLI_VK_CHAIN_PROF=1` a second line
+  gives a step's device time by kind of op and the GEMVs' own rate.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the

@@ -25,6 +25,9 @@
  *            blocks too, with equal scores across the cut and rows that take every block
  *   ple      the gate and the dilated convolution with its ring and snapshot
  *   frames   vkc_write, vkc_read, a frame left in flight and one ordered after it
+ *   marks    vkc_mark: the host reads what a frame made before a mark while the frame
+ *            runs on; vkc_hold: a frame recorded ahead of the host's write runs the
+ *            write first, ended by its caller or cut by vkc_slice
  *   mla      the per-head weight blocks in every format, both ways, with a gate; RoPE
  *            interleaved and rotate-half, in place and into a cache row; LayerNorm;
  *            the layer op against colibri.c's absorbed attention over several
@@ -98,6 +101,12 @@ static double relerr(const float *a, const float *b, size_t n, double floor) {
     return e / (m + floor);
 }
 static int bad(const float *a, size_t n) { for (size_t i = 0; i < n; i++) if (!isfinite(a[i])) return 1; return 0; }
+/* a result's bits, to compare two runs of the test (COLI_VK_CHAIN_FP8_LOADS=4 against unset) */
+static unsigned fnv(const void *p, size_t n) {
+    unsigned h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
+    return h;
+}
 
 static VkcBuf *up(const float *v, size_t n) {   /* a device buffer holding v */
     VkcBuf *b = vkc_buf(n * 4, VKC_DEV);
@@ -2684,6 +2693,67 @@ static void test_frames(void) {
     CHECK(ok && e < 1e-5, "frames: err %.2e (%llu frames, %llu barriers)", e, st.frames, st.barriers);
     vkc_free(x); vkc_free(y); free(a); free(acc); free(got);
 }
+/* vkc_mark and vkc_hold. A frame of two stages, each brought down and marked, with more work
+ * behind them: at each mark the host finds its stage's rows, at the end the last. Then a frame
+ * that reads a buffer the host fills only in the hold's step, ended by the caller and, with a
+ * budget of one, cut by its second upload: the step ran before either, once each. A device
+ * without events gives no mark (0): the hold alone is checked. */
+typedef struct { VkcBuf *u; const float *v; int n, calls; } MarkHold;
+static void mark_hold_fn(void *p) {
+    MarkHold *h = p;
+    memcpy(vkc_ptr(h->u), h->v, (size_t)h->n * 4);
+    h->calls++;
+}
+static void test_marks(void) {
+    int n = 4096;
+    float *a = fvec(n, 1.f), *b = fvec(n, 1.f), *s1 = malloc((size_t)n * 4), *s9 = malloc((size_t)n * 4);
+    for (int i = 0; i < n; i++) { s1[i] = a[i] + b[i]; s9[i] = s1[i]; }
+    for (int k = 0; k < 8; k++) for (int i = 0; i < n; i++) s9[i] += b[i];
+    VkcBuf *x = vkc_buf((size_t)n * 4, VKC_DEV), *y = up(b, n), *u = vkc_buf((size_t)n * 4, VKC_UP);
+    VkcBuf *d1 = vkc_buf((size_t)n * 4, VKC_DOWN), *d2 = vkc_buf((size_t)n * 4, VKC_DOWN);
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    VkcStats st0, st1; vkc_stats(&st0);
+    int ok = vkc_begin() && vkc_write(x, 0, a, (size_t)n * 4) && vkc_copy(d1, 0, x, 0, n);
+    unsigned long long m1 = vkc_mark();
+    ok = ok && vkc_ew(x, x, y, NULL, NULL, &p) && vkc_copy(d2, 0, x, 0, n);
+    unsigned long long m2 = vkc_mark();
+    for (int k = 0; k < 8; k++) ok = ok && vkc_ew(x, x, y, NULL, NULL, &p);
+    ok = ok && vkc_submit(0);
+    if (m1 && m2) {
+        int w1 = vkc_mark_wait(m1), g1 = !memcmp(vkc_ptr(d1), a, (size_t)n * 4);
+        int w2 = vkc_mark_wait(m2), g2 = !memcmp(vkc_ptr(d2), s1, (size_t)n * 4);
+        vkc_stats(&st1);
+        CHECK(ok && w1 && g1 && w2 && g2 && st1.marks - st0.marks == 2 && st1.frames - st0.frames == 1,
+              "marks: ok %d, mark 1 %d rows %d, mark 2 %d rows %d, %llu waits in %llu frames", ok, w1, g1, w2, g2,
+              st1.marks - st0.marks, st1.frames - st0.frames);
+    } else printf("  marks: the device gave none (no events): the frames end where the host waits\n");
+    float *got = down(x, 0, n);
+    CHECK(ok && !memcmp(got, s9, (size_t)n * 4), "marks: the frame's end differs from its ops in order");
+    MarkHold h = {u, b, n, 0};
+    ok = vkc_begin() && vkc_copy(d1, 0, u, 0, n);
+    vkc_hold(mark_hold_fn, &h);
+    ok = ok && vkc_submit(1);
+    CHECK(ok && h.calls == 1 && !memcmp(vkc_ptr(d1), b, (size_t)n * 4), "hold: ok %d, %d calls before the frame's end",
+          ok, h.calls);
+    long long was = vkc_slice_step(1);
+    vkc_stats(&st0);
+    h.v = a;
+    ok = vkc_begin() && vkc_copy(d2, 0, u, 0, n);
+    vkc_hold(mark_hold_fn, &h);
+    ok = ok && vkc_write(x, 0, a, (size_t)n * 4) && vkc_write(x, 0, b, (size_t)n * 4);   /* the second cuts the frame */
+    int cut = h.calls;
+    vkc_hold(NULL, NULL);
+    ok = ok && vkc_submit(1);
+    vkc_slice(was);
+    vkc_stats(&st1);
+    CHECK(ok && cut == 2 && h.calls == 2 && st1.slices > st0.slices && !memcmp(vkc_ptr(d2), a, (size_t)n * 4),
+          "hold under a cut: ok %d, %d calls at the cut, %d in all, %llu cuts", ok, cut, h.calls,
+          st1.slices - st0.slices);
+    printf("  marks: %s; a held frame ran the host's step first, at its end and at a cut\n",
+           m1 && m2 ? "two stages read at their marks inside one frame" : "none");
+    vkc_free(x); vkc_free(y); vkc_free(u); vkc_free(d1); vkc_free(d2);
+    free(a); free(b); free(s1); free(s9); free(got);
+}
 
 /* ---- the KV cache split between the device and the host (chain_kvs, vk_kvsplit.h) --
  * A host cache of every position, a device holding `rows` of them (vkc_kv_plan under
@@ -3253,15 +3323,17 @@ static void bench_gemv(void) {
     int fmts[3] = {1, 4, 11}, nf = 3;
     const char *she = getenv("COLI_VK_BENCH_SHAPE");   /* "O I": one shape of your own */
     if (she && *she) { int o = 0, i = 0; if (sscanf(she, "%d %d", &o, &i) == 2 && o > 0 && i > 0) { shapes[0][0] = i; shapes[0][1] = o; nsh = 1; } }
-    const char *fe = getenv("COLI_VK_BENCH_FMTS");      /* one of 1, 4, 10, 11 */
+    const char *fe = getenv("COLI_VK_BENCH_FMTS");      /* one of 1, 4, 10, 11, 12 (fp8, a scale per 32) */
     if (fe && *fe) { fmts[0] = atoi(fe); nf = 1; }
     for (int f = 0; f < nf; f++) for (int k = 0; k < nsh; k++) {
-        int I = shapes[k][0], O = shapes[k][1], fmt = fmts[f], gs = fmt == 4 ? 64 : 0, nm = 24;
-        size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
+        int I = shapes[k][0], O = shapes[k][1], fmt = fmts[f], gs = fmt == 4 ? 64 : fmt == 12 ? 32 : 0, nm = 24;
+        size_t rb = fmt == 1 || fmt == 12 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4
+                  : (size_t)I * 2;
         ColiVkTensor **t = calloc(nm, sizeof *t);
-        uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
+        uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 32 + 1) * sizeof(float));
         for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
-        for (size_t i = 0; i < (size_t)O * (I / 64 + 1); i++) sc[i] = 0.01f;
+        if (fmt == 12) for (size_t i = 0; i < rb * O; i++) if ((w[i] & 0x7f) == 0x7f) w[i] ^= 1;   /* no NaN code */
+        for (size_t i = 0; i < (size_t)O * (I / 32 + 1); i++) sc[i] = 0.01f;
         for (int j = 0; j < nm; j++) coli_vk_tensor_ensure(&t[j], w, sc, fmt, I, O, gs);
         const char *se = getenv("COLI_VK_BENCH_S"); int S = se && *se ? atoi(se) : 1;
         if (S < 1 || S > 4) S = 1;
@@ -4370,8 +4442,8 @@ static void test_fp8_gemv(int O, int I) {
     double eq = relerr(vkc_ptr(y1), ref, (size_t)SM * O, 0);
     CHECK(ok && eq < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
           "fp8 gemv O %d I %d, COLI_VK_CHAIN_GEMV_FP8=0: ok %d err %.2e", O, I, ok, eq);
-    printf("  fp8 gemv [%5d x %5d]: rel err %.2e (S 1..4, %llu of %d on chain_gemv), %.2e on qmatmul.comp\n", O, I,
-           emax, fast, SM, eq);
+    printf("  fp8 gemv [%5d x %5d]: rel err %.2e (S 1..4, %llu of %d on chain_gemv), %.2e on qmatmul.comp; bits %08x\n",
+           O, I, emax, fast, SM, eq, fnv(vkc_ptr(ya), (size_t)SM * O * 4));
     vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(ref);
 }
@@ -4430,7 +4502,8 @@ static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate)
     double e0 = relerr(vkc_ptr(y1), ref, ny, 0);
     CHECK(ok && e0 < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
           "fp8 hgemv H %d n %d I %d, COLI_VK_CHAIN_HGEMV_FP8=0: ok %d err %.2e", H, n, I, ok, e0);
-    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0\n", H, n, I, emax, e0);
+    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0; bits %08x\n", H, n, I, emax,
+           e0, fnv(vkc_ptr(ya), ny * 4));
     vkc_free(xb); vkc_free(gb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(g); free(ref);
 }
@@ -4699,6 +4772,7 @@ int main(int argc, char **argv) {
     test_qsa();
     test_ple();
     test_frames();
+    test_marks();
     if (!vkc_mla_ready()) { fails++; printf("FAIL: the MLA shaders did not load\n"); }
     else {
         int hf[9] = {1, 2, 4, 5, 7, 10, 11, 12, 13};

@@ -102,6 +102,7 @@ typedef struct {
     VkQueryPool qp; int nq; unsigned char kind[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF: a timestamp after each op */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
     VkQueryPool tq; int timed;        /* the frame's first and last timestamps (vkc_frame_peak) */
+    VkEvent ev[VKC_MARKS]; int nev;   /* its marks (vkc_mark): made on first use, reset when the frame comes back */
 } VkcFrame;
 
 typedef struct {
@@ -188,6 +189,8 @@ typedef struct {
     double fpeak;                     /* the longest frame since vkc_frame_peak(1), ms */
     long long slice; double fwork;    /* vkc_slice: a frame's budget, and what the open frame holds */
     int deep;                         /* vkc_slice (1) or vkc_slice_step (0): all VKC_FRAMES in flight */
+    int marks_off;                    /* vkc_mark gives none: no event, or they showed too late (mark_misses) */
+    void (*hold_fn)(void *); void *hold_u;   /* vkc_hold: before the open frame is ended */
 } VkcCtx;
 /* One context per device (vkc_device): 0 the primary, 1 COLI_VK_DEV2's, for the layers an
  * engine places there. Every call works on the current device's; a buffer remembers its
@@ -514,6 +517,18 @@ static uint32_t kc_shared_limit(void) {
 #ifndef VKC_SANITIZED
 #define VKC_SANITIZED 0
 #endif
+/* COLI_VK_CHAIN_FP8_LOADS=4: an fp8 row's lanes (chain_gemv.comp fmt 12, chain_hgemv.comp mode 2)
+ * issue four 16-byte loads before the first is used, as the int8 rows do, instead of two: a
+ * lane that waits for each load in turn leaves the memory short of loads in flight (an RTX
+ * 3070, int8 8192 x 2048: 81 -> 48 us a matrix). The steps go into the same sums in the same
+ * order, so a row's bits are those of two loads. Off (2) unless set. The kernel alone on a
+ * Radeon RX 6900 XT (tests/test_vk_chain, COLI_VK_CHAIN_BENCH=1 COLI_VK_BENCH_FMTS=12, V4.1
+ * Flash's shapes, the card shared with another process): 240 to 320 GB/s with two loads, within
+ * 8% of that either way with four; not measured in a decode step yet. */
+static int32_t fp8_loads(void) {
+    const char *e = getenv("COLI_VK_CHAIN_FP8_LOADS");
+    return e && atoi(e) == 4 ? 4 : 2;
+}
 int vkc_init(void) {
     if (KC.ready) return !KC.lost;
     if (!coli_vk_core_dev(g_kd, &KC.core)) return 0;
@@ -569,10 +584,11 @@ int vkc_init(void) {
         }
         if (!(e && *e == '0') && xs >= 256 && (KC.mod_gemv4 = load_module(KC.core.spv_path, "chain_gemv.spv"))) {
             /* and its variant for a row past the staging, x read from its buffer */
-            VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-            int32_t v[3] = {xs, 0, 1}, vx[3] = {xs, 1, 1}, vn[3] = {xs, 0, 4}, vxn[3] = {xs, 1, 4};
-            VkSpecializationInfo si = {3, me, sizeof v, v}, six = {3, me, sizeof vx, vx},
-                                 sin = {3, me, sizeof vn, vn}, sixn = {3, me, sizeof vxn, vxn};
+            VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+            int32_t fl = fp8_loads();
+            int32_t v[4] = {xs, 0, 1, fl}, vx[4] = {xs, 1, 1, fl}, vn[4] = {xs, 0, 4, fl}, vxn[4] = {xs, 1, 4, fl};
+            VkSpecializationInfo si = {4, me, sizeof v, v}, six = {4, me, sizeof vx, vx},
+                                 sin = {4, me, sizeof vn, vn}, sixn = {4, me, sizeof vxn, vxn};
             if ((KC.gemv4 = make_pipe(KC.mod_gemv4, &si))) KC.gemv4_xs = xs;
             KC.gemv4x = KC.gemv4 ? make_pipe(KC.mod_gemv4, &six) : VK_NULL_HANDLE;
             /* a verify's rows: COLI_VK_CHAIN_GEMV_NR=1 keeps them a workgroup each */
@@ -667,9 +683,9 @@ int vkc_init(void) {
         int xs = ((int)pp.limits.maxComputeSharedMemorySize - 4096) / 16;
         if (xs > 1024) xs = 1024;
         if (!(e && *e == '0') && xs >= 256) {
-            int32_t v = xs;
-            VkSpecializationMapEntry me = {0, 0, 4};
-            VkSpecializationInfo si = {1, &me, 4, &v};
+            int32_t v[2] = {xs, fp8_loads()};
+            VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+            VkSpecializationInfo si = {2, me, sizeof v, v};
             if ((KC.hgemv4 = make_pipe(KC.mmod[PM_HGEMV], &si))) KC.hgemv4_xs = xs;
         }
     }
@@ -814,6 +830,8 @@ static int frame_wait(VkcFrame *f) {
             for (int i = 1; i < f->nq; i++) {
                 uint64_t d = (ts[i] - ts[i - 1]) & (KC.ts_mask == 0xffffffffu ? ~0ull : (uint64_t)KC.ts_mask);
                 KC.prof_ms[f->kind[i]] += (double)d * KC.ts_period / 1e6; KC.prof_n[f->kind[i]]++;
+                if (f->kind[i] == PK_GEMV8 || f->kind[i] == PK_GEMV || f->kind[i] == PK_MLAW)
+                    KC.st.gemv_ms += (double)d * KC.ts_period / 1e6;
                 if (f->shape[i]) { KC.prof_sh_ms[f->shape[i] - 1] += (double)d * KC.ts_period / 1e6; KC.prof_sh_n[f->shape[i] - 1]++; }
             }
         f->nq = 0;
@@ -872,6 +890,8 @@ int vkc_begin(void) {
     int i = (int)(KC.serial % (KC.slice > 0 && KC.deep ? VKC_FRAMES : VKC_RING));
     VkcFrame *f = &KC.fr[i];
     if (!frame_wait(f)) return 0;
+    for (int k = 0; k < f->nev; k++) vkResetEvent(KC.dev, f->ev[k]);   /* the frame is back: nothing sets them now */
+    f->nev = 0;
     frame_reclaim(f);
     if (vkResetCommandBuffer(f->cmd, 0) != VK_SUCCESS) { lose("command buffer reset", VK_ERROR_DEVICE_LOST); return 0; }
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -904,6 +924,11 @@ int vkc_begin(void) {
 }
 int vkc_submit(int wait) {
     if (KC.cur < 0) return vkc_ready();
+    if (KC.hold_fn) {   /* the host's step this frame was recorded ahead of (vkc_hold) */
+        void (*fn)(void *) = KC.hold_fn;
+        KC.hold_fn = NULL;
+        fn(KC.hold_u);
+    }
     VkcFrame *f = &KC.fr[KC.cur];
     barrier_now(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     if (f->tq) vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->tq, 1);
@@ -1674,6 +1699,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         ok = record(KC.gemm[path], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + KC.gemm_bm[path] - 1) / KC.gemm_bm[path]),
                     (uint32_t)((S + KC.gemm_bn[path] - 1) / KC.gemm_bn[path]), 1);
     else ok = record(KC.pipe[P_GEMV], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 7) / 8), (uint32_t)S, 1);
+    if (ok && path < 0) KC.st.gemv_bytes += (double)ti->rowWords * 4.0 * ti->O * S;
     KC.st.matmuls += ok; KC.st.gemms += ok && path >= 0;
     return ok;
 }
@@ -2364,6 +2390,7 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
         } else if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg,
                            (uint32_t)n, 1))
             return 0;
+        if (!hp) KC.st.gemv_bytes += (double)ti.rowWords * 4.0 * p->H * p->n * n;
         slice_used(per * n);
         r0 += n;
     }
@@ -3651,6 +3678,12 @@ void vkc_layer_free(ColiVkTensor **const *t, int nt, VkcBuf **const *b, int nb) 
     for (int i = 0; i < nb; i++) if (b[i] && *b[i]) { vkc_free(*b[i]); *b[i] = NULL; }
 }
 
+_Static_assert(PK_N <= VKC_PROF_KINDS, "vkc_prof_kinds: the caller's arrays hold every kind");
+int vkc_prof_kinds(double *ms, const char **name) {
+    if (!KC.prof) return 0;
+    for (int k = 0; k < PK_N; k++) { ms[k] = KC.prof_ms[k]; if (name) name[k] = pk_name[k]; }
+    return PK_N;
+}
 void vkc_prof_print(void) {
     if (!KC.prof) return;
     double tot = 0; for (int k = 0; k < PK_N; k++) tot += KC.prof_ms[k];
@@ -3685,6 +3718,7 @@ void vkc_shutdown(void) {
         if (f->fence) vkDestroyFence(KC.dev, f->fence, NULL);
         if (f->qp) vkDestroyQueryPool(KC.dev, f->qp, NULL);
         if (f->tq) vkDestroyQueryPool(KC.dev, f->tq, NULL);
+        for (int k = 0; k < VKC_MARKS; k++) if (f->ev[k]) vkDestroyEvent(KC.dev, f->ev[k], NULL);
     }
     if (KC.tsem_g) p_vkDestroySemaphore(KC.dev, KC.tsem_g, NULL);
     if (KC.tsem_h) p_vkDestroySemaphore(KC.dev, KC.tsem_h, NULL);
@@ -4223,3 +4257,48 @@ int vkc_wait_serial(unsigned long long serial) {
     }
     return !KC.lost;   /* reused since: it completed long ago */
 }
+/* ---- marks and frames recorded ahead (vk_chain.h) --------------------------------- */
+unsigned long long vkc_mark(void) {
+    VkcFrame *f = open_frame();
+    if (!f || KC.lost || KC.marks_off || f->nev >= VKC_MARKS) return 0;
+    if (!f->ev[f->nev]) {
+        VkEventCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        if (vkCreateEvent(KC.dev, &ci, NULL, &f->ev[f->nev]) != VK_SUCCESS) {
+            f->ev[f->nev] = VK_NULL_HANDLE; KC.marks_off = 1;
+            return 0;
+        }
+    }
+    /* one barrier for both readers: the host (what the mark announces) and the ops after it */
+    barrier_now(f->cmd, ALL_STAGES | VK_PIPELINE_STAGE_HOST_BIT, ALL_RW | VK_ACCESS_HOST_READ_BIT);
+    track_reset();
+    vkCmdSetEvent(f->cmd, f->ev[f->nev], ALL_STAGES);
+    return f->serial * VKC_MARKS + (unsigned long long)f->nev++;
+}
+int vkc_mark_wait(unsigned long long mark) {
+    if (!vkc_ready()) return 0;
+    VkcFrame *f = NULL;
+    for (int i = 0; i < VKC_FRAMES; i++) if (KC.fr[i].serial == mark / VKC_MARKS) f = &KC.fr[i];
+    if (f && f->open) return 0;                /* not sent yet: nothing to wait for */
+    if (!f || !f->inflight) return !KC.lost;   /* waited for since, or its slot reused: passed long ago */
+    if (g_hyb_flush) g_hyb_flush();            /* as frame_wait: a host part the frame may wait for */
+    VkEvent ev = f->ev[mark % VKC_MARKS];
+    double t0 = vkc_now_ms();
+    VkResult e = VK_EVENT_RESET, r = VK_NOT_READY;
+    for (long spin = chain_spin_us(); e == VK_EVENT_RESET && r == VK_NOT_READY; ) {
+        e = vkGetEventStatus(KC.dev, ev);
+        if (e == VK_EVENT_RESET) r = vkGetFenceStatus(KC.dev, f->fence);
+        if ((vkc_now_ms() - t0) * 1000.0 >= spin) break;
+    }
+    KC.st.wait_ms += vkc_now_ms() - t0; KC.st.waits++; KC.st.marks++;
+    if (e == VK_EVENT_SET) return 1;
+    /* The frame's end instead: the spin ran out, an error, or the fence showed first. An event
+     * still unset behind its frame's fence did not do its work: after four, no more marks. */
+    if (r == VK_SUCCESS && vkGetEventStatus(KC.dev, ev) == VK_EVENT_RESET && ++KC.st.mark_misses >= 4 &&
+        !KC.marks_off) {
+        KC.marks_off = 1;
+        fprintf(stderr, "[VK] chain: a frame's events showed only with its end %llu times: no more marks, the "
+                        "frames end where the host waits\n", KC.st.mark_misses);
+    }
+    return frame_wait(f) && !KC.lost;
+}
+void vkc_hold(void (*fn)(void *), void *u) { KC.hold_fn = fn; KC.hold_u = u; }
