@@ -5820,6 +5820,7 @@ static const ColiServeWireProfile v41_wire = {
     .allow_extension_bytes = 1,
     .max_extension_bytes = 0,
     .allow_prefix_hint = 1,
+    .allow_idle = 1,   /* V41_IDLE_REPLY: the gateway's reply to prefill between two requests */
 };
 
 typedef struct { float p; int id; } SampleProb;
@@ -6139,6 +6140,9 @@ static V41Ckpt g_ckpt;
 /* The state at the end of the last prompt: a client appends to its conversation, so the next prompt usually starts
  * with the whole previous one and only the reply and the new message need a prefill. */
 static V41Ckpt g_roll;
+/* The state after the last reply as the gateway rendered it (V41_IDLE_REPLY). Kept beside g_roll, not in its
+ * place: a client that sends the reply back in another form still starts from the prompt's end. */
+static V41Ckpt g_idle;
 static int *g_ckpt_cold = NULL;      /* the previous cold prompt: its LCP is the boundary */
 static int g_ckpt_cold_len = 0;
 static int g_state_dirty = 0;        /* a checkpoint changed since V41_STATE_FILE was written */
@@ -6160,6 +6164,29 @@ static int v41_ckpt_roll(void) {
     static int on = -1;
     if (on < 0) on = getenv("V41_CKPT_ROLL") ? atoi(getenv("V41_CKPT_ROLL")) != 0 : 1;
     return on && v41_prefix_cache();
+}
+
+/* V41_IDLE_REPLY=1 (default 0): the reply a turn generated is prefilled before the next request asks for it. A
+ * follow-up prompt is the previous prompt, the reply as the client sends it back, and the new message; restored at
+ * the previous prompt's end it reads the reply again before its own text (221 of 746 rows in a measured turn). The
+ * gateway knows how its template renders that reply, so it sends the text once the turn is over (SUBMIT idle=1,
+ * v41_idle_prefill): a resumed prefill from a checkpoint, the computation the next request would have run, never
+ * the state the decode left. The gateway reads the same variable; the checkpoint costs its rows a third time in
+ * RAM (6.7 KB a token: a 36.7k-token state file is 245 MB). V41_IDLE_REPLY_MAX: the most rows one idle prefill
+ * reads (default 4096). */
+static int v41_idle_reply(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("V41_IDLE_REPLY") ? atoi(getenv("V41_IDLE_REPLY")) != 0 : 0;
+    return on && v41_ckpt_roll();
+}
+
+static int v41_idle_reply_max(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_IDLE_REPLY_MAX");
+        n = e && atoi(e) > 0 ? atoi(e) : 4096;
+    }
+    return n;
 }
 
 static int v41_ckpt_min(void) {
@@ -6235,7 +6262,9 @@ static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
     k->len = len;
     k->valid = 1;
     g_state_dirty = 1;
-    if (v41_prefix_log()) fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len, k == &g_roll ? " (turn end)" : "");
+    if (v41_prefix_log())
+        fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len,
+                k == &g_roll ? " (turn end)" : k == &g_idle ? " (idle reply)" : "");
 }
 
 /* Restore the snapshot if the prompt starts with it; returns the positions to skip, 0 to prefill from scratch. */
@@ -6284,6 +6313,17 @@ static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
     return k->len;
 }
 
+/* The longest checkpoint the ids start with and leave a tail after; NULL when none does. */
+static V41Ckpt *v41_ckpt_longest(const int *ids, int n) {
+    V41Ckpt *all[3] = { &g_idle, &g_roll, &g_ckpt }, *best = NULL;
+    for (int i = 0; i < 3; i++) {
+        V41Ckpt *k = all[i];
+        if (k->valid && k->len > 0 && k->len < n && (!best || k->len > best->len) &&
+            !memcmp(k->ids, ids, (size_t)k->len * sizeof(int))) best = k;
+    }
+    return best;
+}
+
 /* Boundary = longest common prefix with the previous cold prompt, where the fixed template ends; 0 if not worth it. */
 static int v41_ckpt_plan(Model *m, const int *ids, int n) {
     if (!v41_prefix_cache()) return 0;
@@ -6320,13 +6360,15 @@ static int v41_ckpt_hint(Model *m, Tok *tokenizer, const char *payload, int pref
     return at;
 }
 
-/* V41_STATE_FILE=<path>: both checkpoints survive a restart, so an engine stopped to free RAM for another model
+/* V41_STATE_FILE=<path>: the checkpoints survive a restart, so an engine stopped to free RAM for another model
  * resumes a long conversation by reading its state (~100 MB at 10k tokens) instead of prefilling it again.
  * Written after every turn that stored a checkpoint, read once at startup. The header fingerprints the build, the
  * model directory, config.json and the cache geometry (--ctx included): a mismatch discards the file, because a
- * restore into a different state gives wrong answers, not slow ones. */
+ * restore into a different state gives wrong answers, not slow ones. Version 2 is version 1 with g_idle as a
+ * third slot; it is written only while that slot holds a state, so a file stays version 1 without V41_IDLE_REPLY. */
 #define V41_STATE_MAGIC "COLIV41S"
 #define V41_STATE_VERSION 1u
+#define V41_STATE_VERSION_IDLE 2u
 
 static const char *v41_state_path(void) {
     const char *p = getenv("V41_STATE_FILE");
@@ -6414,7 +6456,7 @@ static void v41_state_save(Model *m, const char *snap) {
 #endif
     char magic[8];
     memcpy(magic, V41_STATE_MAGIC, sizeof(magic));
-    uint32_t version = V41_STATE_VERSION;
+    uint32_t version = g_idle.valid ? V41_STATE_VERSION_IDLE : V41_STATE_VERSION;
     uint64_t fingerprint = v41_state_fingerprint(m, snap);
     V41Io io = { f, 1, 1 };
     v41_io(&io, magic, sizeof(magic));
@@ -6422,6 +6464,7 @@ static void v41_state_save(Model *m, const char *snap) {
     v41_io(&io, &fingerprint, sizeof(fingerprint));
     v41_state_slot(m, &g_roll, &io);
     v41_state_slot(m, &g_ckpt, &io);
+    if (g_idle.valid) v41_state_slot(m, &g_idle, &io);
     long bytes = ftell(f);
     if (fflush(f) != 0) io.ok = 0;
 #ifndef _WIN32
@@ -6434,8 +6477,10 @@ static void v41_state_save(Model *m, const char *snap) {
         remove(tmp);
         return;
     }
-    fprintf(stderr, "[STATE] saved %d + %d tokens (%.1f MB) in %.2fs\n", g_roll.valid ? g_roll.len : 0,
-            g_ckpt.valid ? g_ckpt.len : 0, bytes / 1e6, now_s() - started);
+    char idle[32] = "";
+    if (g_idle.valid) snprintf(idle, sizeof(idle), " + %d idle", g_idle.len);
+    fprintf(stderr, "[STATE] saved %d + %d%s tokens (%.1f MB) in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+            g_ckpt.valid ? g_ckpt.len : 0, idle, bytes / 1e6, now_s() - started);
 }
 
 static void v41_state_load(Model *m, const char *snap) {
@@ -6456,17 +6501,21 @@ static void v41_state_load(Model *m, const char *snap) {
     v41_io(&io, &fingerprint, sizeof(fingerprint));
     const char *why = NULL;
     if (!io.ok || memcmp(magic, V41_STATE_MAGIC, sizeof(magic)) != 0) why = "not a state file";
-    else if (version != V41_STATE_VERSION) why = "another format version";
+    else if (version != V41_STATE_VERSION && version != V41_STATE_VERSION_IDLE) why = "another format version";
     else if (fingerprint != v41_state_fingerprint(m, snap)) why = "another build, model or --ctx";
     else {
         v41_state_slot(m, &g_roll, &io);
         v41_state_slot(m, &g_ckpt, &io);
-        if (!io.ok) { g_roll.valid = g_ckpt.valid = 0; why = "truncated or damaged"; }
+        /* the file's last slot: without the switch it stays unread */
+        if (version == V41_STATE_VERSION_IDLE && v41_idle_reply()) v41_state_slot(m, &g_idle, &io);
+        if (!io.ok) { g_roll.valid = g_ckpt.valid = g_idle.valid = 0; why = "truncated or damaged"; }
     }
     fclose(f);
+    char idle[32] = "";
+    if (g_idle.valid) snprintf(idle, sizeof(idle), " + %d idle", g_idle.len);
     if (why) fprintf(stderr, "[STATE] ignoring %s: %s\n", path, why);
-    else fprintf(stderr, "[STATE] loaded %d + %d tokens in %.2fs\n", g_roll.valid ? g_roll.len : 0,
-                 g_ckpt.valid ? g_ckpt.len : 0, now_s() - started);
+    else fprintf(stderr, "[STATE] loaded %d + %d%s tokens in %.2fs\n", g_roll.valid ? g_roll.len : 0,
+                 g_ckpt.valid ? g_ckpt.len : 0, idle, now_s() - started);
 }
 
 /* When a request was accepted, and the counters then: DONE, PROF and the turn's
@@ -6653,13 +6702,16 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         fflush(stderr);
     }
     /* Pins restore nothing; when a client re-renders its reply only the checkpoints can skip a prefix: the
-     * previous prompt's end when this prompt extends it, else the system prefix. */
+     * previous prompt's end when this prompt extends it, else the system prefix. The reply prefilled in idle time
+     * (g_idle) goes first when it is the longest this prompt starts with. */
     if (!reuse && n_prompt >= 1 && !(*pending_image)) {
-        int rolled = v41_ckpt_roll() ? v41_ckpt_restore(m, &g_roll, ids, n_prompt) : 0;
-        reuse = rolled ? rolled : v41_ckpt_restore(m, &g_ckpt, ids, n_prompt);
+        int idled = v41_idle_reply() && v41_ckpt_longest(ids, n_prompt) == &g_idle
+                  ? v41_ckpt_restore(m, &g_idle, ids, n_prompt) : 0;
+        int rolled = !idled && v41_ckpt_roll() ? v41_ckpt_restore(m, &g_roll, ids, n_prompt) : 0;
+        reuse = idled ? idled : rolled ? rolled : v41_ckpt_restore(m, &g_ckpt, ids, n_prompt);
         if (reuse && v41_prefix_log())
             fprintf(stderr, "[PREFIX] restored %d of %d prompt tokens%s\n", reuse, n_prompt,
-                    rolled ? " (turn end)" : "");
+                    idled ? " (idle reply)" : rolled ? " (turn end)" : "");
     }
     int ckpt_at = 0;
     if (!reuse && getenv("COLI_PREFIX_LOG")) { g_v41_log_tok = tokenizer; kv_prefix_miss_log(&m->kvp, ids, n_prompt, v41_decode_one); }
@@ -6784,6 +6836,74 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
     return 1;
 }
 
+/* The idle prefill's poll: whatever waits on stdin is the next request or the end of the input. It stays unread
+ * for the serve loop, which is why this is not v41_prompt_poll. */
+static int v41_idle_poll(ColiPromptBreak *b) {
+    if (coli_serve_stdin_ready()) b->control = 1;
+    return b->control;
+}
+
+/* SUBMIT idle=1 (V41_IDLE_REPLY): the payload is the conversation up to the end of the reply just generated, as
+ * the next prompt will start. Restored at the longest checkpoint it starts with, its tail is prefilled and the
+ * state kept in g_idle. Only a text some checkpoint starts is read: a cold prompt in idle time would hold the
+ * RAM and the device of a long prefill for a request that may never come. Stopped between two layers by anything
+ * on stdin; the layers before the stop wrote into the live state, so it starts over as after a cancelled prompt
+ * and the next request restores what it would have restored without this. DONE when the text was read or needed
+ * no reading, ERROR CANCELLED when it was stopped; the gateway waits for neither. */
+static void v41_idle_prefill(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits,
+                             const char *snap) {
+    Cfg *c = &m->c;
+    double started = now_s();
+    int n = tok_encode(tokenizer, (const char *)cmd->payload, (int)cmd->payload_bytes, ids, c->max_positions + 1);
+    V41Ckpt *base = n <= c->max_positions ? v41_ckpt_longest(ids, n) : NULL;
+    const char *skip = NULL;
+    if (g_v41_park.on) skip = "a short request holds the state";
+    else if (n < v41_ckpt_min() || n > c->max_positions) skip = "outside what a checkpoint holds";
+    else if (g_idle.valid && g_idle.len == n && !memcmp(g_idle.ids, ids, (size_t)n * sizeof(int)))
+        skip = "already held";
+    else if (!base) skip = "no checkpoint starts this text";
+    else if (n - base->len > v41_idle_reply_max()) skip = "more rows than V41_IDLE_REPLY_MAX";
+    ColiPromptBreak brk = { .poll = v41_idle_poll, .id = cmd->id };
+    /* the first check is before the restore: a request that already waits finds the state as the turn left it */
+    if (!skip && !coli_prompt_poll(&brk)) {
+        /* what the turn's stat lines add up between two prints: the next turn's are its own */
+        double head0 = g_t_head, prof0[P_N];
+        uint64_t count0[5] = { g_lookahead_named, g_lookahead_routed, g_pf_issued, g_pf_used, g_pf_waited };
+        memcpy(prof0, g_prof, sizeof prof0);
+        /* a tail fed without its prefix restored would be kept as a state of the whole text */
+        int reuse = v41_ckpt_restore(m, base, ids, n);
+        if (!reuse) skip = "its checkpoint did not restore";
+        else {
+            g_coli_prompt_break = &brk;
+            forward_chunked(m, ids + reuse, n - reuse, logits);
+            g_coli_prompt_break = NULL;
+            if (brk.control) model_reset(m);
+            else {
+                v41_ckpt_store(m, &g_idle, ids, n);
+                v41_state_save(m, snap);
+            }
+        }
+        g_t_head = head0;
+        memcpy(g_prof, prof0, sizeof prof0);
+        g_lookahead_named = count0[0]; g_lookahead_routed = count0[1];
+        g_pf_issued = count0[2]; g_pf_used = count0[3]; g_pf_waited = count0[4];
+    }
+    if (skip) fprintf(stderr, "[v41] idle reply: not prefilled, %s (%d tokens)\n", skip, n);
+    else if (brk.control)
+        fprintf(stderr, "[v41] idle reply: cancelled by the next request after %.2fs (%d rows on %d restored)\n",
+                now_s() - started, n - base->len, base->len);
+    else
+        fprintf(stderr, "[v41] idle reply: prefilled %d rows on %d restored in %.2fs; the next prompt starts from %d "
+                        "tokens\n", n - base->len, base->len, now_s() - started, n);
+    fflush(stderr);
+    if (brk.control) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
+    else {
+        ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n, 0 };
+        coli_serve_write_done(stdout, cmd->id, &done);
+    }
+    fflush(stdout);
+}
+
 /* ---- several conversations at once (KV_SLOTS>1) ---------------------------------
  * The gateway's cache slots, each a conversation with a state of its own (V41Seq). A
  * SUBMIT on a free slot starts its request at once through v41_serve_start, on that
@@ -6888,6 +7008,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 coli_serve_command_dispose(&command);
             } else if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
                 coli_serve_command_dispose(&command);
+            } else if (command.idle) {   /* the checkpoints it needs are a lone conversation's (v41_prefix_cache) */
+                coli_serve_write_error(stdout, command.id, "IDLE_REPLY_OFF");
+                coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
                 coli_serve_command_dispose(&command);
@@ -6984,6 +7107,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             /* CANCEL and STOP for a turn that is not running: the protocol's NOT_FOUND */
             if (command.kind == COLI_SERVE_COMMAND_CANCEL)
                 coli_serve_write_error(stdout, command.id, "NOT_FOUND");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        if (command.idle) {
+            /* never a turn: without the switch the text is refused, not answered */
+            if (v41_idle_reply()) v41_idle_prefill(m, tokenizer, &command, ids, logits, snap);
+            else coli_serve_write_error(stdout, command.id, "IDLE_REPLY_OFF");
             coli_serve_command_dispose(&command);
             continue;
         }

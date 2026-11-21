@@ -101,6 +101,40 @@ static void test_submit_and_controls(void)
     fclose(input);
 }
 
+/* idle=1 belongs to the profile that allows it: beside the shared keys there, an unknown key everywhere else. */
+static void test_idle_key_is_the_profile_s(void)
+{
+    static const char frame[] = "SUBMIT req-9 0 2 1 0 1 idle=1\nab\n";
+    static const char with_pin[] = "SUBMIT req-9 0 2 1 0 1 pin=1 idle=1\nab\n";
+    static const char twice[] = "SUBMIT req-9 0 2 1 0 1 idle=1 idle=1\nab\n";
+    ColiServeWireProfile idle_profile = profile;
+    idle_profile.allow_idle = 1;
+    ColiServeCommand command;
+
+    FILE *input = bytes_input(frame, sizeof(frame) - 1);
+    assert(coli_serve_read_command(input, &idle_profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_SUBMIT && command.idle == 1 && command.pin == 0);
+    assert(command.payload_bytes == 2 && memcmp(command.payload, "ab", 2) == 0);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    input = bytes_input(with_pin, sizeof(with_pin) - 1);
+    assert(coli_serve_read_command(input, &idle_profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.idle == 1 && command.pin == 1);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    input = bytes_input(twice, sizeof(twice) - 1);
+    assert(coli_serve_read_command(input, &idle_profile, &command) == COLI_SERVE_READ_BAD_REQUEST);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    input = bytes_input(frame, sizeof(frame) - 1);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_BAD_REQUEST);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+}
+
 static void test_invalid_headers_and_bodies(void)
 {
     static const char *invalid[] = {
@@ -329,6 +363,7 @@ static void test_load_fail_kinds_and_line(void)
 int main(void)
 {
     test_submit_and_controls();
+    test_idle_key_is_the_profile_s();
     test_invalid_headers_and_bodies();
     test_writer_golden_bytes();
     test_ready_caps_golden_bytes();

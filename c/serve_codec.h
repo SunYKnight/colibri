@@ -54,6 +54,7 @@ typedef struct {
     int require_finite_sampling;
     int allow_extension_bytes;
     int allow_prefix_hint;
+    int allow_idle;   /* SUBMIT idle=1 is this engine's (ColiServeCommand.idle); 0 rejects the key as unknown */
 } ColiServeWireProfile;
 
 typedef struct {
@@ -74,6 +75,10 @@ typedef struct {
      * stesso namespace di decode_batch.h, non un secondo dialetto. */
     int logprobs;
     int pin;        /* SUBMIT pin=1, vedi decode_batch.h */
+    /* SUBMIT idle=1: a prompt to read while nothing else is asked, with no reply to generate; the engine drops it
+     * for the next command. One engine's key, so it is read here and not in coli_submit_ext, which every engine
+     * shares: an engine that took the key without acting on it would generate a reply nobody asked for. */
+    int idle;
     unsigned char *payload;
 } ColiServeCommand;
 
@@ -320,13 +325,16 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     if (positional < nfields) {
         char ext[128]; size_t used = 0; ext[0] = 0;
         for (int f = positional; f < nfields; f++) {
-            size_t need = strlen(fields[f]) + 1;
-            if (used + need + 1 >= sizeof ext) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }
-            ext[used++] = ' ';
-            memcpy(ext + used, fields[f], need);
-            used += need - 1;
+            if (profile->allow_idle && !command->idle && !strcmp(fields[f], "idle=1")) command->idle = 1;
+            else {
+                size_t need = strlen(fields[f]) + 1;
+                if (used + need + 1 >= sizeof ext) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }
+                ext[used++] = ' ';
+                memcpy(ext + used, fields[f], need);
+                used += need - 1;
+            }
         }
-        {
+        if (used) {
             ColiSubmit tmp;
             memset(&tmp, 0, sizeof tmp);
             if (!coli_submit_ext(ext, &tmp)) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }

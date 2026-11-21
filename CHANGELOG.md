@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_IDLE_REPLY=1` (default off) prefills the reply a chat turn
+  generated while the engine waits for the next request. A follow-up prompt is
+  the previous prompt, the reply as the client sends it back, and the new
+  message; restored at the previous prompt's end it read the reply again before
+  its own text. Now the gateway sends the conversation up to the end of the
+  reply, rendered as the next request will render it (`SUBMIT ... idle=1`, a
+  key only this engine's wire profile takes), and the engine restores the
+  longest checkpoint that text starts with, prefills the rest and keeps the
+  state in a third checkpoint beside the one at the prompt's end, which still
+  serves a client that sends the reply back in another form. It is a resumed
+  prefill, never the state the decode left. Anything arriving on stdin stops
+  it between two layers and the next request starts as without the switch.
+  `V41_STATE_FILE` carries the third checkpoint as format version 2, written
+  only while it holds a state. Tiny fixture, on the CPU and on the chain
+  (Lavapipe, Radeon RX 6900 XT): every turn's reply is a cold prefill's byte
+  for byte. Not measured on the real model yet.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
