@@ -3037,6 +3037,42 @@ v41_merge_gate() {
   echo "OK $tag: $sub submissions a step ($sub0 as three frames a layer), $marks marks, logits = the unmerged" \
     "chain's bit for bit"
 }
+# v41_switch_gate <tag> <"VAR=value ..."> <env...> -- <argv...>: v41_gate with switches of a decode step's
+# kernels set (COLI_VK_MHC_DEC and its like), its chain line counting the ops they moved (COUNT: the line's
+# words after the number that must be above 0), then the logits of the same run without them: bit for bit,
+# or with REL=<x> within x of the largest logit (a switch that sums in another order)
+v41_switch_gate() {
+  local tag=$1 sw=$2; shift 2
+  # shellcheck disable=SC2086
+  v41_gate "$tag" $sw "$@"
+  local n="" ops=""
+  if [ -n "${COUNT:-}" ]; then
+    n=$(sed -n "s/^\[VK\] deepseek_v41 chain: [0-9]* forwards, .* \([0-9][0-9]*\) $COUNT.*/\1/p" vk.log | tail -1)
+    [ "${n:-0}" -gt 0 ] || { grep -a '\[VK\] deepseek_v41 chain: [0-9]* forwards' vk.log; fail "$tag: no op took the switch ($COUNT)"; }
+    ops="$n $COUNT, "
+  fi
+  mv vk.f32 sw.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 \
+    ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+  local how="bit for bit"
+  if [ -n "${REL:-}" ]; then
+    how=$($PY - sw.f32 vk.f32 "$REL" <<'PY'
+import array, sys
+a = array.array("f", open(sys.argv[1], "rb").read()); b = array.array("f", open(sys.argv[2], "rb").read())
+d = max(abs(x - y) for x, y in zip(a, b)) if a and len(a) == len(b) else float("inf")
+m = max(abs(x) for x in b) if b else 0.0
+print(f"within {d / m if m else d:.2e} of the largest")
+sys.exit(0 if d <= float(sys.argv[3]) * m else 1)
+PY
+    ) || { echo "$how"; fail "$tag: the logits are further than $REL from the chain's without the switches"; }
+  else
+    cmp -s sw.f32 vk.f32 || fail "$tag: the logits differ from the chain's without the switches"
+  fi
+  rm -f sw.f32
+  echo "OK $tag: ${ops}logits = the chain's without the switches $how"
+}
 # v41_lw_gate <tag> <env...> -- <argv...>: v41_gate with a prompt of more chunks than one
 # run layer by layer (V41_CHAIN_LAYERWISE=1), its line saying so (unless a loss ends it);
 # LW_SAME=1: also the logits of the same run chunk by chunk, bit for bit. Only where the
@@ -3528,6 +3564,19 @@ family_deepseek_chain() {
     V41_CHAIN_MERGE=1 -- 8 dsv41_long/ref.json
   v41_gate "chain deepseek_v41 fp8 rows, four loads a lane" SNAP=dsv41_long COLI_VK_CHAIN_FP8_LOADS=4 \
     -- 8 dsv41_long/ref.json
+  # a decode step's hyper-connections on chain_mhcd.comp (COLI_VK_MHC_DEC: the Sinkhorn rounds in registers,
+  # collapse and norm one dispatch, the FFN's add in the write back), bit for bit: a prompt's rows, each of
+  # the three alone, the 3000-token context, a frame a layer with a verify's rows beside the steps
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd" "COLI_VK_MHC_DEC=7" \
+    SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  for b in 1 2 4; do
+    COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, COLI_VK_MHC_DEC=$b" \
+      "COLI_VK_MHC_DEC=$b" SNAP=dsv41_tiny -- 8 dsv41_tiny/ref.json
+  done
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, 3000-token context" \
+    "COLI_VK_MHC_DEC=7" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, a frame a layer, DSpark spec=5" \
+    "COLI_VK_MHC_DEC=7" SNAP=dsv41_tiny V41_CHAIN_MERGE=1 V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
   # a 200-row prompt past the tail (v41_prefill_tail): the chain's chunks before it stop at the
   # source layer, and every forward's logits are the bytes of the run with every row
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||

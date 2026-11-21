@@ -437,6 +437,15 @@ int vkc_mhc_ready(void);
 typedef struct { int S, H, D, iters, x_off, x_row, m_off, m_row, hp_off, hp_row, y_off, y_row, prm_off, n;
                  float eps, hc_eps, lim; } VkcMhc;
 int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p);
+/* A collapse and the RMSNorm of its output: y[s] = c[s] * r * w, c the VKC_MHC_COLLAPSE of p
+ * (its y_off and y_row place both c in col and the result in y), r = 1 / sqrt(mean(c[s]^2) +
+ * eps), w the D weights at w_off in prm. The two ops through col, or with COLI_VK_MHC_DEC's 2
+ * one dispatch that leaves col alone (D up to 6144): the same bits. */
+int vkc_mhc_norm(VkcBuf *x, VkcBuf *hp, VkcBuf *prm, VkcBuf *col, VkcBuf *y, const VkcMhc *p, int w_off, float eps);
+/* VKC_MHC_POST with the branch a + b (both [S][D] at m_off, m_row = D): the sum into `sum`
+ * and the write back from it, or with COLI_VK_MHC_DEC's 4 one dispatch that leaves `sum`
+ * alone: the same bits. */
+int vkc_mhc_post2(VkcBuf *x, VkcBuf *a, VkcBuf *b, VkcBuf *sum, VkcBuf *hp, VkcBuf *y, const VkcMhc *p);
 /* Inkling's ops, their pipelines made on first use (an engine checks *_ready at setup:
  * a build without the shader keeps every other op, and that engine's chain off).
  * chain_sconv.comp (mode 0: the depthwise causal short convolution, residual inside, in
@@ -977,6 +986,7 @@ typedef struct {
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
+    unsigned long long mhc_dec;        /* hyper-connection ops through chain_mhcd.comp (COLI_VK_MHC_DEC) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
     unsigned long long marks;          /* points the host waited for inside a frame (vkc_mark) */
     unsigned long long mark_misses;    /* of them, those whose event showed only with the frame's end */

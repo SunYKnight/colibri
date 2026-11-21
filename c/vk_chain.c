@@ -159,6 +159,7 @@ typedef struct {
     VkPipeline adg[VKC_ADG_MAX]; int adg_hd[VKC_ADG_MAX], adg_gq[VKC_ADG_MAX], adg_kv[VKC_ADG_MAX], nadg;   /* its grouped mode's */
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
+    VkShaderModule mod_mhcd; VkPipeline mhcd; int mhcd_tried;   /* chain_mhcd.comp (COLI_VK_MHC_DEC), made on first use */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
@@ -2519,6 +2520,35 @@ int vkc_kda_rec_flags(int KD, VkcBuf *m, VkcBuf *f, VkcBuf *b, VkcBuf *g, VkcBuf
 
 /* ---- manifold-constrained hyper-connections (chain_mhc.comp) ------------------------ */
 int vkc_mhc_ready(void) { return vkc_ready() && KC.mpipe[PM_MHC]; }
+/* COLI_VK_MHC_DEC (off unless set; a sum of 1, 2 and 4, 7 for all three): chain_mhcd.comp's
+ * forms of the hyper-connection ops. Each does chain_mhc.comp's operations in the same order
+ * on every value, so the bits are the same (tests/test_vk_chain compares them, the tiny
+ * models' logits too); without the shader the ops stay as they are.
+ *   1  the split's Sinkhorn rounds on a thread's own values, hp[] written once at the end
+ *      (four streams: DeepSeek V4.1's and GLM-5.3's; other counts keep chain_mhc.comp).
+ *      chain_mhc.comp runs them on hp[] in its buffer, a store and a load again per value
+ *      and round, each load waiting for the store before it.
+ *   2  a collapse and the RMSNorm of its output in one dispatch (vkc_mhc_norm), nothing
+ *      stored in between: a site's entry and the lookahead's.
+ *   4  the write back with the branch the sum of two buffers (vkc_mhc_post2) instead of an
+ *      add into the branch first: the FFN's routed sum and shared expert.
+ * A Radeon RX 6900 XT, DeepSeek V4.1 Flash's decode shapes (4 streams of 5120, 20 rounds),
+ * the kernels alone in a frame, each waiting for the one before (tests/test_vk_chain,
+ * COLI_VK_CHAIN_BENCH=dsdec; the card shared with another process): the split 164 us a row
+ * -> 6.4 to 9.3 (the rounds themselves about 1), collapse and norm 13.6 -> 7.9 to 12, add
+ * and write back 3.9 -> 2.5 to 3.8; a layer's eight mHC dispatches and three site norms
+ * 357 us -> 35 to 44. */
+static VkShaderModule opt_module(const char *file);
+static int mhcd_on(int bit) {
+    const char *e = getenv("COLI_VK_MHC_DEC");
+    if (!e || !(atoi(e) & bit)) return 0;
+    if (!KC.mhcd && !KC.mhcd_tried) {
+        KC.mhcd_tried = 1;
+        if ((KC.mod_mhcd = opt_module("chain_mhcd.spv"))) KC.mhcd = make_pipe(KC.mod_mhcd, NULL);
+    }
+    return KC.mhcd != VK_NULL_HANDLE;
+}
+typedef struct { int mode; VkcMhc b; int b_off, b_row, w_off; float neps, post; } MhcdPC;
 int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p) {
     KC.kind = PK_MHC;
     if (!KC.mpipe[PM_MHC] || mode < 0 || mode > 4 || p->S < 0 || (mode != 4 && (p->H < 1 || p->H > 8 || p->D < 1))) return 0;
@@ -2526,9 +2556,42 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
     struct { int mode; VkcMhc b; } pc = {mode, *p};
     VkcBind bd[5] = {B(x, 0), B(m, 0), B(hp, mode == 0), B(prm, 0), B(y, mode != 0)};
     uint64_t n = mode == 4 ? (uint64_t)p->n : mode == 2 ? (uint64_t)p->S * p->H * p->D : (uint64_t)p->S * p->D;
+    if (mode == 0 && p->S > 0 && p->H == 4 && mhcd_on(1)) {
+        MhcdPC dc = {0, *p, 0, 0, 0, 0.f, 0.f};
+        int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
     if (mode == 0) return p->S == 0 || record(KC.mpipe[PM_MHC], bd, 5, &pc, sizeof pc, (uint32_t)p->S, 1, 1);
     uint32_t gx, gy; grid((n + 255) / 256, &gx, &gy);
     return n == 0 || record(KC.mpipe[PM_MHC], bd, 5, &pc, sizeof pc, gx, gy, 1);
+}
+int vkc_mhc_norm(VkcBuf *x, VkcBuf *hp, VkcBuf *prm, VkcBuf *col, VkcBuf *y, const VkcMhc *p, int w_off, float eps) {
+    if (p->S > 0 && p->H >= 1 && p->H <= 8 && p->D >= 1 && p->D <= 256 * 24 && KC.mpipe[PM_MHC] && mhcd_on(2)) {
+        KC.kind = PK_MHC;
+        MhcdPC dc = {1, *p, 0, 0, w_off, eps, 1.f};
+        VkcBind bd[5] = {B(x, 0), B(NULL, 0), B(hp, 0), B(prm, 0), B(y, 1)};
+        int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
+    VkcNorm np = {p->S, p->D, 1, p->y_off, p->y_row, p->D, p->y_off, p->y_row, p->D, w_off, 0, 0, eps, 1.f};
+    return vkc_mhc(VKC_MHC_COLLAPSE, x, NULL, hp, NULL, col, p) && vkc_norm(col, prm, y, &np);
+}
+int vkc_mhc_post2(VkcBuf *x, VkcBuf *a, VkcBuf *b, VkcBuf *sum, VkcBuf *hp, VkcBuf *y, const VkcMhc *p) {
+    if (p->S < 0 || p->H < 1 || p->H > 8 || p->D < 1 || p->m_row != p->D) return 0;
+    uint64_t n = (uint64_t)p->S * p->H * p->D;
+    if (n > 0 && KC.mpipe[PM_MHC] && mhcd_on(4)) {
+        KC.kind = PK_MHC;
+        MhcdPC dc = {2, *p, p->m_off, p->m_row, 0, 0.f, 0.f};
+        VkcBind bd[6] = {B(x, 0), B(a, 0), B(hp, 0), B(NULL, 0), B(y, 1), B(b, 0)};
+        uint32_t gx, gy; grid((n + 255) / 256, &gx, &gy);
+        int ok = record(KC.mhcd, bd, 6, &dc, sizeof dc, gx, gy, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
+    VkcEw add = {VKC_EW_ADD, p->S * p->D, p->D, 1, 0, 1, p->m_off, p->m_off, p->m_off, 0, 0, 1.f};
+    return vkc_ew(sum, a, b, NULL, NULL, &add) && vkc_mhc(VKC_MHC_POST, x, sum, hp, NULL, y, p);
 }
 
 /* ---- attention residuals and SiTU-GLU (chain_ares.comp) ---------------------------- */
@@ -3774,6 +3837,8 @@ void vkc_shutdown(void) {
     if (KC.adec) vkDestroyPipeline(KC.dev, KC.adec, NULL);
     if (KC.mdec) vkDestroyPipeline(KC.dev, KC.mdec, NULL);
     if (KC.mod_mdec) vkDestroyShaderModule(KC.dev, KC.mod_mdec, NULL);
+    if (KC.mhcd) vkDestroyPipeline(KC.dev, KC.mhcd, NULL);
+    if (KC.mod_mhcd) vkDestroyShaderModule(KC.dev, KC.mod_mhcd, NULL);
     if (KC.mod_adec) vkDestroyShaderModule(KC.dev, KC.mod_adec, NULL);
     if (KC.hgemv4) vkDestroyPipeline(KC.dev, KC.hgemv4, NULL);
     if (KC.mod_gemv4) vkDestroyShaderModule(KC.dev, KC.mod_gemv4, NULL);

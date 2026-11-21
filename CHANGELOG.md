@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- vulkan: `COLI_VK_MHC_DEC` (off by default; a sum of 1, 2 and 4, `7` for all)
+  runs the hyper-connection ops of a decode step on `chain_mhcd.comp`. 1: the
+  split's Sinkhorn rounds on a thread's own values (four streams) where
+  `chain_mhc.comp` runs them on `hp[]` in its buffer, every value stored and
+  loaded again each round. 2: a collapse and the RMSNorm of its output as one
+  dispatch (`vkc_mhc_norm`: a site's entry, the lookahead's). 4: the write back
+  with the branch the sum of two buffers (`vkc_mhc_post2`: the FFN's routed sum
+  and shared expert) instead of an add first. The same operations in the same
+  order on every value: `tests/test_vk_chain` compares the bits with
+  `chain_mhc.comp`'s, `tests/vulkan_engines.sh deepseek-chain` the tiny models'
+  logits (RADV and Lavapipe). A Radeon RX 6900 XT, DeepSeek V4.1 Flash's shapes
+  (4 streams of 5120, 20 rounds), the kernels alone: the split 164 us a row ->
+  6.4 to 9.3, collapse and norm 13.6 -> 7.9 to 12, a layer's eight mHC
+  dispatches and three site norms 357 us -> 35 to 44 (14.3 -> 1.4 to 1.8 ms a
+  token of 40 layers). Not measured on the model yet.
+- tests: `COLI_VK_CHAIN_BENCH=dsdec` (`tests/test_vk_chain`) times a DeepSeek
+  V4.1 Flash decode step's ops that are not plain GEMVs at the model's shapes,
+  40 a frame as a token's layers record them, every layer with kv rows of its
+  own and 16 `wo_a` matrices in turn: us an op from the frame's timestamps and
+  ms a token.
 - deepseek_v41: `V41_CHAIN_MERGE=1` (off by default, not measured on the model
   yet) runs a decode step's layer on the Vulkan chain as one submission instead
   of three

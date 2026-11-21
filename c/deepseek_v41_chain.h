@@ -1125,14 +1125,15 @@ static int v41c_pre(V41Chain *ch, Model *m, ColiVkTensor *fn, size_t hco, VkcBuf
     VkcMhc sp = {n, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, (int)hco, 0, c->norm_eps, c->hc_eps, 0.f};
     VkcMhc co = sp;
     return vkc_matmul(fn, ch->xs, 0, ch->mix, 0, n) && vkc_mhc(VKC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp) &&
-           vkc_mhc(VKC_MHC_COLLAPSE, ch->xs, NULL, prev, NULL, ch->col, &co) &&
-           v41c_norm(ch, ch->col, 0, D, lno, ch->nrm, 0, D, n, D, c->norm_eps);
+           vkc_mhc_norm(ch->xs, prev, ch->prm, ch->col, ch->nrm, &co, (int)lno, c->norm_eps);
 }
-/* mHC's exit: xn = comb(xs) + post * br, then the two swap */
-static int v41c_post(V41Chain *ch, Model *m, VkcBuf *hp, int n) {
+/* mHC's exit: xn = comb(xs) + post * br, then the two swap. ffn: the branch is the routed sum
+ * from the host plus the shared expert (vkc_mhc_post2: through br, or added in the write back) */
+static int v41c_post(V41Chain *ch, Model *m, VkcBuf *hp, int n, int ffn) {
     Cfg *c = &m->c; int H = c->hc_mult, D = c->dim, HD = H * D, hr = 2 * H + H * H;
     VkcMhc po = {n, H, D, c->hc_iters, 0, HD, 0, D, 0, hr, 0, HD, 0, 0, c->norm_eps, c->hc_eps, 0.f};
-    if (!vkc_mhc(VKC_MHC_POST, ch->xs, ch->br, hp, NULL, ch->xn, &po)) return 0;
+    if (!(ffn ? vkc_mhc_post2(ch->xs, ch->routed, ch->ds, ch->br, hp, ch->xn, &po)
+              : vkc_mhc(VKC_MHC_POST, ch->xs, ch->br, hp, NULL, ch->xn, &po))) return 0;
     VkcBuf *t = ch->xs; ch->xs = ch->xn; ch->xn = t;
     return 1;
 }
@@ -1159,8 +1160,7 @@ static int v41c_look(V41Chain *ch, Model *m, int i, int merge, unsigned long lon
     if (!g || !v41c_res(&ch->lac, D, VKC_DEV) || !v41c_res(&ch->lan, D, VKC_DEV) ||
         !v41c_res(&ch->lsc, c->n_routed, VKC_DOWN)) return 0;
     VkcMhc co = {1, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, 0, 0, c->norm_eps, c->hc_eps, 0.f};
-    if (!vkc_mhc(VKC_MHC_COLLAPSE, ch->xs, NULL, ch->hpa, NULL, ch->lac, &co) ||
-        !v41c_norm(ch, ch->lac, 0, D, ch->o_fn[i], ch->lan, 0, D, 1, D, c->norm_eps) ||
+    if (!vkc_mhc_norm(ch->xs, ch->hpa, ch->prm, ch->lac, ch->lan, &co, (int)ch->o_fn[i], c->norm_eps) ||
         !vkc_matmul(g, ch->lan, 0, ch->lsc, 0, 1)) return -1;
     if (merge && (*serial = vkc_mark())) return 2;
     if (!vkc_submit(0)) return -1;
@@ -1420,11 +1420,7 @@ static int v41c_sync(V41Chain *ch, Model *m, int start, const int *need) {
 }
 /* The FFN branch of the layer before (the routed sum from the host plus the shared expert)
  * into the streams: mHC post with the FFN site's mix */
-static int v41c_ffn_post(V41Chain *ch, Model *m, int nr) {
-    int D = m->c.dim;
-    VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr);
-}
+static int v41c_ffn_post(V41Chain *ch, Model *m, int nr) { return v41c_post(ch, m, ch->hpf, nr, 1); }
 /* Layer i's lead-in for the chunk f->pb, f->nr rows: on an engram layer the engram, on a
  * DSpark target layer the streams' mean */
 static int v41c_lead(V41Chain *ch, Model *m, int i, const V41Fwd *f, float *er) {
@@ -1448,7 +1444,7 @@ static int v41c_layer(V41Chain *ch, Model *m, int i, const V41Fwd *f, ColiVkTens
     int nr = f->nr, D = c->dim;
     int ok = v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr);
     if (ok && look && i < V41_MAX_LAYERS) { *lk = v41c_look(ch, m, i, f->merge, ls); ok = *lk >= 0; }   /* A1a */
-    return ok && v41c_attention(ch, m, i, f) && v41c_post(ch, m, ch->hpa, nr) &&
+    return ok && v41c_attention(ch, m, i, f) && v41c_post(ch, m, ch->hpa, nr, 0) &&
            v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
            vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
            (!cand || i != c->candidate_source || vkc_copy(ch->cmd, 0, ch->blist, 0, (size_t)nr * c->candidate_topk_blocks));
@@ -2176,9 +2172,10 @@ static void v41c_report(void) {
                         "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
                         "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm), "
                         "%llu indexer scores spread over the keys (chain_dsv4 mode 10), %llu fp8 GEMVs (chain_gemv, "
-                        "chain_hgemv mode 2)\n",
+                        "chain_hgemv mode 2); %llu mHC ops on chain_mhcd (COLI_VK_MHC_DEC)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs,
+                st.mhc_dec);
         if (!d && (g_v41c_heads || g_v41c_head_parks))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
                             "for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch), g_v41c_heads,
