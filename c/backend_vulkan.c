@@ -282,7 +282,24 @@ struct ColiVkTensor {
     size_t wcap, scap;     /* the bytes its two ranges hold (tensor_alloc_pad: room for a bigger format) */
     size_t acct;           /* what tensor_alloc added to the pool's counters, taken back at the release */
     uint8_t wide;          /* a scale times the format's largest code passes f16 (scales_wide): off the cooperative-matrix GEMMs, which hold the weights in f16 */
+    /* A raw slot's tensor (coli_vk_raw_tensor): its rows are wbytes of the arena's buffer from woff on, as a
+     * file holds them, and its scales the file's ue8m0 bytes at e8_at until the next batch that names it has
+     * expanded them into sbuf (e8_pend). raw 2 is the arena itself, which owns the buffer and its memory. */
+    uint8_t raw, e8_pend;
+    VkDeviceSize woff, e8_at;
+    VkDescriptorSet e8_set;
 };
+/* The raw slots' arena (coli_vk_raw_open): one allocation of the device's memory, exportable as a dma-buf,
+ * that the tier's streaming slots share. A file's bytes land in it unchanged, at the positions a direct read
+ * gives them (a multiple of 4096 in the arena for a multiple of 4096 in the file), so a matrix's rows start
+ * wherever its file offset puts them: the sets bind a window from there. */
+static struct {
+    ColiVkTensor *own;        /* owns the buffer and the memory; freed like a tensor, after work in flight */
+    uint8_t *map;
+    size_t bytes;
+    VkDescriptorPool sets;    /* the slots' expansion sets (xb_e8_record), made again with every arena */
+    int live;                 /* raw tensors not yet released: the sets' pool stays while one is */
+} g_raw;
 
 /* ---- memory placement without Resizable BAR (docs/vulkan.md) ------------------------
  * Resident data (the weights, the expert tier, the MLA KV mirror) is written by the host
@@ -419,6 +436,7 @@ static struct {
     int pin_sg;            /* the subgroup size the chain pins its pipelines to (vk_pin_sg); 0 = none */
     int has_bda;           /* bufferDeviceAddress on: the grouped GEMM (with the matrix units) and the chain's
                             * routed experts (chain_moe.comp) read the tier's weights by address */
+    int has_dmabuf;        /* device memory exports as a dma-buf (the raw slots' arena, COLI_VK_VRAMIO) */
     /* fused dual gate+up+silu pipeline (6 bindings): x, Wg, gscale, Wu, uscale, hidden */
     VkShaderModule shader_gu; VkDescriptorSetLayout dsl_gu; VkPipelineLayout plyt_gu;
     VkPipeline pipe_gu; VkDescriptorPool dpool_gu; VkDescriptorSet dset_gu;
@@ -1223,7 +1241,7 @@ int coli_vk_init(const char *spv_path) {
      * memory_priority ranks allocations for the kernel's eviction order,
      * memory_budget exposes how much VRAM a new allocation can still take. */
     const char *dext[6]; uint32_t ndext = 0;
-    int has_cm = 0, has_ssc = 0;
+    int has_cm = 0, has_ssc = 0, has_memfd = 0, has_dmabuf = 0;
     {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(G.phys, NULL, &ne, NULL);
@@ -1243,6 +1261,8 @@ int coli_vk_init(const char *spv_path) {
 #ifdef VK_EXT_external_memory_host
                 if (!strcmp(ep[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) G.has_hostmem = 1;
 #endif
+                if (!strcmp(ep[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) has_memfd = 1;
+                if (!strcmp(ep[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) has_dmabuf = 1;
 #ifdef VK_KHR_cooperative_matrix
                 if (!strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm = 1;
 #endif
@@ -1397,6 +1417,14 @@ int coli_vk_init(const char *spv_path) {
      * (COLI_VK_TEST_HOSTMEM), see docs/vulkan.md on integrated GPUs */
     if (G.has_hostmem) dext[ndext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
 #endif
+    {   /* Only a run that asked for raw slots (COLI_VK_VRAMIO, vk_tier.c) creates its device with the export. */
+        const char *ve = getenv("COLI_VK_VRAMIO");
+        G.has_dmabuf = has_memfd && has_dmabuf && ve && *ve && *ve != '0';
+        if (G.has_dmabuf) {
+            dext[ndext++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+            dext[ndext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+        }
+    }
     di.enabledExtensionCount = ndext; di.ppEnabledExtensionNames = ndext ? dext : NULL;
     G.prio = 0.75f;                              /* default class: dense/resident weights */
 #ifdef VK_KHR_cooperative_matrix
@@ -3963,6 +3991,26 @@ int coli_vk_attention_absorb_project(ColiVkTensor **kvb, const void *w, const fl
  * reclaim the host struct and counters only. */
 static void tensor_release(ColiVkTensor *t) {
     VkWPool *P = t->pool;
+    if (t->raw == 2) {   /* the raw slots' arena: its buffer and memory; its slots went before it */
+        if (G.ready) {
+            vkDestroyBuffer(G.dev, t->wbuf, NULL);
+            vkUnmapMemory(G.dev, t->imp);
+            vk_mem_free(G.dev, t->imp, NULL);
+        }
+        free(t);
+        return;
+    }
+    if (t->raw) {   /* a raw slot's tensor: the rows are the arena's, the scales' range its own */
+        if (G.ready) {
+            vkDestroyBuffer(G.dev, t->sbuf, NULL);
+            pool_free_range(P, t->sr);
+        }
+        __atomic_sub_fetch(&P->bytes, t->acct, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&P->tensors, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&g_raw.live, 1, __ATOMIC_RELAXED);
+        free(t);
+        return;
+    }
     if (t->imp) {   /* rows imported in place: their memory object, the scales' range */
         pthread_mutex_lock(&g_imports_mx);
         for (ColiVkTensor **pp = &g_imports; *pp; pp = &(*pp)->imp_next) if (*pp == t) { *pp = t->imp_next; break; }
@@ -4256,6 +4304,9 @@ typedef struct XbCtx {
      * row weights in the x buffer after each expert's rows (xb_v4_init) */
     VkShaderModule sh_v4; VkDescriptorSetLayout dsl_v4; VkPipelineLayout pl_v4; VkPipeline p_v4;
     VkDescriptorPool v4_pool; VkDescriptorSet v4_set;
+    /* raw slots (coli_vk_raw_*): e8m0_expand.spv turns a slot's ue8m0 scale bytes into the f32 scales the
+     * format's kernels read (xb_e8_init); the slots' sets come from g_raw.sets */
+    VkShaderModule sh_e8; VkDescriptorSetLayout dsl_e8; VkPipelineLayout pl_e8; VkPipeline p_e8;
     /* sub-batches (coli_vk_xb_sub_*, the tier's big prefill steps): two halves of the
      * scratch, each with its own command buffer, fence and timestamps, up to two in flight */
     /* cp: copies recorded at the head of a half's next submit (coli_vk_xb_sub_copy: the host
@@ -4311,6 +4362,7 @@ static XbCtx g_xb[2];
 static int xb_dev_ready(const XbCtx *X) { return X->d ? G2.ready : G.ready; }
 static int dev_pin_sg(VkDevice dev) { return dev == G.dev ? G.pin_sg : dev == G2.dev ? G2.pin_sg : 0; }
 struct PCV4 { int rows, n; };
+struct PCE8 { uint32_t at, n, row; };   /* e8m0_expand.comp: first byte, count, invocations a grid row */
 struct PCGRP { int I, O; float limit; int ibase; int kgat; int rpw; int act; float a, b; };   /* qmatmul_grp.comp, qmatmul_grp_gemv.comp (rpw, act, a, b) */
 #define XB_GV_RPW 64   /* outputs per grouped-GEMV workgroup */
 #define XB_GRP_TT 4   /* 16-row tiles of an expert per workgroup: 64 rows (2, 4 or 8) */
@@ -4332,22 +4384,26 @@ static int xb_buf(XbCtx *X, XbBuf *b, size_t region, uint32_t memtype, int map) 
     return 1;
 }
 
+/* A tensor's rows as a set binds them: its whole buffer, or a raw slot's window of the arena. */
+static VkDescriptorBufferInfo rows_of(const ColiVkTensor *t) {
+    return (VkDescriptorBufferInfo){t->wbuf, t->woff, t->raw ? (VkDeviceSize)t->wbytes : VK_WHOLE_SIZE};
+}
 /* An expert's four sets: gate+up GEMV (x, Wg, sg, Wu, su, h), down (h, Wd, sd, y), and
  * the GEMM route's gate (x, Wg, sg, g) and up (x, Wu, su, u). Dynamic windows are the
  * buffers' regions; the offsets come at bind time. */
 static void xb_write_sets(ColiVkExpert *e) {
     XbCtx *X = e->X;
     VkDescriptorBufferInfo gu[6] = {
-        {X->x.buf, 0, X->x.region}, {e->g->wbuf, 0, VK_WHOLE_SIZE}, {sbuf_of(e->g), 0, VK_WHOLE_SIZE},
-        {e->u->wbuf, 0, VK_WHOLE_SIZE}, {sbuf_of(e->u), 0, VK_WHOLE_SIZE}, {X->h.buf, 0, X->h.region}};
+        {X->x.buf, 0, X->x.region}, rows_of(e->g), {sbuf_of(e->g), 0, VK_WHOLE_SIZE},
+        rows_of(e->u), {sbuf_of(e->u), 0, VK_WHOLE_SIZE}, {X->h.buf, 0, X->h.region}};
     VkDescriptorBufferInfo dn[4] = {
-        {X->h.buf, 0, X->h.region}, {e->d->wbuf, 0, VK_WHOLE_SIZE}, {sbuf_of(e->d), 0, VK_WHOLE_SIZE},
+        {X->h.buf, 0, X->h.region}, rows_of(e->d), {sbuf_of(e->d), 0, VK_WHOLE_SIZE},
         {X->y.buf, 0, X->y.region}};
     VkDescriptorBufferInfo mg[4] = {
-        {X->x.buf, 0, X->x.region}, {e->g->wbuf, 0, VK_WHOLE_SIZE}, {sbuf_of(e->g), 0, VK_WHOLE_SIZE},
+        {X->x.buf, 0, X->x.region}, rows_of(e->g), {sbuf_of(e->g), 0, VK_WHOLE_SIZE},
         {X->g.buf, 0, X->g.region}};
     VkDescriptorBufferInfo mu[4] = {
-        {X->x.buf, 0, X->x.region}, {e->u->wbuf, 0, VK_WHOLE_SIZE}, {sbuf_of(e->u), 0, VK_WHOLE_SIZE},
+        {X->x.buf, 0, X->x.region}, rows_of(e->u), {sbuf_of(e->u), 0, VK_WHOLE_SIZE},
         {X->u.buf, 0, X->u.region}};
     VkWriteDescriptorSet w[18]; int n = 0;
     struct { VkDescriptorSet set; VkDescriptorBufferInfo *bi; int nb, d0, d1; } sets[4] = {
@@ -4555,6 +4611,44 @@ static int xb_v4_init(XbCtx *X) {
     VKCHECK(vkAllocateDescriptorSets(X->dev, &da, &X->v4_set), "xb v4 set");
     if (X->h.buf && X->x.buf) xb_write_v4_set(X);
     return 1;
+}
+
+/* The raw slots' scale expansion (e8m0_expand.spv), made with the first arena; 0 when its shader is missing. */
+static int xb_e8_init(XbCtx *X) {
+    int ok = X->p_e8 != VK_NULL_HANDLE;
+    if (!ok) {
+        char path[1100];
+        derive_dir_file(X->spv, "e8m0_expand.spv", path, sizeof path);
+        ok = (X->sh_e8 || (X->sh_e8 = load_spv(X->dev, path))) &&
+             (X->pl_e8 || xb_layout(X, 2, 0u, sizeof(struct PCE8), &X->dsl_e8, &X->pl_e8)) &&
+             xb_pipeline(X, X->sh_e8, X->pl_e8, NULL, &X->p_e8);
+    }
+    return ok;
+}
+static void xb_barrier(VkCommandBuffer c);
+/* The scales of the batch's raw tensors that are still the file's bytes, expanded ahead of its kernels: once
+ * for a slot's fill, in the first batch that names the slot. A later batch may read the slot while that one
+ * is still in flight (an expert in parts, the other half's sub-batch): the barrier at its head puts its
+ * kernels behind every expansion submitted before it on this queue. */
+static void xb_e8_record(XbCtx *X, VkCommandBuffer cmd, ColiVkExpert *const *ex, int count) {
+    int n = 0, raw = 0;
+    for (int c = 0; c < count; c++) {
+        ColiVkTensor *t[3] = {ex[c]->g, ex[c]->u, ex[c]->d};
+        for (int k = 0; k < 3; k++) {
+            raw |= t[k]->raw;
+            if (t[k]->e8_pend) {
+                const uint32_t ns = (uint32_t)scale_floats(t[k]->fmt, t[k]->I, t[k]->O, t[k]->gs);
+                const uint32_t groups = (ns + 255) / 256, gx = groups < 65535 ? groups : 65535;
+                struct PCE8 pc = {(uint32_t)t[k]->e8_at, ns, gx * 256};
+                if (!n++) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->p_e8);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->pl_e8, 0, 1, &t[k]->e8_set, 0, NULL);
+                vkCmdPushConstants(cmd, X->pl_e8, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+                vkCmdDispatch(cmd, gx, (groups + gx - 1) / gx, 1);
+                t[k]->e8_pend = 0;
+            }
+        }
+    }
+    if (raw) xb_barrier(cmd);
 }
 
 /* The device a context runs on, read at its first init: the primary device's tier
@@ -5194,7 +5288,7 @@ int coli_vk_tensor_xb_entry(const ColiVkTensor *g, const ColiVkTensor *u, const 
             (bd_fmt(t[k]->fmt) && (t[k]->fmt >= 200 || t[k]->I % 32))) return 0;
     memset(o, 0, COLI_VK_XB_ENTRY * sizeof *o);
     for (int k = 0; k < 3; k++) {
-        uint64_t w = vk_addr(t[k]->wbuf), s = t[k]->sbuf ? vk_addr(t[k]->sbuf) : w;
+        uint64_t w = vk_addr(t[k]->wbuf) + t[k]->woff, s = t[k]->sbuf ? vk_addr(t[k]->sbuf) : w;
         o[4 * k] = (uint32_t)w; o[4 * k + 1] = (uint32_t)(w >> 32);
         o[4 * k + 2] = (uint32_t)s; o[4 * k + 3] = (uint32_t)(s >> 32);
     }
@@ -5283,7 +5377,8 @@ static int xb_grp_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
         int n = 0, O = v ? I : D, bo = bov[v];
         for (int c = 0; c < count; c++) {
             const ColiVkTensor *a = v ? ex[c]->g : ex[c]->d, *b = v ? ex[c]->u : NULL;
-            uint64_t ad[4] = {vk_addr(a->wbuf), vk_addr(a->sbuf), b ? vk_addr(b->wbuf) : 0, b ? vk_addr(b->sbuf) : 0};
+            uint64_t ad[4] = {vk_addr(a->wbuf) + a->woff, vk_addr(a->sbuf), b ? vk_addr(b->wbuf) + b->woff : 0,
+                              b ? vk_addr(b->sbuf) : 0};
             memset(et, 0, sizeof et);
             for (int k = 0; k < 4; k++) { et[2 * k] = (uint32_t)ad[k]; et[2 * k + 1] = (uint32_t)(ad[k] >> 32); }
             et[8] = (uint32_t)rows[c]; et[9] = (uint32_t)((off[3 * c] - x0) / dr);
@@ -5356,6 +5451,7 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
         X->sub_copies += (unsigned long long)b->ncp;
         b->ncp = 0;
     }
+    xb_e8_record(X, cmd, ex, count);
     /* the route of each expert: its GEMM slot, or -1 for the GEMVs */
     int *route = malloc((size_t)count * sizeof(int));
     if (!route) { vkEndCommandBuffer(cmd); return 0; }
@@ -5954,6 +6050,11 @@ static void xb_shutdown(XbCtx *X) {
     if (X->pl_v4) vkDestroyPipelineLayout(X->dev, X->pl_v4, NULL);
     if (X->dsl_v4) vkDestroyDescriptorSetLayout(X->dev, X->dsl_v4, NULL);
     if (X->v4_pool) vkDestroyDescriptorPool(X->dev, X->v4_pool, NULL);
+    if (X->p_e8) vkDestroyPipeline(X->dev, X->p_e8, NULL);
+    if (X->sh_e8) vkDestroyShaderModule(X->dev, X->sh_e8, NULL);
+    if (X->pl_e8) vkDestroyPipelineLayout(X->dev, X->pl_e8, NULL);
+    if (X->dsl_e8) vkDestroyDescriptorSetLayout(X->dev, X->dsl_e8, NULL);
+    if (!X->d && g_raw.sets) { vkDestroyDescriptorPool(X->dev, g_raw.sets, NULL); g_raw.sets = VK_NULL_HANDLE; }
     if (X->qpool) vkDestroyQueryPool(X->dev, X->qpool, NULL);
     if (X->fence) vkDestroyFence(X->dev, X->fence, NULL);
     if (X->cpool) vkDestroyCommandPool(X->dev, X->cpool, NULL);
@@ -6084,7 +6185,7 @@ static int copy_as_prep(ColiVkTensor *const *dst, ColiVkTensor *const *src, int 
     if (!G.ready || n < 1) return 0;
     for (int k = 0; k < n; k++) {
         ColiVkTensor *t = dst[k]; const ColiVkTensor *f = src[k];
-        if (!t || !f || t->pool != &g_tpool || f->pool != &g_hpool || !f->wmap || !f->smap) return 0;
+        if (!t || !f || t->raw || t->pool != &g_tpool || f->pool != &g_hpool || !f->wmap || !f->smap) return 0;
         if (t->fmt != f->fmt || t->I != f->I || t->O != f->O || t->gs != f->gs) {
             size_t sb = scale_floats(f->fmt, f->I, f->O, f->gs) * sizeof(float);
             if (bd_fmt(f->fmt) != bd_fmt(t->fmt) || f->wbytes > t->wcap || sb > t->scap) return 0;   /* its sets name the table or its scales */
@@ -6127,7 +6228,7 @@ void coli_vk_xb_sub_copy_drop(void) { g_xb[0].sub[0].ncp = g_xb[0].sub[1].ncp = 
  * allocation, and the caller writes the rows only), staged uploads a fresh zeroed host
  * image that coli_vk_tensor_commit copies over and frees. Not while a batch reads it. */
 int coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **scales) {
-    if (!G.ready || !t || t->pool != &g_tpool) return 0;
+    if (!G.ready || !t || t->pool != &g_tpool || t->raw) return 0;
     if (g_up[t->dev].on) {
         size_t sb = scale_floats(t->fmt, t->I, t->O, t->gs) * sizeof(float);
         up_img_free(t->img, t->img_al);
@@ -6145,7 +6246,7 @@ int coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float
  * room), the rows zeroed past their bytes. 0 = no room or no memory. */
 int coli_vk_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs,
                              uint8_t **rows, size_t *stride, float **scales) {
-    if (!G.ready || !t || t->pool != &g_tpool) return 0;
+    if (!G.ready || !t || t->pool != &g_tpool || t->raw) return 0;
     if (fmt == 4 || fmt == 7 || fmt == 12 || fmt == 13) { if (gs < 1) return 0; } else gs = 0;
     if (t->fmt != fmt || t->I != I || t->O != O || t->gs != gs) {
         if (!fmt_uploadable(fmt, gs) || bd_fmt(fmt) != bd_fmt(t->fmt)) return 0;   /* its sets name the table or its scales */
@@ -6155,6 +6256,134 @@ int coli_vk_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs,
         if (!g_up[t->dev].on && t->wmap) memset(t->wmap, 0, wb);   /* staged: refill's image is zeroed */
     }
     return coli_vk_tensor_refill(t, rows, stride, scales);
+}
+
+/* ---- raw expert slots (vk_tier.c's streaming under COLI_VK_VRAMIO) ---------------------------------------
+ * The arena is one dedicated, exportable allocation in the type the CPU can also write: a kernel reader
+ * (/dev/vramio) takes its dma-buf and reads files into it, and a fill without that reader copies through the
+ * mapping. An expert in it is the file's bytes: MXFP4 rows are the device's rows as they are, and the ue8m0
+ * scales are expanded on the device, so no value passes through a float on the way. */
+int coli_vk_raw_open(size_t bytes, int tensors) {
+    XbCtx *X = &g_xb[0];
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *map = NULL;
+    ColiVkTensor *own = NULL;
+    /* a byte of the arena is a 32-bit index in e8m0_expand.comp, and its set binds the whole of it */
+    int ok = G.ready && G.has_dmabuf && X->ready && !g_raw.own && !__atomic_load_n(&g_raw.live, __ATOMIC_RELAXED) &&
+             bytes > 0 && bytes <= G.ssbo_range && bytes <= UINT32_MAX && tensors > 0 && xb_e8_init(X);
+    if (ok) {
+        VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = bytes,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (G.has_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        ok = vkCreateBuffer(G.dev, &bi, NULL, &buf) == VK_SUCCESS;
+    }
+    if (ok) {
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        VkMemoryRequirements req;
+        VkPhysicalDeviceMemoryProperties mp;
+        uint32_t type = UINT32_MAX;
+        vkGetBufferMemoryRequirements(G.dev, buf, &req);
+        vkGetPhysicalDeviceMemoryProperties(G.phys, &mp);
+        for (uint32_t i = mp.memoryTypeCount; i-- > 0;)
+            if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) type = i;
+        VkMemoryAllocateFlagsInfo afl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+        VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = G.has_bda ? &afl : NULL, .buffer = buf};
+        VkExportMemoryAllocateInfo ex = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &ded,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &ex,
+            .allocationSize = req.size, .memoryTypeIndex = type};
+        ok = type != UINT32_MAX && vk_mem_alloc(G.dev, &ai, NULL, &mem) == VK_SUCCESS;
+        if (!ok) mem = VK_NULL_HANDLE;
+    }
+    ok = ok && vkBindBufferMemory(G.dev, buf, mem, 0) == VK_SUCCESS &&
+         vkMapMemory(G.dev, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS;
+    if (ok) {
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * (uint32_t)tensors};
+        VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = (uint32_t)tensors, .poolSizeCount = 1, .pPoolSizes = &ps};
+        if (g_raw.sets) vkDestroyDescriptorPool(G.dev, g_raw.sets, NULL);   /* the arena before's: no tensor left */
+        g_raw.sets = VK_NULL_HANDLE;
+        ok = vkCreateDescriptorPool(G.dev, &dp, NULL, &g_raw.sets) == VK_SUCCESS &&
+             (own = calloc(1, sizeof *own)) != NULL;
+    }
+    if (ok) {
+        own->raw = 2; own->wbuf = buf; own->imp = mem; own->pool = &g_tpool;
+        g_raw.own = own; g_raw.map = map; g_raw.bytes = bytes;
+    } else {
+        if (map) vkUnmapMemory(G.dev, mem);
+        if (buf) vkDestroyBuffer(G.dev, buf, NULL);
+        if (mem) vk_mem_free(G.dev, mem, NULL);
+    }
+    return ok;
+}
+void coli_vk_raw_close(void) {
+    ColiVkTensor *own = g_raw.own;
+    g_raw.own = NULL; g_raw.map = NULL; g_raw.bytes = 0;
+    coli_vk_tensor_free(own);   /* after its slots' tensors, and after any batch that still reads them */
+}
+int coli_vk_raw_fd(void) {
+    int fd = -1;
+    if (G.ready && g_raw.own) {
+        PFN_vkGetMemoryFdKHR get = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(G.dev, "vkGetMemoryFdKHR");
+        VkMemoryGetFdInfoKHR gi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = g_raw.own->imp,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        if (!get || get(G.dev, &gi, &fd) != VK_SUCCESS) fd = -1;
+    }
+    return fd;
+}
+uint8_t *coli_vk_raw_map(void) { return g_raw.map; }
+size_t coli_vk_raw_align(void) { return G.ssbo_align > 4 ? G.ssbo_align : 4; }
+int coli_vk_raw_tensor(ColiVkTensor **out, int fmt, int I, int O, int gs) {
+    VkWPool *P = &g_tpool;
+    ColiVkTensor *t = NULL;
+    void *sp = NULL;
+    /* MXFP4 with whole words a row and whole groups: then the file's rows and scale count are the device's */
+    int ok = G.ready && g_raw.own && fmt == 7 && gs >= 8 && gs % 8 == 0 && I % 8 == 0 && I % gs == 0 &&
+             (t = calloc(1, sizeof *t)) != NULL;
+    if (ok) {
+        t->fmt = fmt; t->I = I; t->O = O; t->gs = gs; t->rowWords = rowwords(fmt, I); t->pool = P; t->raw = 1;
+        t->wbuf = g_raw.own->wbuf; t->wbytes = (size_t)t->rowWords * 4 * (size_t)O;
+        t->scap = t->acct = scale_floats(fmt, I, O, gs) * sizeof(float);
+        ok = pool_suballoc(P, t->scap, &t->sbuf, &sp, &t->sr);
+    }
+    if (ok) {
+        VkDescriptorSetAllocateInfo da = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = g_raw.sets, .descriptorSetCount = 1, .pSetLayouts = &g_xb[0].dsl_e8};
+        ok = vkAllocateDescriptorSets(G.dev, &da, &t->e8_set) == VK_SUCCESS;
+        if (!ok) { vkDestroyBuffer(G.dev, t->sbuf, NULL); pool_free_range(P, t->sr); }
+    }
+    if (ok) {
+        VkDescriptorBufferInfo bi[2] = {{t->wbuf, 0, VK_WHOLE_SIZE}, {t->sbuf, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet w[2];
+        for (int b = 0; b < 2; b++)
+            w[b] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = t->e8_set,
+                .dstBinding = (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &bi[b]};
+        vkUpdateDescriptorSets(G.dev, 2, w, 0, NULL);
+        __atomic_add_fetch(&P->bytes, t->acct, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&P->tensors, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_raw.live, 1, __ATOMIC_RELAXED);
+        *out = t;
+    } else free(t);
+    return ok;
+}
+int coli_vk_raw_place(ColiVkExpert *e, const uint64_t *rows, const uint64_t *scales) {
+    ColiVkTensor *t[3] = {e ? e->g : NULL, e ? e->u : NULL, e ? e->d : NULL};
+    const size_t al = coli_vk_raw_align();
+    int ok = G.ready && g_raw.own && e;
+    for (int k = 0; ok && k < 3; k++)
+        ok = t[k]->raw == 1 && rows[k] % al == 0 && rows[k] + t[k]->wbytes <= g_raw.bytes &&
+             scales[k] + t[k]->scap / sizeof(float) <= g_raw.bytes;
+    if (ok) {
+        for (int k = 0; k < 3; k++) { t[k]->woff = rows[k]; t[k]->e8_at = scales[k]; t[k]->e8_pend = 1; }
+        xb_write_sets(e);
+    }
+    return ok;
 }
 int coli_vk_staged(void) { return G.ready && g_up[0].on; }
 size_t coli_vk_tensor_row_bytes(int fmt, int I) { return cpu_row_bytes(fmt, I); }
@@ -6359,7 +6588,7 @@ int coli_vk_core(ColiVkCore *o) {
     return 1;
 }
 int coli_vk_tensor_info(const ColiVkTensor *t, ColiVkTensorInfo *o) {
-    if (!t || !o || t->dev != 0) return 0;
+    if (!t || !o || t->dev != 0 || t->raw) return 0;   /* a raw slot's rows are a window, not a buffer */
     o->wbuf = (void *)t->wbuf; o->sbuf = (void *)t->sbuf;
     o->fmt = t->fmt; o->I = t->I; o->O = t->O; o->rowWords = t->rowWords; o->gs = t->gs; o->wide = t->wide;
     return 1;
@@ -6392,7 +6621,7 @@ int coli_vk_queue_submit_dev(int d, void *queue, const void *submit_info, void *
     return (int)vk_submit(d == 1 ? 1 : 0, (VkQueue)queue, (const VkSubmitInfo *)submit_info, (VkFence)fence);
 }
 int coli_vk_tensor_info_dev(const ColiVkTensor *t, ColiVkTensorInfo *o, int *dev) {
-    if (!t || !o || t->dev < 0 || t->dev > 1) return 0;
+    if (!t || !o || t->dev < 0 || t->dev > 1 || t->raw) return 0;
     o->wbuf = (void *)t->wbuf; o->sbuf = (void *)t->sbuf;
     o->fmt = t->fmt; o->I = t->I; o->O = t->O; o->rowWords = t->rowWords; o->gs = t->gs; o->wide = t->wide;
     if (dev) *dev = t->dev;

@@ -302,6 +302,26 @@ int  coli_vk_xb_queue_shared(void);   /* 1 = the batch shares the main queue */
 ColiVkExpert *coli_vk_xb_expert(ColiVkTensor *gate, ColiVkTensor *up, ColiVkTensor *down);
 /* Its sets and its three tensors. Not while a batch is in flight. */
 void coli_vk_xb_expert_free(ColiVkExpert *e);
+/* Raw expert slots (vk_tier.c's streaming under COLI_VK_VRAMIO): an arena of the primary device's memory that
+ * takes an expert's bytes as its files hold them. A device created without the dma-buf export (the switch
+ * unset) has none.
+ *   coli_vk_raw_open    the arena, `bytes` long, for `tensors` raw tensors; 0 = no export, no CPU-visible
+ *                       device memory, no room, or the tensors of an arena before are still in flight
+ *   coli_vk_raw_close   the arena back, once its tensors are freed (each waits for the work that reads it)
+ *   coli_vk_raw_fd      a dma-buf of the arena, the caller's to close; -1 when the driver refuses
+ *   coli_vk_raw_map     the CPU's mapping (write-combined: write, never read)
+ *   coli_vk_raw_align   what a matrix's offset in the arena must be a multiple of
+ *   coli_vk_raw_tensor  an MXFP4 matrix whose rows are in the arena and whose f32 scales are in the tier's pool
+ *   coli_vk_raw_place   where the expert's bytes are now: rows[k] its gate, up and down rows, scales[k] their
+ *                       ue8m0 bytes (any byte offset). The next batch that names the expert expands the scales
+ *                       first. Not while a batch reads the expert. 0 = an offset the device cannot bind. */
+int      coli_vk_raw_open(size_t bytes, int tensors);
+void     coli_vk_raw_close(void);
+int      coli_vk_raw_fd(void);
+uint8_t *coli_vk_raw_map(void);
+size_t   coli_vk_raw_align(void);
+int      coli_vk_raw_tensor(ColiVkTensor **t, int fmt, int I, int O, int gs);
+int      coli_vk_raw_place(ColiVkExpert *e, const uint64_t *rows, const uint64_t *scales);
 /* Its entry in the expert table the dense chain reads (vk_chain.h, vkc_moe), the
  * COLI_VK_XB_ENTRY words of chain_moe.comp: [0..1] gate's rows by device address, [2..3]
  * its scales, [4..7] up's, [8..11] down's, [12..14] gate and up's fmt, row words and gs,
