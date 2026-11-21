@@ -79,6 +79,7 @@
 #include "st.h"
 #include "ggml_view.h"
 #include "quant.h"
+#include "mxfp4_rows.h"   /* the fp4 experts' rows inside a region the engine owns (V41_FP4_KERNEL) */
 #include "sparse_attn.h"
 #include "omp_tune.h"
 #include "kv_prefix.h"
@@ -3785,6 +3786,125 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s);
 static void vk_drop_rows(Slot *s);
 #endif
 
+/* V41_FP4_KERNEL=1 (default 0): the routed fp4 experts the CPU computes go through mxfp4_rows.h, a layer's
+ * resident ones in one parallel region (gate and up rows with their SwiGLU, then the down rows with the routing
+ * weight) instead of three regions an expert with the SwiGLU, the gather and the weighting serial between them,
+ * and an expert with several rows decodes its weights once for all of them. The values are matmul_mxfp4's, bit
+ * for bit (tests/test_mxfp4_rows.c; the tiny fixture's logits on the CPU and beside the tier). One Zen 3 core,
+ * 2304 x 5120: 2 rows 1.86 -> 1.28 ms a matrix, 4 rows 3.69 -> 1.77, 15 rows 14.1 -> 4.5; one row the same
+ * (0.95 ms): its gain is the region, `test_mxfp4_rows team` with 10 threads and 5 one-row experts a layer read
+ * 29.3 -> 33.2 GB/s beside a plain read's 35.1 (one run on a quiet machine). Not measured on the model yet.
+ * The `expert matmul` time then holds the SwiGLU and the weighting too. */
+static int v41_fp4_kernel(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_FP4_KERNEL"); on = e && atoi(e) != 0; }
+    return on;
+}
+/* V41_FP4_AHEAD (V41_FP4_KERNEL=1 only; default 2048, 0 = none): bytes of weights a one-row call asks for ahead
+ * of its position, within its own rows. One Zen 3 core read 6.61 GB/s without and 6.84 with 2048; whether a
+ * team at the memory's bandwidth gains is not measured. */
+static int v41_fp4_ahead(void) {
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("V41_FP4_AHEAD"); n = e ? atoi(e) : 2048; if (n < 0) n = 0; }
+    return n;
+}
+/* V41_FP4_CHUNK (V41_FP4_KERNEL=1 only; default MX4R_CHUNK1 = 32): output rows a thread takes at a time from the
+ * region's shared counter for an expert with one row. Small, so a thread the system held up delays one chunk and
+ * not a tenth of every matrix as the static split of matmul_mxfp4 does (with other jobs on the machine the three
+ * regions fell to 8.5-15 GB/s, the one region to 20-25); a value past the expert's width gives a matrix to one
+ * thread. 16 to 231 rows read the same within the noise of that one quiet run. Not measured on the model yet. */
+static int v41_fp4_chunk(void) {
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("V41_FP4_CHUNK"); n = e ? atoi(e) : MX4R_CHUNK1; if (n < 1) n = MX4R_CHUNK1; }
+    return n;
+}
+/* Rows a region's experts hold together at most: its gate and up scratch is 18 KB a row. */
+#define FP4_GROUP_ROWS 256
+
+static int expert_is_fp4(const Model *m, const Slot *s) {
+    return s->gt[0] < 0 && s->gt[1] < 0 && s->gt[2] < 0 && mx4r_ok(m->c.dim) && mx4r_ok(m->c.moe_inter);
+}
+
+/* Whether an expert's weights are there to read, without waiting: `state` as expert_slots_at_pend gives it. */
+static int expert_landed(Slot *s, const int *pend, int state) {
+    int there = 1;
+    if (state) {
+        pthread_mutex_lock(&g_rq_mx);
+        there = (state == 1 ? s->pf_pend : *pend) <= 0;
+        pthread_mutex_unlock(&g_rq_mx);
+    }
+    return there;
+}
+
+/* The fp4 experts slot[order[j0 .. j1)] of a batch in one parallel region, each over the draws that chose it
+ * (head, next, count by the batch's rank): contrib[d] = weights[d] x expert(x of d's position), the values
+ * expert_ffn_rows and the weighting after it give. The rows are read where they lie and written where they go:
+ * no gather, no copy of the result. */
+static void experts_fp4(Model *m, Slot *const *slot, const int *order, int j0, int j1, const int *head,
+                        const int *next, const int *count, const float *xc, const float *weights, int topk,
+                        float *contrib) {
+    const int dim = m->c.dim, inter = m->c.moe_inter, ne = j1 - j0;
+    const int ahead = v41_fp4_ahead(), one = v41_fp4_chunk();
+    const float limit = m->c.swiglu_limit;
+    /* per expert: its first row, and its first call of the gate/up and of the down loop */
+    int at[MOE_EXPERT_BATCH + 1], gu[MOE_EXPERT_BATCH + 1], dn[MOE_EXPERT_BATCH + 1];
+    at[0] = gu[0] = dn[0] = 0;
+    for (int e = 0; e < ne; e++) {
+        const int cnt = count[order[j0 + e]], step = cnt > 1 ? MX4R_CHUNK : one;
+        at[e + 1] = at[e] + cnt;
+        gu[e + 1] = gu[e] + (inter + step - 1) / step;
+        dn[e + 1] = dn[e] + (dim + step - 1) / step;
+    }
+    const int rows = at[ne];
+    float *hid = xmalloc((size_t)rows * inter * 2 * sizeof(float), "expert gate and up");
+    float **row = xmalloc((size_t)rows * 4 * sizeof(*row), "expert rows");
+    float **hr = row, **ur = row + rows, **yr = row + 2 * rows;
+    const float **xr = (const float **)(row + 3 * rows);
+    float *wd = xmalloc((size_t)rows * sizeof(float), "expert row weights");
+    for (int e = 0; e < ne; e++) {
+        int r = at[e];
+        for (int d = head[order[j0 + e]]; d >= 0; d = next[d], r++) {
+            xr[r] = xc + (size_t)(d / topk) * dim;
+            yr[r] = contrib + (size_t)d * dim;
+            wd[r] = weights[d];
+            hr[r] = hid + (size_t)r * inter;
+            ur[r] = hid + (size_t)(rows + r) * inter;
+        }
+    }
+    double started = now_s();
+    #pragma omp parallel
+    {
+        float acc[MX4R_ACC_FLOATS] __attribute__((aligned(32)));
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < gu[ne]; i++) {
+            int e = 0;
+            while (gu[e + 1] <= i) e++;
+            const Slot *s = slot[order[j0 + e]];
+            const int cnt = at[e + 1] - at[e], step = cnt > 1 ? MX4R_CHUNK : one;
+            const int o0 = (i - gu[e]) * step, o1 = o0 + step < inter ? o0 + step : inter;
+            mx4r_rows(hr + at[e], xr + at[e], s->w1, s->s1, cnt, dim, o0, o1, acc, ahead);
+            mx4r_rows(ur + at[e], xr + at[e], s->w3, s->s3, cnt, dim, o0, o1, acc, ahead);
+            for (int r = at[e]; r < at[e + 1]; r++)
+                for (int o = o0; o < o1; o++) hr[r][o] = swiglu_one(hr[r][o], ur[r][o], limit);
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < dn[ne]; i++) {
+            int e = 0;
+            while (dn[e + 1] <= i) e++;
+            const Slot *s = slot[order[j0 + e]];
+            const int cnt = at[e + 1] - at[e], step = cnt > 1 ? MX4R_CHUNK : one;
+            const int o0 = (i - dn[e]) * step, o1 = o0 + step < dim ? o0 + step : dim;
+            mx4r_rows(yr + at[e], (const float *const *)hr + at[e], s->w2, s->s2, cnt, inter, o0, o1, acc, ahead);
+            for (int r = at[e]; r < at[e + 1]; r++) {
+                const float w = wd[r];
+                for (int o = o0; o < o1; o++) yr[r][o] = w * yr[r][o];
+            }
+        }
+    }
+    m->t_expert += now_s() - started;
+    free(wd); free(row); free(hid);
+}
+
 /* Routed experts uniq[ua, ub) on the CPU, each over the draws that chose it; writes their weighted rows into
  * contrib. With the reader pool a batch's resident experts are multiplied first, then the prefetches still
  * landing, then the misses, so the reads overlap the matmuls; each expert's arithmetic is unchanged. `note`:
@@ -3811,32 +3931,51 @@ static void experts_cpu(Model *m, LCache *cache, const char *kind, int layer, co
         for (int want = 0; want < 3; want++)
             for (int u = 0; u < ne; u++)
                 if ((async ? state[u] : 0) == want) order[no++] = u;
-        for (int j = 0; j < ne; j++) {
+        const int fp4 = v41_fp4_kernel();
+        for (int j = 0, j1; j < ne; ) {
             int u = order[j];
             if (async && state[u] == 1) prefetch_wait(m, slot[u]);
             if (async && state[u] == 2) expert_wait(m, pend, u);
-            int cnt = count[u0 + u], at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
-                memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
-            expert_ffn_rows(m, slot[u], gathered, cnt, down);
-            at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
-                float w = weights[d];
-                float *dst = contrib + (size_t)d * dim;
-                const float *src = down + (size_t)at * dim;
-                for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+            j1 = j + 1;
+            if (fp4 && expert_is_fp4(m, slot[u])) {
+                /* the experts after it whose weights are there already join its region: the order stays, so
+                 * the tier is offered them as before, and nothing waits that did not wait before */
+                int rows = count[u0 + u], more = 1;
+                while (more && j1 < ne) {
+                    const int v = order[j1];
+                    more = rows + count[u0 + v] <= FP4_GROUP_ROWS &&
+                           expert_landed(slot[v], &pend[v], async ? state[v] : 0) && expert_is_fp4(m, slot[v]);
+                    if (more) { rows += count[u0 + v]; j1++; }
+                }
+                experts_fp4(m, slot, order, j, j1, head + u0, next, count + u0, xc, weights, topk, contrib);
+            } else {
+                int cnt = count[u0 + u], at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
+                    memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
+                expert_ffn_rows(m, slot[u], gathered, cnt, down);
+                at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
+                    float w = weights[d];
+                    float *dst = contrib + (size_t)d * dim;
+                    const float *src = down + (size_t)at * dim;
+                    for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+                }
             }
-            /* the draws after the first found the expert resident, which is what
-             * the position-major loop would have recorded for them too */
-            m->hits += (uint64_t)(cnt - 1);
+            for (; j < j1; j++) {
+                u = order[j];
+                /* the draws after the first found the expert resident, which is what
+                 * the position-major loop would have recorded for them too */
+                m->hits += (uint64_t)(count[u0 + u] - 1);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            const int tl = v41_tier_layer(m, kind, layer);
-            if (note && (!vk_slot_ilv(slot[u]) || XT(wants)(tl, uniq[u0 + u]))) {   /* converted only for the tier to take */
-                VktExpertSrc src = vk_slot_src(m, slot[u]);
-                XT(note)(tl, uniq[u0 + u], &src);
-                vk_drop_rows(slot[u]);
-            }
+                const int tl = v41_tier_layer(m, kind, layer);
+                /* converted only for the tier to take */
+                if (note && (!vk_slot_ilv(slot[u]) || XT(wants)(tl, uniq[u0 + u]))) {
+                    VktExpertSrc src = vk_slot_src(m, slot[u]);
+                    XT(note)(tl, uniq[u0 + u], &src);
+                    vk_drop_rows(slot[u]);
+                }
 #endif
+            }
         }
     }
     (void)note;
