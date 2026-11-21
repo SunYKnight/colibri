@@ -4540,6 +4540,17 @@ static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate)
     CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4),
           "fp8 hgemv H %d n %d I %d: a row's bits depend on the rows beside it", H, n, I);
     CHECK(fast == (unsigned long long)SM, "fp8 hgemv H %d n %d I %d: %llu of %d calls on mode 2", H, n, I, fast, SM);
+    /* COLI_VK_HGEMV_RPW: other rows a workgroup, the same bits */
+    const char *rpws[] = {"128", "100", "5", "4096"};
+    for (int k = 0; k < 4; k++) {
+        setenv("COLI_VK_HGEMV_RPW", rpws[k], 1);
+        VkcStats r0, r1; vkc_stats(&r0);
+        ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
+        vkc_stats(&r1);
+        CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4) && r1.fp8_gemvs - r0.fp8_gemvs == 1,
+              "fp8 hgemv H %d n %d I %d: COLI_VK_HGEMV_RPW=%s changed the bits (ok %d)", H, n, I, rpws[k], ok);
+    }
+    unsetenv("COLI_VK_HGEMV_RPW");
     setenv("COLI_VK_CHAIN_HGEMV_FP8", "0", 1);
     VkcStats s0, s1; vkc_stats(&s0);
     ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
@@ -4548,8 +4559,8 @@ static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate)
     double e0 = relerr(vkc_ptr(y1), ref, ny, 0);
     CHECK(ok && e0 < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
           "fp8 hgemv H %d n %d I %d, COLI_VK_CHAIN_HGEMV_FP8=0: ok %d err %.2e", H, n, I, ok, e0);
-    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0; bits %08x\n", H, n, I, emax,
-           e0, fnv(vkc_ptr(ya), ny * 4));
+    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2, the same at 5 to 4096 rows a workgroup), "
+           "%.2e on mode 0; bits %08x\n", H, n, I, emax, e0, fnv(vkc_ptr(ya), ny * 4));
     vkc_free(xb); vkc_free(gb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(g); free(ref);
 }

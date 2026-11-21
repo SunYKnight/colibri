@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- vulkan: `COLI_VK_HGEMV_RPW=<rows>` (off by default) sets the rows a
+  workgroup of `chain_hgemv.comp`'s fp8 rows (mode 2). The rule gives DeepSeek
+  V4.1 Flash's `wo_a` (8 groups of 1024 rows of 4096) 16 rows: each of 512
+  workgroups stages 16 KiB of x for 64 KiB of weights. A row's sums do not
+  depend on it: the same bits at any value (`tests/test_vk_chain`). A Radeon RX
+  6900 XT, 16 such matrices in turn: 16 rows 211 us a layer (160 GB/s of
+  weights), 64 133, 128 97 (343 GB/s), 256 135. Not measured on the model yet.
 - vulkan: `COLI_VK_MHC_DEC` (off by default; a sum of 1, 2 and 4, `7` for all)
   runs the hyper-connection ops of a decode step on `chain_mhcd.comp`. 1: the
   split's Sinkhorn rounds on a thread's own values (four streams) where

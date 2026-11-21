@@ -3577,6 +3577,9 @@ family_deepseek_chain() {
     "COLI_VK_MHC_DEC=7" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
   COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, a frame a layer, DSpark spec=5" \
     "COLI_VK_MHC_DEC=7" SNAP=dsv41_tiny V41_CHAIN_MERGE=1 V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
+  # wo_a's fp8 rows at other rows a workgroup (COLI_VK_HGEMV_RPW): the same bits
+  v41_switch_gate "chain deepseek_v41 wo_a at 128 rows a workgroup" "COLI_VK_HGEMV_RPW=128" \
+    SNAP=dsv41_long -- 8 dsv41_long/ref.json
   # a 200-row prompt past the tail (v41_prefill_tail): the chain's chunks before it stop at the
   # source layer, and every forward's logits are the bytes of the run with every row
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||

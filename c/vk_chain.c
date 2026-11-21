@@ -2365,6 +2365,16 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
     const char *e8 = f == 12 ? getenv("COLI_VK_CHAIN_HGEMV_FP8") : NULL;
     while (pc.lpr < 64 && pc.lpr * 16 < ti.rowWords / 4) pc.lpr *= 2;
     while (pc.rpw > 16 && (int64_t)p->H * ((p->n + pc.rpw - 1) / pc.rpw) < 512) pc.rpw /= 2;
+    /* COLI_VK_HGEMV_RPW=<rows> (off unless set): mode 2's rows a workgroup. The rule above
+     * halves 64 while fewer than 512 workgroups would remain, which leaves DeepSeek V4.1
+     * Flash's wo_a (8 groups of 1024 rows of 4096) 16 rows: each of its 512 workgroups stages
+     * 16 KiB of x for 64 KiB of weights. A row's lanes and their sums do not depend on the
+     * rows beside it, so the bits are the same at any value (tests/test_vk_chain compares
+     * them). A Radeon RX 6900 XT, wo_a of 16 layers in turn (COLI_VK_CHAIN_BENCH=dsdec, the
+     * card shared with another process): 16 rows 211 us a layer (160 GB/s of weights), 64
+     * 133, 128 97 (343 GB/s), 256 135. */
+    const char *er = getenv("COLI_VK_HGEMV_RPW");
+    if (er && atoi(er) > 0 && atoi(er) <= 65535) pc.rpw = atoi(er);
     int m2 = !hp && !p->trans && f == 12 && KC.hgemv4 && !(e8 && *e8 == '0') && ti.gs >= 16 && !(ti.gs & (ti.gs - 1)) &&
              ti.rowWords % 4 == 0 && ti.I % 4 == 0 && ti.I <= 4 * KC.hgemv4_xs && p->x_off % 4 == 0 &&
              p->x_row % 4 == 0 && p->x_seg % 4 == 0 && (p->n + pc.rpw - 1) / pc.rpw <= 65535;
