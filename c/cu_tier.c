@@ -53,6 +53,7 @@ static const CuTierOps *cut_ops(void) {
  * heap the driver sizes: no room reported, the pool sized from the RAM as before */
 #define coli_vk_tier_host_heap_room() ((size_t)0)
 #define VKT_NO_GIVE_BACK 1   /* vkt_give_back: the dense chain that asks is Vulkan's */
+#define VKT_NO_RAW 1         /* raw slots (COLI_VK_VRAMIO): an arena of Vulkan's exported memory */
 #define coli_vk_block_elems(...) (cut_ops()->block_elems(__VA_ARGS__))
 #define coli_vk_tensor_row_bytes(...) (cut_ops()->tensor_row_bytes(__VA_ARGS__))
 #define coli_vk_tensor_scale_count(...) (cut_ops()->tensor_scale_count(__VA_ARGS__))

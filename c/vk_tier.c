@@ -31,6 +31,15 @@
 #include "backend_vulkan.h"
 #include "tier.h"
 #include "ggml_quants.h"
+/* Raw slots (COLI_VK_VRAMIO, "raw slots" below) read through a Linux kernel module's ioctls; the tier that
+ * cu_tier.c compiles from this file has no arena for them (VKT_NO_RAW). */
+#if defined(__linux__) && !defined(VKT_NO_RAW)
+#define VKT_RAW 1
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include "vramio.h"
+#endif
 /* the tag of the tier's lines: cu_tier.c compiles this file again for a CUDA device as "[CUDA]" */
 #ifndef VKT_TAG
 #define VKT_TAG "[VK]"
@@ -213,6 +222,15 @@ static struct {
      * place by the GEMMs; bpool[e] marks them in the step */
     int pool_copy; uint8_t *bpool;
     unsigned long long pc_experts; double pc_bytes;
+    /* raw slots (COLI_VK_VRAMIO; "raw slots" below): raw, how the streaming's slots are filled now (0 the
+     * ordinary slots, 1 /dev/vramio's reads, 2 copies through the arena's mapping); raw_bad, a read failed
+     * and every expert goes through RAM from there on; a slot's bytes in the arena, what a matrix's offset
+     * must be a multiple of, the bytes of a matrix's rows and of its ue8m0 scales ([0] gate and up,
+     * [1] down); the totals, those at the last report, and the fallbacks by cause */
+    int raw, raw_bad;
+    size_t raw_slot, raw_align, raw_wb[2], raw_ns[2];
+    VktRawStats rs, rs_rep;
+    unsigned long long raw_noplan, raw_misfit, raw_failed;
 } T;
 
 /* "2.31 GiB", "35.0 MiB", "9.5 KiB": the budget lines read on a 24 GB card and a tiny fixture alike */
@@ -1067,6 +1085,344 @@ unsigned long long vkt_stream_bytes(void) { return T.st_bytes; }
 /* a part of `rows` rows of one expert in GEMM rows: the GEMV route decodes the weights per row */
 static int st_work(int rows) { return rows >= T.gemm_rows ? rows : 4 * rows; }
 
+/* ---- raw slots: a streamed expert read from its drive into the device's memory --------------------------
+ * COLI_VK_VRAMIO=1 (unset or 0: off; Linux, an engine that gives VktConfig.raw_plan, experts held as FP4 rows
+ * and ue8m0 scales): the streaming's slots are made in an arena the driver exports as a dma-buf
+ * (backend_vulkan.c, coli_vk_raw_*) and /dev/vramio, a kernel module the user loads (vramio.h), reads an
+ * expert's file ranges into it with direct I/O, peer to peer: the bytes never enter system RAM, the engine's
+ * RAM cache is not asked and nothing is converted on the CPU. A slot holds the file's bytes where the reads
+ * put them. The FP4 rows are the device's rows as they are; the ue8m0 scales the device expands to the
+ * format's f32 ahead of the first batch that reads the slot (shaders/e8m0_expand.comp, the bits convert()
+ * writes), so a streamed expert's rows come out the same bit for bit.
+ * A reader thread a drive (VktRawRead.drive) takes a group's reads while the device computes the sub-batch
+ * before, as the conversions into the slots did. One thread a drive because one sequence of direct reads is
+ * what was measured: 6.3 to 7.3 GB/s a drive on three NVMe drives into a Radeon RX 6900 XT, the bytes
+ * identical to the files'.
+ * An expert goes through RAM into its raw slot instead (the engine's load, its bytes copied through the
+ * arena's mapping, the same expansion) when the engine has no plan for it (no copy of its files on a file
+ * system that qualifies), when an offset is one the device cannot bind, or after a read failed; the tier's
+ * line counts them by cause. Without /dev/vramio, or when the arena cannot be made or attached, the slots
+ * are the ordinary ones and a line says why.
+ * COLI_VK_VRAMIO=copy (tests): the same slots, plans and threads, each read a pread into RAM and a copy
+ * through the mapping, so the layout and the expansion run where the module is not loaded. */
+#ifdef VKT_RAW
+#define VR_PIECE ((uint64_t)32 << 20)   /* one ioctl's bytes: the size the module's probe measured */
+typedef struct { VktRawRead r; uint64_t base; int *err; } VrJob;
+typedef struct { pthread_t th; int on, n, head, cap; VrJob *q; uint8_t *bounce; size_t cbounce; } VrDrive;
+static struct {
+    pthread_mutex_t mx;
+    pthread_cond_t work, done;
+    VrDrive d[VKT_RAW_DRIVES];
+    int pending, stop;
+    double t_last;            /* when the last read of the group in flight ended */
+    int dev;                  /* /dev/vramio with the arena attached, -1 */
+} VR = {.mx = PTHREAD_MUTEX_INITIALIZER, .work = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER,
+        .dev = -1};
+
+static size_t raw_up(size_t v) { return (v + 4095) & ~(size_t)4095; }
+/* One read into the arena at `base`: 0, or the errno that ended it. */
+static int vr_read(VrDrive *d, const VrJob *j) {
+    uint64_t done = 0;
+    int err = 0;
+    if (T.raw == 2) {
+        if (d->cbounce < j->r.len) {
+            free(d->bounce); d->bounce = NULL; d->cbounce = 0;
+            if (posix_memalign((void **)&d->bounce, 4096, (size_t)j->r.len)) { d->bounce = NULL; err = ENOMEM; }
+            else d->cbounce = (size_t)j->r.len;
+        }
+        while (!err && done < j->r.need) {
+            ssize_t got = pread(j->r.fd, d->bounce + done, (size_t)(j->r.len - done), (off_t)(j->r.file_off + done));
+            if (got < 0) err = errno;
+            else if (got == 0) err = ENODATA;
+            else done += (uint64_t)got;
+        }
+        if (!err) memcpy(coli_vk_raw_map() + j->base + j->r.at, d->bounce, (size_t)done);
+    } else {
+        while (!err && done < j->r.need) {
+            struct vramio_read rd = {.file_fd = j->r.fd, .file_off = j->r.file_off + done,
+                                     .buf_off = j->base + j->r.at + done,
+                                     .len = j->r.len - done < VR_PIECE ? j->r.len - done : VR_PIECE};
+            if (ioctl(VR.dev, VRAMIO_READ, &rd) != 0) err = errno ? errno : EIO;
+            /* a short read ends a file; one inside it would leave the next off the block grid */
+            else if (!rd.done || (rd.done % 4096 && done + rd.done < j->r.need)) err = ENODATA;
+            else done += rd.done;
+        }
+    }
+    return err;
+}
+static void *vr_main(void *arg) {
+    VrDrive *d = arg;
+    pthread_mutex_lock(&VR.mx);
+    while (!VR.stop) {
+        if (d->head < d->n) {
+            const VrJob j = d->q[d->head++];
+            pthread_mutex_unlock(&VR.mx);
+            const int err = vr_read(d, &j);
+            pthread_mutex_lock(&VR.mx);
+            if (err && !*j.err) *j.err = err;
+            VR.t_last = vkt_now_ms();
+            if (--VR.pending == 0) pthread_cond_broadcast(&VR.done);
+        } else pthread_cond_wait(&VR.work, &VR.mx);
+    }
+    pthread_mutex_unlock(&VR.mx);
+    return NULL;
+}
+/* A plan's reads to their drives' threads, each made at its drive's first read. 0 = no thread or no memory:
+ * none of the plan is queued. */
+static int vr_queue(const VktRawPlan *p, uint64_t base, int *err) {
+    int ok = 1;
+    pthread_mutex_lock(&VR.mx);
+    for (int i = 0; ok && i < p->nread; i++) {
+        VrDrive *d = &VR.d[p->read[i].drive];
+        if (!d->on) d->on = pthread_create(&d->th, NULL, vr_main, d) == 0;
+        if (d->on && d->n + VKT_RAW_READS > d->cap) {
+            const int nc = d->cap ? 2 * d->cap : 64 * VKT_RAW_READS;
+            VrJob *q = realloc(d->q, (size_t)nc * sizeof *q);
+            if (q) { d->q = q; d->cap = nc; }
+        }
+        ok = d->on && d->n + VKT_RAW_READS <= d->cap;
+    }
+    for (int i = 0; ok && i < p->nread; i++) {
+        VrDrive *d = &VR.d[p->read[i].drive];
+        d->q[d->n++] = (VrJob){p->read[i], base, err};
+        VR.pending++;
+    }
+    pthread_cond_broadcast(&VR.work);
+    pthread_mutex_unlock(&VR.mx);
+    return ok;
+}
+/* Every queued read done; when the last one ended. */
+static double vr_wait(void) {
+    pthread_mutex_lock(&VR.mx);
+    while (VR.pending) pthread_cond_wait(&VR.done, &VR.mx);
+    for (int k = 0; k < VKT_RAW_DRIVES; k++) VR.d[k].n = VR.d[k].head = 0;
+    const double t = VR.t_last;
+    pthread_mutex_unlock(&VR.mx);
+    return t;
+}
+static void vr_stop(void) {
+    pthread_mutex_lock(&VR.mx);
+    VR.stop = 1;
+    pthread_cond_broadcast(&VR.work);
+    pthread_mutex_unlock(&VR.mx);
+    for (int k = 0; k < VKT_RAW_DRIVES; k++) {
+        VrDrive *d = &VR.d[k];
+        if (d->on) pthread_join(d->th, NULL);
+        free(d->q); free(d->bounce);
+        memset(d, 0, sizeof *d);
+    }
+    VR.stop = VR.pending = 0;
+}
+
+/* The slots' arena back and the module's hold on it; the reader threads stay for the next arena. */
+static void raw_close(void) {
+    if (VR.dev >= 0) close(VR.dev);   /* closing detaches: the arena is no longer pinned */
+    VR.dev = -1;
+    if (T.raw) coli_vk_raw_close();
+    T.raw = 0;
+}
+/* Whether the switch asks for raw slots: its mode (1 the module's reads, 2 copies; 0 unset), and *why when
+ * the tier cannot make them; else the slots' sizes are set. */
+static int raw_wanted(const char **why) {
+    const char *e = getenv("COLI_VK_VRAMIO");
+    const int mode = !e || !*e || *e == '0' ? 0 : !strcmp(e, "copy") ? 2 : 1;
+    const int H = T.c.hidden, F = T.c.inter, ggu = T.form[0].gu.gs, gdn = T.form[0].dn.gs;
+    *why = NULL;
+    if (mode) {
+        if (!T.c.raw_plan || !T.c.raw_slot) *why = "the engine names no file ranges for its experts";
+        else if (T.pool_copy)   /* a slot the device copies a host pool expert into is an ordinary tensor */
+            *why = "the host pool's experts are copied into the slots (COLI_VK_TIER_HOST=0, COLI_VK_TIER_POOL_COPY=0)";
+        else if (T.per_layer || T.form[0].gu.kind != VKT_SRC_MXFP4_E8M0 || T.form[0].dn.kind != VKT_SRC_MXFP4_E8M0 ||
+                 ggu < 8 || gdn < 8 || H % ggu || F % gdn || H % 8 || F % 8)
+            *why = "the experts are not FP4 rows with ue8m0 scales in one form";
+    }
+    if (mode && !*why) {
+        size_t need = 0;
+        T.raw_wb[0] = (size_t)F * (size_t)(H / 2); T.raw_wb[1] = (size_t)H * (size_t)(F / 2);
+        T.raw_ns[0] = (size_t)F * (size_t)(H / ggu); T.raw_ns[1] = (size_t)H * (size_t)(F / gdn);
+        for (int k = 0; k < 3; k++) need += raw_up(T.raw_wb[k == 2]) + raw_up(T.raw_ns[k == 2]);   /* raw_put_ram's */
+        T.raw_slot = raw_up(T.c.raw_slot) > need ? raw_up(T.c.raw_slot) : need;
+    }
+    return mode;
+}
+/* The device memory the next raw slots take: their arena, which is beside the pool, and their f32 scales in
+ * it. 0 when the next slots are the ordinary ones. */
+static size_t raw_room(void) {
+    const char *why;
+    const int mode = raw_wanted(&why);
+    const int raw = !why && (mode == 2 || (mode == 1 && access("/dev/vramio", R_OK | W_OK) == 0));
+    return raw ? (size_t)T.st_slots * (T.raw_slot + 4 * (2 * T.raw_ns[0] + T.raw_ns[1])) : 0;
+}
+/* The arena for the streaming's slots and its reader, when the slots are made (st_alloc): how they are
+ * filled (T.raw), 0 for the ordinary slots. */
+static int raw_open(void) {
+    static int said_no, said_yes;
+    const char *why = NULL;
+    const int mode = raw_wanted(&why);
+    char whyb[160];
+    struct vramio_info info = {0};
+    T.raw = 0;
+    if (mode && !why) {
+        if (mode == 1 && (VR.dev = open("/dev/vramio", O_RDWR | O_CLOEXEC)) < 0)
+            why = "no /dev/vramio (the module is not loaded)";
+        else if (!coli_vk_raw_open((size_t)T.st_slots * T.raw_slot, 3 * T.st_slots))
+            why = "the device gave no exportable memory the CPU can write for the slots' arena";
+        else {
+            T.raw = mode; T.raw_align = coli_vk_raw_align();
+            if (mode == 1) {
+                int fd = coli_vk_raw_fd();
+                if (fd < 0 || ioctl(VR.dev, VRAMIO_ATTACH, &fd) != 0 || ioctl(VR.dev, VRAMIO_INFO, &info) != 0) {
+                    /* EXDEV: the driver pinned the arena in system RAM, nothing a drive can reach peer to peer */
+                    snprintf(whyb, sizeof whyb, "the module did not take the slots' arena (%s)",
+                             fd < 0 ? "no dma-buf of it" : strerror(errno));
+                    why = whyb;
+                }
+                if (fd >= 0) close(fd);
+            }
+        }
+    }
+    if (why) {
+        raw_close();
+        if (!said_no++)
+            fprintf(stderr, VKT_TAG " tier %s: COLI_VK_VRAMIO: %s; the streaming slots are the ordinary ones, their "
+                            "experts through RAM\n", T.engine, why);
+    } else if (T.raw && !(said_yes & T.raw)) {   /* once for each way of filling them */
+        char hb[32], hs[32];
+        said_yes |= T.raw;
+        fprintf(stderr, VKT_TAG " tier %s: raw streaming slots: %d of %s in an exported arena of %s, ", T.engine,
+                T.st_slots, human((double)T.raw_slot, hs, sizeof hs),
+                human((double)T.st_slots * (double)T.raw_slot, hb, sizeof hb));
+        if (T.raw == 1)
+            fprintf(stderr, "pinned in VRAM in %u runs from bus address 0x%llx: /dev/vramio reads their experts from "
+                            "the drives (COLI_VK_VRAMIO=1)\n", info.chunks, (unsigned long long)info.first);
+        else fprintf(stderr, "filled by reads into RAM and copies through its mapping (COLI_VK_VRAMIO=copy)\n");
+    }
+    return T.raw;
+}
+static int st_raw_tensor(ColiVkTensor **t, int fmt, int I, int O, int gs) {
+    return coli_vk_raw_tensor(t, fmt, I, O, gs);
+}
+
+/* A plan the slot and the device can take: block-aligned reads inside the slot, the rows at offsets the
+ * device binds. */
+static int raw_plan_fits(const VktRawPlan *p) {
+    int ok = p->nread >= 1 && p->nread <= VKT_RAW_READS;
+    for (int i = 0; ok && i < p->nread; i++) {
+        const VktRawRead *r = &p->read[i];
+        ok = r->fd >= 0 && r->drive >= 0 && r->drive < VKT_RAW_DRIVES && r->len > 0 && r->need <= r->len &&
+             !(r->file_off % 4096) && !(r->len % 4096) && !(r->at % 4096) && r->at + r->len <= T.raw_slot;
+    }
+    for (int k = 0; ok && k < 3; k++)
+        ok = !(p->rows[k] % T.raw_align) && p->rows[k] + T.raw_wb[k == 2] <= T.raw_slot &&
+             p->scales[k] + T.raw_ns[k == 2] <= T.raw_slot;
+    return ok;
+}
+/* An expert from RAM into raw slot `slot`, its six tensors a block boundary each; *p says where. */
+static uint8_t raw_put_ram(int slot, const VktExpertSrc *src, VktRawPlan *p) {
+    const uint8_t *codes[3] = {src->g, src->u, src->d}, *sc[3] = {src->gs, src->us, src->ds};
+    uint8_t *to = coli_vk_raw_map() + (size_t)slot * T.raw_slot;
+    size_t at = 0;
+    int ok = src->g && src->u && src->d && src->gs && src->us && src->ds;
+    p->nread = 0;
+    for (int k = 0; ok && k < 3; k++) {
+        p->rows[k] = at; memcpy(to + at, codes[k], T.raw_wb[k == 2]); at += raw_up(T.raw_wb[k == 2]);
+        p->scales[k] = at; memcpy(to + at, sc[k], T.raw_ns[k == 2]); at += raw_up(T.raw_ns[k == 2]);
+    }
+    return (uint8_t)ok;
+}
+/* The group's experts idx[0..cnt) through RAM: loaded as st_fill_group loads them, each cache-sized batch
+ * consumed before the next. ok[i] = 1 where one is in its slot. */
+static void raw_fill_ram(int layer, const int *eids, const int *slots, const int *idx, int cnt, VktRawPlan *pl,
+                         uint8_t *ok) {
+    VktExpertSrc srcs[64];
+    void *hs[64];
+    int ge[64];
+    for (int base = 0; base < cnt;) {
+        const int left = cnt - base;
+        for (int j = 0; j < left; j++) ge[j] = eids[idx[base + j]];
+        int got = T.c.load_batch && left >= 2 ? T.c.load_batch(T.c.load_ctx, layer, ge, left, srcs, hs) : 0;
+        if (got < 0 || got > left) got = 0;
+        if (!got) got = T.c.load(T.c.load_ctx, layer, ge[0], &srcs[0], &hs[0]) ? 1 : 0;
+        #pragma omp parallel for schedule(dynamic, 1) if (T.st_par && got > 1)
+        for (int j = 0; j < got; j++) {
+            const int i = idx[base + j];
+            ok[i] = raw_put_ram(slots[i], &srcs[j], &pl[i]);
+        }
+        for (int j = 0; j < got; j++) T.c.release(T.c.load_ctx, hs[j]);
+        T.rs.fallbacks += (unsigned long long)got;
+        base += got ? got : 1;   /* one that is not to be had stays with the CPU */
+    }
+}
+/* st_fill_group with raw slots: the plans' reads to the drives' threads, the experts without one through RAM
+ * meanwhile, then each slot told where its bytes are (the device expands the scales in its next batch). */
+static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uint8_t *ok) {
+    VktRawPlan pl[64];
+    int err[64], ram[64], nram = 0, nq = 0, done = 0;
+    const double t0 = vkt_now_ms();
+    for (int i = 0; i < n; i++) {
+        int direct = 0;
+        err[i] = 0; ok[i] = 0;
+        if (!T.raw_bad) {
+            if (!T.c.raw_plan(T.c.load_ctx, layer, eids[i], &pl[i])) T.raw_noplan++;
+            else if (!raw_plan_fits(&pl[i])) T.raw_misfit++;
+            else if (!vr_queue(&pl[i], (uint64_t)slots[i] * T.raw_slot, &err[i])) T.raw_failed++;
+            else direct = 1;
+        }
+        if (direct) { ok[i] = 2; nq++; }
+        else ram[nram++] = i;
+    }
+    if (nram) raw_fill_ram(layer, eids, slots, ram, nram, pl, ok);
+    if (nq) {
+        T.rs.ms += vr_wait() - t0;
+        nram = 0;
+        for (int i = 0; i < n; i++) {
+            if (ok[i] == 2 && !err[i]) {
+                ok[i] = 1; T.rs.experts++;
+                for (int r = 0; r < pl[i].nread; r++) T.rs.bytes += pl[i].read[r].need;
+            } else if (ok[i] == 2) {
+                ok[i] = 0; ram[nram++] = i; T.raw_failed++;
+                if (!T.raw_bad++)
+                    fprintf(stderr, VKT_TAG " tier %s: a read into the device's memory failed (%s): the streamed "
+                                    "experts go through RAM from here on\n", T.engine, strerror(err[i]));
+            }
+        }
+        if (nram) raw_fill_ram(layer, eids, slots, ram, nram, pl, ok);
+    }
+    for (int i = 0; i < n; i++) {
+        VStage *v = &T.st[slots[i]];
+        if (ok[i]) {
+            const uint64_t base = (uint64_t)slots[i] * T.raw_slot;
+            const uint64_t rows[3] = {base + pl[i].rows[0], base + pl[i].rows[1], base + pl[i].rows[2]};
+            const uint64_t sc[3] = {base + pl[i].scales[0], base + pl[i].scales[1], base + pl[i].scales[2]};
+            ok[i] = (uint8_t)coli_vk_raw_place(v->ex, rows, sc);
+        }
+        if (ok[i]) { v->layer = layer; v->eid = eids[i]; v->state = SS_FILLED; v->pending = 0; v->pref = 0; done++; }
+        else v->state = SS_FREE;
+    }
+    const double ms = vkt_now_ms() - t0;
+    T.st_up_ms += ms; T.st_bytes += (unsigned long long)done * T.exp_bytes;
+    if (done && ms > 0) {
+        const double bw = (double)done * T.exp_bytes / ms;
+        T.bw_up = T.bw_up > 0 ? 0.8 * T.bw_up + 0.2 * bw : bw;
+    }
+}
+#else
+static void vr_stop(void) {}
+static void raw_close(void) {}
+static int raw_open(void) { return 0; }
+static size_t raw_room(void) { return 0; }
+static int st_raw_tensor(ColiVkTensor **t, int fmt, int I, int O, int gs) {
+    (void)t; (void)fmt; (void)I; (void)O; (void)gs;
+    return 0;
+}
+static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uint8_t *ok) {
+    (void)layer; (void)eids; (void)slots; memset(ok, 0, (size_t)n);
+}
+#endif
+#ifndef VKT_NO_RAW
+void vkt_raw_stats(VktRawStats *out) { *out = T.rs; }
+#endif
+
 /* The primary device's coldest residents out until its count holds them again (a count that came down). */
 static void evict_over(void) {
     size_t n = (size_t)T.c.layers * T.c.experts;
@@ -1107,6 +1463,7 @@ void vkt_stream_lend(void) {
         else for (int k = 0; k < 3; k++) if (v->t[k]) coli_vk_tensor_free(v->t[k]);
     }
     free(T.st); T.st = NULL;
+    raw_close();   /* lent room is the residents': the arena goes back with the slots made in it */
     T.st_lent = T.st_n; T.st_n = 0; T.lends++;
     T.dmax[0] += T.st_lent; T.max_resident += T.st_lent;
 }
@@ -1118,6 +1475,9 @@ void vkt_stream_unlend(void) {
  * only the room they left empty is still to come. */
 size_t vkt_stream_room(void) {
     if (!T.on || !T.st_ok || T.st) return 0;
+    /* raw slots: the room lent residents hold is the pool's, and makes none of the arena */
+    const size_t raw = raw_room();
+    if (raw) return raw;
     int held = T.st_lent ? T.dres[0] + T.dque[0] - (T.dmax[0] - T.st_lent) : 0;
     int make = T.st_slots - (held > 0 ? held : 0);
     return make > 0 ? (size_t)make * T.exp_bytes : 0;
@@ -1129,14 +1489,16 @@ static int st_alloc(void) {
     T.st = calloc((size_t)T.st_slots, sizeof(VStage));
     if (!T.st) { T.st_ok = 0; return 0; }
     int H = T.c.hidden, F = T.c.inter, n = 0;
+    raw_open();
     for (int i = 0; i < T.st_slots; i++) {
         VStage *v = &T.st[n];
         int ok = 1;
         for (int k = 0; k < 3 && ok; k++) {
             int fmt = k < 2 ? T.form[0].gu_fmt : T.form[0].dn_fmt, gs = k < 2 ? T.form[0].gu_gs : T.form[0].dn_gs;
             uint8_t *rows; size_t stride; float *sc;
-            ok = coli_vk_tier_tensor_pad(0, &v->t[k], fmt, k < 2 ? H : F, k < 2 ? F : H, gs, pad_w_max(k == 2), pad_s_max(k == 2),
-                                         &rows, &stride, &sc);
+            ok = T.raw ? st_raw_tensor(&v->t[k], fmt, k < 2 ? H : F, k < 2 ? F : H, gs)
+                       : coli_vk_tier_tensor_pad(0, &v->t[k], fmt, k < 2 ? H : F, k < 2 ? F : H, gs, pad_w_max(k == 2),
+                                                 pad_s_max(k == 2), &rows, &stride, &sc);
             if (!ok) v->t[k] = NULL;
         }
         if (ok) v->ex = coli_vk_xb_expert(v->t[0], v->t[1], v->t[2]);
@@ -1230,6 +1592,7 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
         if (nl) { st_fill_group(layer, le, ls, nl, got, NULL, half); for (int j = 0; j < nl; j++) ok[li[j]] = got[j]; }
         return;
     }
+    if (T.raw) { st_fill_raw(layer, eids, slots, n, ok); return; }
     double ms = 0;
     /* A device upload group can exceed the RAM cache. Consume each cache-sized
      * batch completely before loading the next, which may reuse those RAM slots.
@@ -3320,6 +3683,18 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
             fprintf(stderr, ", %llu host pool experts copied into the slots (%s)", T.pc_experts, human(T.pc_bytes, hc, sizeof hc));
         }
     }
+    if (T.rs.experts || T.rs.fallbacks) {
+        const VktRawStats d = {T.rs.experts - T.rs_rep.experts, T.rs.bytes - T.rs_rep.bytes,
+                               T.rs.fallbacks - T.rs_rep.fallbacks, T.rs.ms - T.rs_rep.ms};
+        T.rs_rep = T.rs;
+        fprintf(stderr, " | raw slots: this %s %llu experts, %.1f MB from the drives into VRAM in %.3f s (%.2f GB/s), "
+                "%llu through RAM; the run %llu experts, %.1f MB (%.2f GB/s), %llu through RAM (%llu without a plan, "
+                "%llu at an offset the device cannot bind, %llu after a failed read)",
+                scope, d.experts, (double)d.bytes / 1e6, d.ms / 1e3, d.ms > 0 ? (double)d.bytes / d.ms / 1e6 : 0.0,
+                d.fallbacks, T.rs.experts, (double)T.rs.bytes / 1e6,
+                T.rs.ms > 0 ? (double)T.rs.bytes / T.rs.ms / 1e6 : 0.0, T.rs.fallbacks, T.raw_noplan, T.raw_misfit,
+                T.raw_failed);
+    }
     if (T.dmax[2]) {
         ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
         char hh[32], hb[32];
@@ -3504,6 +3879,8 @@ void vkt_shutdown(void) {
         }
         for (int i = 0; T.st && i < T.st_n; i++) if (T.st[i].ex) coli_vk_xb_expert_free(T.st[i].ex);
     }
+    raw_close();
+    vr_stop();
     pthread_mutex_destroy(&T.mx); pthread_cond_destroy(&T.cv); pthread_cond_destroy(&T.cv_room); pthread_cond_destroy(&T.cv_done);
     /* the slot table outlives the tier by one shutdown: a prefetch worker may be in
      * vkt_ram_first with the pointer it read before this */

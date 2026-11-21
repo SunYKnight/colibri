@@ -177,6 +177,27 @@ typedef struct {
     const void *gs, *us, *ds;
 } VktExpertSrc;
 
+/* Raw slots (COLI_VK_VRAMIO, vk_tier.c "raw slots"): where one expert's bytes are in its files, as reads a
+ * streaming slot takes straight from a drive. A read is a range rounded out to 4096 on both sides that lands at
+ * a multiple of 4096 in the slot, so a tensor sits `its file offset - the read's` past the read's place. */
+#define VKT_RAW_READS 6
+#define VKT_RAW_DRIVES 8
+typedef struct {
+    int fd;                        /* opened O_DIRECT, on a file system whose direct reads go to the drive */
+    int drive;                     /* 0..VKT_RAW_DRIVES-1: the reads of a drive share a reader thread */
+    uint64_t file_off, len;        /* multiples of 4096 */
+    uint64_t need;                 /* the bytes of len that must arrive: a file may end inside the rounding */
+    uint64_t at;                   /* where in the slot, a multiple of 4096 */
+} VktRawRead;
+typedef struct {
+    int nread;
+    VktRawRead read[VKT_RAW_READS];
+    uint64_t rows[3], scales[3];   /* in the slot: gate, up and down's rows, and their ue8m0 bytes */
+} VktRawPlan;
+/* The experts and file bytes read from the drives into the device's memory so far, the time those reads took
+ * in ms, and the experts a raw slot took through RAM instead (its fallback). */
+typedef struct { unsigned long long experts, bytes, fallbacks; double ms; } VktRawStats;
+
 typedef struct {
     const char *engine;            /* names the [VK] tier lines */
     int layers, experts, hidden, inter, topk;
@@ -244,6 +265,13 @@ typedef struct {
      * device's memory a layer at a time (vk_dmoe.h): when the host pool will hold experts,
      * room for a layer's share of them comes out of the budget (vkt_stage_room). */
     int stage;
+    /* Optional, with load (COLI_VK_VRAMIO): an expert's bytes read from the drive into a streaming slot, never
+     * through RAM. raw_slot: the bytes a slot needs for any expert's plan. raw_plan: 1 = *p filled (load_ctx;
+     * the engine thread), 0 = this expert has no such reads (no copy of its files on a file system that
+     * qualifies), and load fetches it as before. For experts held as the checkpoint's FP4 rows and ue8m0
+     * scales (VKT_SRC_MXFP4_E8M0), whose file bytes are the device's rows. */
+    size_t raw_slot;
+    int (*raw_plan)(void *ctx, int layer, int eid, VktRawPlan *p);
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -316,6 +344,8 @@ double vkt_peak_ms(int reset);
 /* The bytes of streamed experts uploaded into the staging slots so far (the run's line's
  * stream total): a forward's share is the difference across it. */
 unsigned long long vkt_stream_bytes(void);
+/* Raw slots' totals so far; a forward's or a turn's share is the difference across it. */
+void vkt_raw_stats(VktRawStats *out);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -447,6 +477,7 @@ static inline void vkt_stream_unlend(void){}
 static inline size_t vkt_stream_room(void){return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline unsigned long long vkt_stream_bytes(void){return 0;}
+static inline void vkt_raw_stats(VktRawStats *o){o->experts=o->bytes=o->fallbacks=0;o->ms=0;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

@@ -545,6 +545,8 @@ TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_frami
 	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 \
 	test_ggml_quants test_gguf_c test_gq_dot
 TEST_EXCLUDE += test_vk_chain test_vk_memtype test_glm53_vk_f32
+# needs VK=1, a Vulkan device and a directory with direct I/O: make vk-raw-check VK=1 RAW_DIR=<dir>
+TEST_EXCLUDE += test_vk_raw
 # needs a CUDA device and the CUDA objects: make tests/test_cu_tier CUDA=1
 TEST_EXCLUDE += test_cu_tier
 # takes a fixture and the CPU build's logits on its command line (ci.yml, the int4 gs64 A/B step)
@@ -2528,6 +2530,15 @@ tests/bench_host_pairs$(EXE): tests/bench_host_pairs.c $(VK_OBJ)
 vk-tier-check: tests/test_vk_tier$(EXE)
 	./tests/test_vk_tier$(EXE) shaders/qmatmul.spv
 	./tests/test_vk_tier$(EXE) shaders/qmatmul.spv host-pairs
+# The tier's raw streaming slots (vk_tier.c, COLI_VK_VRAMIO) against its ordinary slots, bit for bit. Its file
+# needs direct I/O (RAW_DIR, not a tmpfs); with /dev/vramio loaded the module's reads run too.
+tests/test_vk_raw$(EXE): tests/test_vk_raw.c $(VK_OBJ) $(VK_SPV)
+	@[ "$(VK)" = 1 ] || { echo "tests/test_vk_raw needs VK=1" >&2; exit 1; }
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
+RAW_DIR ?= .
+.PHONY: vk-raw-check
+vk-raw-check: tests/test_vk_raw$(EXE)
+	./tests/test_vk_raw$(EXE) shaders/qmatmul.spv $(RAW_DIR)
 
 # The dense chain's ops (vk_chain.c, shaders/chain_*.comp) against CPU references, on
 # a Vulkan device (CI: Lavapipe); like test_vk_tier it needs VK=1 and stays out of
