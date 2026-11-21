@@ -3082,6 +3082,11 @@ tests/test_mem_available$(EXE): tests/test_mem_available.c
 tests/test_exact_dot$(EXE): tests/test_exact_dot.c
 	$(CC) $(CFLAGS) tests/test_exact_dot.c -o tests/test_exact_dot$(EXE) $(LDFLAGS)
 
+# mxfp4_rows.h (DeepSeek V4.1's V41_FP4_KERNEL) against quant.h's matmul_mxfp4, byte for byte;
+# `./tests/test_mxfp4_rows bench` times both on one thread.
+tests/test_mxfp4_rows$(EXE): tests/test_mxfp4_rows.c mxfp4_rows.h quant.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_798_guards$(EXE): tests/test_798_guards.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 

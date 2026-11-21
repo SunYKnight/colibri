@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_FP4_KERNEL=1` (off by default) computes the routed fp4
+  experts the CPU keeps through `mxfp4_rows.h`: a layer's resident experts in
+  one parallel region with the SwiGLU and the routing weight inside (three
+  regions an expert before, those two serial between them), its rows taken in
+  chunks from a shared counter, and an expert with several rows decodes each
+  weight tile once for all of them over a packed tile of activations. The same
+  bits as `matmul_mxfp4` (`tests/test_mxfp4_rows`, the tiny fixture's logits).
+  One Zen 3 core, 2304 x 5120: 4 rows 3.69 -> 1.77 ms a matrix, 15 rows
+  14.1 -> 4.5. `V41_FP4_CHUNK` and `V41_FP4_AHEAD` tune it. Not measured on
+  the model yet.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
