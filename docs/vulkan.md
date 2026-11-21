@@ -3181,6 +3181,7 @@ experts came from the host pool (`135 streamed (135 of them copied from the host
 | `COLI_VK_DSV41_ATTN` | coalesced | deepseek_v41: `upstream` keeps `chain_dsv4.comp`'s sparse attention instead of `chain_dsattn.comp`'s (above). |
 | `COLI_VK_DSV41_ATTN_HG` | `8`; `2` below `COLI_VK_DSV41_ATTN_HG_ROWS` rows | `chain_dsattn.comp`'s heads per workgroup (2 to 32, a power of two). |
 | `COLI_VK_DSV41_ATTN_HG_ROWS` | `8` | deepseek_v41: a step of fewer rows (decode, a verify) takes the fewest heads per workgroup the tile allows, 32 workgroups for 64 heads; `0` keeps 8. |
+| `COLI_VK_MQATTN` | off | deepseek_v41: `1` takes a prompt chunk's sparse attention (8 rows or more) on `chain_mqattn.comp` (32 heads a workgroup, two tiled GEMMs per 128 list entries) instead of `chain_dsattn.comp`. |
 | `COLI_VK_DSV41_TOPK_RANGE` | `32768` | deepseek_v41: the indexer's columns a partial top-k takes; a row's scores pass through the scratch a range at a time, the ranges' lists merged (above). |
 | `COLI_VK_DSV41_WOA` | tiled | deepseek_v41: `upstream` keeps `wo_a` on `chain_hgemv.comp`'s GEMV per row instead of `chain_hgemm.comp`. |
 | `COLI_VK_CHAIN_HGEMV_FP8` | on | deepseek_v41: `0` keeps fp8 per-head rows below the tiled form's 8 (`wo_a` at decode, a verify's rows) on `chain_hgemv.comp` mode 0 (a byte a lane) instead of mode 2 (x staged once a workgroup, 16 bytes a lane). |

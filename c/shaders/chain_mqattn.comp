@@ -1,0 +1,207 @@
+#version 450
+// A prompt's sparse attention over listed kv rows that every head shares (MQA: DeepSeek
+// V4.1 Flash's window ring and compressed rows, a row both key and value), as two tiled
+// GEMMs per tile of listed rows (vk_chain.c, vkc_mqa_attn). chain_dsattn.comp gives a
+// workgroup 8 heads and every lane a dot of its own: one multiply-add per float it reads
+// from shared memory. Here a workgroup takes 32 heads of row s and the row's list in
+// tiles of NT = 128 entries:
+//   scores: S[32 x 128] = Q . K^T through hd in chunks of DC dims (Q's and K's chunks in
+//     shared memory), each lane 4 queries x 4 keys (queries qi + 8a, keys ki + 32b; qi =
+//     tid / 32, ki = tid % 32): 16 multiply-adds per 8 values read;
+//   online softmax per query over the tile (a 32-lane clustered max and sum: the lanes of
+//     a query hold its 128 keys), the weights into shared memory as [key][query];
+//   values: O[32 x hd] += P . K through the tile in chunks of VKC rows, each lane 4
+//     queries x 16 dims (queries 4g + i, g = tid / 32; dims 4 (c + 32 j), c = tid % 32):
+//     64 multiply-adds per 5 vec4 reads.
+// On a new maximum the sums and the denominator scale by exp(old - new).
+// out = O / (l + exp(sink - m)), m the largest score (-1e30 without one): chain_dsattn's
+// result, its sums in another order. A row with no entry gives 0.
+// The list: cnt entries at l_off + s*l_row; entry e < 0 skipped, e < nwin the window
+// ring's row e (win at w_off + e*hd), else compressed row e - nwin (cmp at c_off + (e -
+// nwin)*hd). A tile without an entry costs its list read alone (an early position's
+// selection half), and a tile's values stop at its last entry: both leave the sums as
+// they are. The order of the sums depends on the row's list alone, never on S or a slice.
+// Offsets and strides in floats, multiples of 4; hd a multiple of 128 up to 512; H a
+// multiple of 32. Subgroups of 32 or more (the clustered ops over a query's lanes).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer W4 { vec4 win4[]; };
+layout(std430, binding = 2) readonly buffer C4 { vec4 cmp4[]; };
+layout(std430, binding = 3) readonly buffer L3 { int l3[]; };
+layout(std430, binding = 4) readonly buffer P4 { float prm[]; };
+layout(std430, binding = 5) writeonly buffer O5 { vec4 out4[]; };
+
+layout(push_constant) uniform P { int v[16]; } p;
+
+const int DC = 64;            // dims a scores chunk
+const int VKC = 16;           // rows a values chunk
+const int NT = 128;           // entries a tile
+const int QG = 32;            // heads a workgroup
+const int VMAX = 128;         // vec4s a row at most (hd <= 512)
+const int DC4 = DC / 4, KS = DC4 + 1;          // a staged row's vec4s, padded
+const int KQ = (NT * DC4) / 256;                // K vec4s a lane stages a chunk
+const int QQ = (QG * DC4 + 255) / 256;         // Q vec4s a lane stages a chunk
+const int VQ = (VKC * VMAX) / 256;              // value vec4s a lane stages a chunk at most
+const int SA = (NT + QG) * KS > VKC * VMAX ? (NT + QG) * KS : VKC * VMAX;
+const int CMP = 0x40000000;   // kix: the row is cmp's (a buffer's vec4s stay below 2^30)
+
+shared vec4 sa[SA];           // scores phase: K's chunk, then Q's; values phase: the rows' chunk
+shared vec4 ps[NT * 8];       // the tile's weights: key n, queries 4g .. 4g+3 at n*8 + g
+shared int kix[NT];           // the tile's rows (vec4 offsets, CMP for cmp's), -1 skipped
+shared float s_al[QG], s_m[QG], s_l[QG];
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+// vec4 cc of the listed row b (kix's form); zeros for a skipped entry, whose weight is 0
+vec4 krow(int b, int cc) {
+    vec4 r = vec4(0.0);
+    if (b >= 0) {
+        if ((b & CMP) != 0) r = cmp4[(b ^ CMP) + cc];
+        else r = win4[b + cc];
+    }
+    return r;
+}
+
+void main() {
+    int S = p.v[0], H = p.v[1], hd = p.v[2], cnt = p.v[3];
+    int l_off = p.v[4], l_row = p.v[5], nwin = p.v[6], w_off = p.v[7], c_off = p.v[8];
+    int q_off = p.v[9], q_row = p.v[10], o_off = p.v[11], o_row = p.v[12], sink_off = p.v[13];
+    float scale = intBitsToFloat(p.v[14]);
+    int s = int(gl_WorkGroupID.y), h0 = int(gl_WorkGroupID.x) * QG;
+    if (s >= S) return;
+    int tid = int(gl_LocalInvocationID.x);
+    int qi = tid >> 5, ki = tid & 31;           // scores: queries qi + 8a, keys ki + 32b
+    int g = tid >> 5, c = tid & 31;             // values: queries 4g + i, dims 4 (c + 32j)
+    int hd4 = hd >> 2, JV = hd4 >> 5;
+    int lb = l_off + s * l_row;
+    int qb = (q_off + s * q_row + h0 * hd) >> 2;
+
+    vec4 o[4][4];
+    [[unroll]] for (int i = 0; i < 4; i++) [[unroll]] for (int j = 0; j < 4; j++) o[i][j] = vec4(0.0);
+    float m[4], l[4];
+    [[unroll]] for (int a = 0; a < 4; a++) { m[a] = -1.0e30; l[a] = 0.0; }
+
+    for (int t0 = 0; t0 < cnt; t0 += NT) {
+        if (tid < NT) {
+            int j = t0 + tid, e = j < cnt ? l3[lb + j] : -1;
+            kix[tid] = e < 0 ? -1 : e < nwin ? (w_off + e * hd) >> 2 : ((c_off + (e - nwin) * hd) >> 2) | CMP;
+        }
+        barrier();
+        // the tile's entries: a query's 32 lanes see all 128, so every lane the same count
+        int nk = -1;
+        [[unroll]] for (int b = 0; b < 4; b++) if (kix[ki + 32 * b] >= 0) nk = ki + 32 * b;
+        nk = subgroupClusteredMax(nk, 32u) + 1;
+        if (nk > 0) {
+            // scores through hd: the next chunk fetched into registers during the products
+            vec4 rk[KQ], rq[QQ];
+            [[unroll]] for (int i = 0; i < KQ; i++) {
+                int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                rk[i] = krow(kix[r], cc);
+            }
+            [[unroll]] for (int i = 0; i < QQ; i++) {
+                int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                rq[i] = u < QG * DC4 ? q4[qb + r * hd4 + cc] : vec4(0.0);
+            }
+            float acc[4][4];
+            [[unroll]] for (int a = 0; a < 4; a++) [[unroll]] for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
+            for (int d0 = 0; d0 < hd4; d0 += DC4) {
+                [[unroll]] for (int i = 0; i < KQ; i++) {
+                    int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                    sa[r * KS + cc] = rk[i];
+                }
+                [[unroll]] for (int i = 0; i < QQ; i++) {
+                    int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                    if (u < QG * DC4) sa[(NT + r) * KS + cc] = rq[i];
+                }
+                barrier();
+                int dn = d0 + DC4;
+                if (dn < hd4) {
+                    [[unroll]] for (int i = 0; i < KQ; i++) {
+                        int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                        rk[i] = krow(kix[r], dn + cc);
+                    }
+                    [[unroll]] for (int i = 0; i < QQ; i++) {
+                        int u = tid + 256 * i, r = u / DC4, cc = u - r * DC4;
+                        rq[i] = u < QG * DC4 ? q4[qb + r * hd4 + dn + cc] : vec4(0.0);
+                    }
+                }
+                [[unroll]] for (int cc = 0; cc < DC4; cc++) {
+                    vec4 qv[4], kv[4];
+                    [[unroll]] for (int a = 0; a < 4; a++) qv[a] = sa[(NT + qi + 8 * a) * KS + cc];
+                    [[unroll]] for (int b = 0; b < 4; b++) kv[b] = sa[(ki + 32 * b) * KS + cc];
+                    [[unroll]] for (int a = 0; a < 4; a++)
+                        [[unroll]] for (int b = 0; b < 4; b++) acc[a][b] += dot(qv[a], kv[b]);
+                }
+                barrier();
+            }
+            // the tile's softmax: a query's 128 keys on its 32 lanes
+            [[unroll]] for (int a = 0; a < 4; a++) {
+                float sc[4], tmax = NEG_INF;
+                [[unroll]] for (int b = 0; b < 4; b++) {
+                    sc[b] = kix[ki + 32 * b] >= 0 ? acc[a][b] * scale : NEG_INF;
+                    tmax = max(tmax, sc[b]);
+                }
+                tmax = subgroupClusteredMax(tmax, 32u);
+                float mn = max(m[a], tmax), al = exp(m[a] - mn), sum = 0.0;
+                int q = qi + 8 * a;
+                [[unroll]] for (int b = 0; b < 4; b++) {
+                    float w = exp(sc[b] - mn);
+                    sum += w;
+                    ps[(ki + 32 * b) * 8 + (q >> 2)][q & 3] = w;
+                }
+                l[a] = l[a] * al + subgroupClusteredAdd(sum, 32u);
+                m[a] = mn;
+                if (ki == 0) s_al[q] = al;
+            }
+            barrier();
+            [[unroll]] for (int i = 0; i < 4; i++) {
+                float al = s_al[4 * g + i];
+                [[unroll]] for (int j = 0; j < 4; j++) o[i][j] *= al;
+            }
+            // values through the tile's rows up to its last entry
+            vec4 rv[VQ];
+            int per = VKC * hd4;
+            [[unroll]] for (int i = 0; i < VQ; i++) {
+                int u = tid + 256 * i, r = u / hd4, cc = u - r * hd4;
+                rv[i] = u < per ? krow(kix[r], cc) : vec4(0.0);
+            }
+            for (int n0 = 0; n0 < nk; n0 += VKC) {
+                [[unroll]] for (int i = 0; i < VQ; i++) { int u = tid + 256 * i; if (u < per) sa[u] = rv[i]; }
+                barrier();
+                int nn = n0 + VKC;
+                if (nn < nk) {
+                    [[unroll]] for (int i = 0; i < VQ; i++) {
+                        int u = tid + 256 * i, r = u / hd4, cc = u - r * hd4;
+                        rv[i] = u < per ? krow(kix[nn + r], cc) : vec4(0.0);
+                    }
+                }
+                [[unroll]] for (int n = 0; n < VKC; n++) {
+                    vec4 pw = ps[(n0 + n) * 8 + g];
+                    [[unroll]] for (int j = 0; j < 4; j++) {
+                        if (j < JV) {
+                            vec4 vv = sa[n * hd4 + c + 32 * j];
+                            o[0][j] += pw.x * vv; o[1][j] += pw.y * vv; o[2][j] += pw.z * vv; o[3][j] += pw.w * vv;
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+    if (ki == 0) {
+        [[unroll]] for (int a = 0; a < 4; a++) { s_m[qi + 8 * a] = m[a]; s_l[qi + 8 * a] = l[a]; }
+    }
+    barrier();
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        int q = 4 * g + i, h = h0 + q;
+        if (h < H) {
+            float den = s_l[q] + exp(prm[sink_off + h] - s_m[q]);
+            int ob = (o_off + s * o_row + h * hd) >> 2;
+            [[unroll]] for (int j = 0; j < 4; j++) if (j < JV) out4[ob + c + 32 * j] = o[i][j] / den;
+        }
+    }
+}

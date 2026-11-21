@@ -661,6 +661,14 @@ int vkc_dsv4_ready(void);
 typedef struct { int S, H, hd, cnt, l_off, l_row, nwin, w_off, c_off, q_off, q_row, o_off, o_row, sink_off, flags;
                  float scale; } VkcDsAttn;
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p);
+/* vkc_mqa_attn: vkc_dsv4_attn's attention for a prompt's rows through chain_mqattn.comp, 32
+ * heads of a row a workgroup as two tiled GEMMs per 128 list entries (the heads share every
+ * listed row: MQA); a tile without an entry is passed over, so a row costs what its list
+ * holds. The same fields and result, the sums in another order that the row's list alone
+ * decides (never S or a slice). 0 without the shader or outside its shapes, and the caller
+ * takes vkc_dsv4_attn: flags, H % 32, hd % 128 or past 512, offsets and strides off quads,
+ * subgroups below 32, shared memory below 64 KiB. */
+int vkc_mqa_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p);
 typedef struct { int nseg, per_row, rd, x_off, x_row, x_seg, cs_off, cs_row, inverse, flags; } VkcDsRope;
 int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p);
 typedef struct { int S, pos_base, ratio, P, D, overlap, kv_off, kv_row, sc_off, sc_row, ape_off, out_off, out_row,
@@ -985,6 +993,7 @@ typedef struct {
     unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
     unsigned long long ds_attn_dec;    /* of them, a step's few rows through chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC) */
+    unsigned long long mq_attn;        /* DeepSeek prompt attentions through chain_mqattn.comp (tiled) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long mhc_dec;        /* hyper-connection ops through chain_mhcd.comp (COLI_VK_MHC_DEC) */

@@ -121,6 +121,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   One Zen 3 core, 2304 x 5120: 4 rows 3.69 -> 1.77 ms a matrix, 15 rows
   14.1 -> 4.5. `V41_FP4_CHUNK` and `V41_FP4_AHEAD` tune it. Not measured on
   the model yet.
+- deepseek_v41: `COLI_VK_MQATTN=1` takes a prompt chunk's sparse attention
+  (8 rows or more, the KV mirrors whole) on `chain_mqattn.comp`
+  (`vkc_mqa_attn`), Hy4-flash's tiled kernel on this model's window ring and
+  compressed rows: 32 heads of a row a workgroup, scores and values as two
+  tiled GEMMs per 128 list entries, a tile without an entry passed over. Off
+  by default and not measured on this engine yet; decode steps keep
+  `chain_dsattn.comp`. `COLI_VK_CHAIN_BENCH=mqa` times both kernels.
+
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
