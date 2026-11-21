@@ -1339,6 +1339,7 @@ typedef struct {
      * the slot has eid -1 and is neither victim nor hit; the demand path finds it by pf_eid and waits. */
     int pf_eid, pf_pend;
     int pf_fresh;               /* holds a prefetched expert nobody has routed to yet */
+    int pf_depth;               /* layers ahead of its route the prefetch was issued (V41_LOOKAHEAD_DEPTH) */
 } Slot;
 
 /* The six buffers of a slot, in the order expert_read_list emits them. */
@@ -1353,7 +1354,9 @@ static uint8_t **slot_part(Slot *s, int part) {
     }
 }
 
-typedef struct { Slot *slot; int n, cap; } LCache;
+/* cap: the slots in use now. base and top: a prompt's and decode's (V41_CAP_DECODE; both cap without it).
+ * routed: the clock when the layer last routed, which the slots prefetched for its next route are newer than. */
+typedef struct { Slot *slot; int n, cap, base, top; uint64_t routed; } LCache;
 
 typedef struct {
     W8 wq_a, wq_b, wkv, wo_a, wo_b;
@@ -2158,9 +2161,29 @@ static void reader_pool_start(Model *m) {
     }
 }
 
-/* Reader stamps slot[i]->eid when *pendp[i] hits 0; pointers because prefetch counts live in slots, not by rank. */
+/* V41_LOOKAHEAD_DEPTH=d (default 0, at most V41_LOOK_DEEP): at layer L's pre-attention guess, also guess the experts
+ * of layers L+1..L+d from the same collapsed stream, each through its own FFN norm and router, and start their reads
+ * then. The guess for L alone leaves a read the time of one attention; measured, 66% of its prefetches were still
+ * landing when their expert was routed. A deeper guess is wrong more often and a wrong one costs a read and a slot,
+ * so: a layer's guesses never evict one another before its route, a deeper one leaves the nearest guess its slots
+ * (expert_prefetch), and a routed expert's read goes ahead of every guess still queued. The routers decide as
+ * before: reads move, no value does. The turn's stats give each depth's hits and waits. */
+#define V41_LOOK_DEEP 4
+static int v41_lookahead_depth(void) {
+    static int d = -1;
+    if (d < 0) {
+        const char *e = getenv("V41_LOOKAHEAD_DEPTH");
+        d = e ? atoi(e) : 0;
+        if (d < 0) d = 0;
+        if (d > V41_LOOK_DEEP) d = V41_LOOK_DEEP;
+    }
+    return d;
+}
+
+/* Reader stamps slot[i]->eid when *pendp[i] hits 0; pointers because prefetch counts live in slots, not by rank.
+ * front: ahead of the reads queued already and in this order (a routed expert's, before the guesses'). */
 static void expert_fetch_async_ptr(Model *m, const char *kind, int layer,
-                                   Slot *const *slot, const int *eid, int n, int *const *pendp) {
+                                   Slot *const *slot, const int *eid, int n, int *const *pendp, int front) {
     if (n <= 0) return;
     int total = 0;
     ExpertRead *list = xmalloc((size_t)n * V41_EXPERT_TENSORS * sizeof(ExpertRead),
@@ -2177,18 +2200,20 @@ static void expert_fetch_async_ptr(Model *m, const char *kind, int layer,
     pthread_mutex_lock(&g_rq_mx);
     /* a GGUF's expert is three tensors, the checkpoint's six */
     for (int i = 0; i < n; i++) *pendp[i] = at[i + 1] - at[i];
-    for (int i = 0; i < n; i++)
-        for (int k = at[i]; k < at[i + 1]; k++) {
-            /* The ring never fills in practice, but overwriting an unread job is a wrong answer, not a stall. */
-            while (g_rq_tail - g_rq_head >= (uint64_t)g_rq_cap)
-                pthread_cond_wait(&g_rq_done, &g_rq_mx);
-            RJob *j = &g_rq[g_rq_tail % (uint64_t)g_rq_cap];
-            j->rd = list[k];
-            j->pend = pendp[i];
-            j->slot = slot[i];
-            j->eid = eid[i];
-            g_rq_tail++;
-        }
+    for (int q = 0; q < total; q++) {
+        int k = front ? total - 1 - q : q, i = 0;
+        while (k >= at[i + 1]) i++;
+        /* The ring never fills in practice, but overwriting an unread job is a wrong answer, not a stall. */
+        while (g_rq_tail - g_rq_head >= (uint64_t)g_rq_cap)
+            pthread_cond_wait(&g_rq_done, &g_rq_mx);
+        /* the ring's size divides 2^64, so a head that steps back below zero keeps its place */
+        RJob *j = &g_rq[(front ? g_rq_head - 1 : g_rq_tail) % (uint64_t)g_rq_cap];
+        j->rd = list[k];
+        j->pend = pendp[i];
+        j->slot = slot[i];
+        j->eid = eid[i];
+        if (front) g_rq_head--; else g_rq_tail++;
+    }
     pthread_cond_broadcast(&g_rq_work);
     pthread_mutex_unlock(&g_rq_mx);
     free(at); free(list);
@@ -2199,7 +2224,7 @@ static void expert_fetch_async(Model *m, const char *kind, int layer,
                                int n, int *pend) {
     int **pendp = xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int *), "expert read counts");
     for (int i = 0; i < n; i++) pendp[i] = &pend[rank[i]];
-    expert_fetch_async_ptr(m, kind, layer, slot, eid, n, pendp);
+    expert_fetch_async_ptr(m, kind, layer, slot, eid, n, pendp, v41_lookahead_depth() > 0);
     free(pendp);
 }
 
@@ -2375,6 +2400,10 @@ static Slot *expert_slot_at(Model *m, LCache *cache, const char *kind, int layer
 }
 
 static uint64_t g_pf_issued, g_pf_used, g_pf_waited;
+/* The same by the depth that issued the prefetch (V41_LOOKAHEAD_DEPTH): issued, used, still in flight when routed,
+ * and guesses left unread because the layer's cache had no slot for them. */
+enum { PF_ISSUED, PF_USED, PF_WAITED, PF_NOSLOT, PF_N };
+static uint64_t g_pf_depth[V41_LOOK_DEEP + 1][PF_N];
 
 /* Wait for an in-flight prefetch; charged to t_disk because it is a disk wait that merely started earlier. */
 static void prefetch_wait(Model *m, Slot *s) {
@@ -2419,10 +2448,10 @@ static void expert_slots_at_pend(Model *m, LCache *cache, const char *kind, int 
         if (!found) continue;
         /* The queue lock makes a reader thread's published pointers visible; seeing eid set without it is not. */
         if (found->pf_pend > 0 || found->pf_fresh) {
-            if (found->pf_pend > 0) g_pf_waited++;
+            if (found->pf_pend > 0) { g_pf_waited++; g_pf_depth[found->pf_depth][PF_WAITED]++; }
             if (pend) state[k] = 1; else prefetch_wait(m, found);
         }
-        if (found->pf_fresh) { found->pf_fresh = 0; g_pf_used++; }
+        if (found->pf_fresh) { found->pf_fresh = 0; g_pf_used++; g_pf_depth[found->pf_depth][PF_USED]++; }
         found->used = ++m->clock;
         m->hits++;
         out[k] = found;
@@ -2442,6 +2471,7 @@ static void expert_slots_at_pend(Model *m, LCache *cache, const char *kind, int 
     /* With a queue the caller waits per expert, so the first is multiplied while the rest are in flight. */
     if (pend) expert_fetch_async(m, kind, layer, miss_slot, miss_eid, miss_rank, misses, pend);
     else expert_fetch(m, kind, layer, miss_slot, miss_eid, misses);
+    cache->routed = m->clock;
 }
 
 static void expert_slots_at(Model *m, LCache *cache, const char *kind, int layer,
@@ -2449,9 +2479,20 @@ static void expert_slots_at(Model *m, LCache *cache, const char *kind, int layer
     expert_slots_at_pend(m, cache, kind, layer, chosen, topk, out, NULL, NULL);
 }
 
+/* The slots a prefetch may take: the free ones and those pick_victim gives at step0. */
+static int prefetch_room(const LCache *cache, uint64_t step0) {
+    int room = cache->cap - cache->n;
+    for (int i = 0; i < cache->n; i++) {
+        const Slot *s = &cache->slot[i];
+        room += s->used <= step0 && s->eid >= 0 && s->pf_pend == 0;
+    }
+    return room;
+}
+
 /* Stream the pre-attention guess while attention runs; it names 81% of routed experts (chance 1.6%).
- * It only fills slots and the real router still decides, so a wrong guess costs a slot and bandwidth, not output. */
-static void expert_prefetch(Model *m, int layer, const int *guess, int k) {
+ * It only fills slots and the real router still decides, so a wrong guess costs a slot and bandwidth, not output.
+ * depth: the layers between the guess and its route (0: the layer's own, before its attention). */
+static void expert_prefetch(Model *m, int layer, const int *guess, int k, int depth) {
     LCache *cache = &m->cache[layer];
     /* The cache must hold k in-flight prefetches plus a step's n_activated pins, or pick_victim hits its fallback. */
     int need = k + m->c.n_activated;
@@ -2466,7 +2507,13 @@ static void expert_prefetch(Model *m, int layer, const int *guess, int k) {
                     g_rq_live, cache->cap, need);
         return;
     }
-    uint64_t step0 = m->clock;
+    /* With deeper guesses a layer is guessed several times before it routes. Its victims are then the slots older
+     * than its last route, so no guess evicts an earlier one's expert; a deeper guess stops while the nearest one
+     * still has its k slots beside the step's n_activated, and any guess stops rather than take the last of those
+     * (the count a route may need for its misses while every guess is still in flight). */
+    int deep = v41_lookahead_depth() > 0;
+    uint64_t step0 = deep ? cache->routed : m->clock;
+    int left = deep ? prefetch_room(cache, step0) - m->c.n_activated - (depth ? k : 0) : k;
     Slot *slot[64];
     int eid[64], n = 0;
     for (int j = 0; j < k; j++) {
@@ -2476,17 +2523,21 @@ static void expert_prefetch(Model *m, int layer, const int *guess, int k) {
             have = s->eid == e || (s->pf_pend > 0 && s->pf_eid == e);
         }
         if (have || tier_holds(m, "layers", layer, e)) continue;
+        if (left < 1) { g_pf_depth[depth][PF_NOSLOT]++; continue; }
+        left--;
         Slot *s = take_slot(m, cache, "layers", layer, step0);
         s->pf_eid = e;
         s->pf_fresh = 1;
+        s->pf_depth = depth;
         slot[n] = s; eid[n] = e; n++;
     }
     if (!n) return;
     /* A prefetch's pend lives in its slot: the demand path finds it by pf_eid, not by rank. */
     int *pend[64];
     for (int i = 0; i < n; i++) pend[i] = &slot[i]->pf_pend;
-    expert_fetch_async_ptr(m, "layers", layer, slot, eid, n, pend);
+    expert_fetch_async_ptr(m, "layers", layer, slot, eid, n, pend, 0);
     g_pf_issued += (uint64_t)n;
+    g_pf_depth[depth][PF_ISSUED] += (uint64_t)n;
 }
 
 /* ------------------------------------------------------------- loading ----- */
@@ -2536,10 +2587,30 @@ static void *expert_window(size_t bytes) {
     return window;
 }
 
+/* V41_CAP_DECODE=n: a layer's expert slots while tokens are decoded (default 0: --cap's, always). --cap leaves the
+ * host RAM a prompt's forward takes (v41_prefill_ram) free for good, and decode holds none of it: 44.5 of 62.7 GiB
+ * were resident at 56 slots. With n above --cap the slots past --cap are made at load (untouched windows are no
+ * memory), fill during decode as far as the free RAM goes (v41_cap_grow) and give their pages back before a prompt
+ * forward that needs them (v41_cap_give). Which experts RAM holds moves reads, never a value. The pages go back by
+ * madvise, so Linux only. */
+static int v41_cap_decode(int ecap) {
+    static int top = -1;
+    if (top < 0) {
+        const char *e = getenv("V41_CAP_DECODE");
+        top = e ? atoi(e) : 0;
+#ifndef __linux__
+        if (top > ecap) fprintf(stderr, "[v41] V41_CAP_DECODE: the slots' pages go back by madvise, on Linux only; "
+                                        "the cache keeps %d slots a layer\n", ecap);
+        top = 0;
+#endif
+    }
+    return top > ecap ? top : ecap;
+}
+
 /* One layer's expert cache. The DSpark stages route over their own, smaller expert set
  * but the experts themselves are the same shape, so the slots are too. */
 static void cache_init(Model *m, LCache *cache, int ecap, int stage) {
-    cache->cap = ecap; cache->n = 0;
+    cache->cap = cache->base = cache->top = ecap; cache->n = 0; cache->routed = 0;
     cache->slot = xcalloc((size_t)ecap, sizeof(Slot), "expert slots");
     for (int k = 0; k < ecap; k++) {
         Slot *s = &cache->slot[k];
@@ -2887,7 +2958,8 @@ static void model_load(Model *m, const char *snap, int ecap, int engram_cache_ro
     m->cache = xmalloc((size_t)c->n_layers * sizeof(LCache), "expert caches");
     for (int i = 0; i < c->n_layers; i++) {
         if (g_v41_dry) { memset(&m->cache[i], 0, sizeof(LCache)); continue; }   /* nothing is read */
-        cache_init(m, &m->cache[i], ecap, 0);
+        cache_init(m, &m->cache[i], v41_cap_decode(ecap), 0);
+        m->cache[i].cap = m->cache[i].base = ecap;   /* the slots past it: v41_cap_grow, at the first decode step */
     }
     spec_load(m, ecap);
     if (c->vision_layers > 0) {
@@ -4185,6 +4257,52 @@ static float *lookahead_scratch(int dim) {
     return buf;
 }
 
+/* V41_LOOKAHEAD_DEPTH's guesses: [j - 1][layer] is the one made j layers before the layer routes, with its hit
+ * count as g_lookahead's. */
+static int g_look_deep[V41_LOOK_DEEP][V41_MAX_LAYERS][MOE_TOPK_MAX];
+static int g_look_deep_valid[V41_LOOK_DEEP][V41_MAX_LAYERS];
+static uint64_t g_look_deep_named[V41_LOOK_DEEP], g_look_deep_routed[V41_LOOK_DEEP];
+
+/* Layer `layer`'s experts guessed `depth` layers early from its router's scores (overwritten), and their reads. */
+static void lookahead_deep(Model *m, int layer, int depth, float *scores) {
+    const Cfg *c = &m->c;
+    float w[MOE_TOPK_MAX];
+    moe_gate(m, &m->L[layer], c->n_routed, c->n_activated, scores, g_look_deep[depth - 1][layer], w);
+    g_look_deep_valid[depth - 1][layer] = 1;
+    if (v41_lookahead())
+        expert_prefetch(m, layer, g_look_deep[depth - 1][layer], v41_lookahead_k(c->n_activated), depth);
+}
+
+/* A decode step routed `layer`: how many of its experts each deeper guess had named. */
+static void lookahead_deep_count(int layer, const int *chosen, int topk) {
+    for (int j = 0; j < v41_lookahead_depth(); j++) {
+        if (!g_look_deep_valid[j][layer]) continue;
+        for (int k = 0; k < topk; k++)
+            for (int u = 0; u < topk; u++)
+                if (chosen[k] == g_look_deep[j][layer][u]) { g_look_deep_named[j]++; break; }
+        g_look_deep_routed[j] += (uint64_t)topk;
+        g_look_deep_valid[j][layer] = 0;
+    }
+}
+
+/* The turn's lookahead by depth, with V41_LOOKAHEAD_DEPTH: the routed experts each depth's guess named (depth 0:
+ * the counts the caller's line has) and what became of the reads it started. */
+static void lookahead_deep_report(uint64_t named0, uint64_t routed0) {
+    for (int j = 0; j <= v41_lookahead_depth() && v41_lookahead_depth() > 0; j++) {
+        uint64_t named = j ? g_look_deep_named[j - 1] : named0, routed = j ? g_look_deep_routed[j - 1] : routed0;
+        const uint64_t *p = g_pf_depth[j];
+        fprintf(stderr, "[v41] lookahead depth %d: %llu of %llu routed experts named (%.1f%%) | prefetch: %llu issued, "
+                        "%llu used (%.0f%%), %llu still in flight when routed, %llu without a slot\n",
+                j, (unsigned long long)named, (unsigned long long)routed,
+                routed ? 100.0 * (double)named / (double)routed : 0.0,
+                (unsigned long long)p[PF_ISSUED], (unsigned long long)p[PF_USED],
+                p[PF_ISSUED] ? 100.0 * (double)p[PF_USED] / (double)p[PF_ISSUED] : 0.0,
+                (unsigned long long)p[PF_WAITED], (unsigned long long)p[PF_NOSLOT]);
+        if (j) g_look_deep_named[j - 1] = g_look_deep_routed[j - 1] = 0;
+    }
+    memset(g_pf_depth, 0, sizeof g_pf_depth);
+}
+
 /* The MoE for a block of positions, expert-major.
  *
  * Position-major is the obvious reading and it is what this did: route a
@@ -4264,6 +4382,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
             g_lookahead_routed += (uint64_t)topk;
             g_lookahead_valid[layer] = 0;
         }
+        if (rows == 1 && n == 1 && layer >= 0 && layer < V41_MAX_LAYERS && !strcmp(kind, "layers"))
+            lookahead_deep_count(layer, chosen, topk);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */
             moe_vk_block(m, l, cache, kind, layer, topk, xc, rows, outc, chosen, weights, with_shared);
@@ -5221,6 +5341,133 @@ static void v41_prefill_ram(Model *m) {
     g_v41_block = fit;
 }
 
+/* ---- V41_CAP_DECODE: the expert slots past --cap, decode's only (v41_cap_decode) ---- */
+/* Host RAM the slots never take: what a decode turn itself still allocates (its positions' state, the n-gram rows). */
+#define V41_CAP_KEEP 1073741824.0
+static int g_v41_cap_due = 1;   /* no decode step yet since the last prompt forward: the slots may grow */
+
+/* What the process holds now, in bytes (rss_gb is its peak, a prompt's); 0 where the system does not say. */
+static double v41_rss_now(void) {
+    double bytes = 0;
+#ifdef __linux__
+    unsigned long long total = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        if (fscanf(f, "%llu %llu", &total, &resident) == 2) bytes = (double)resident * (double)sysconf(_SC_PAGESIZE);
+        fclose(f);
+    }
+#endif
+    return bytes;
+}
+/* The host RAM the engine may still take now, as v41_prefill_ram counts its room: MemAvailable, with RAM_GB at
+ * most RAM_GB less what the process holds, less the slots the caches have still to fill (`slot` bytes each). */
+static double v41_cap_room(Model *m, size_t slot) {
+    const char *rg = getenv("RAM_GB");
+    double room = compat_mem_available_gb() * 1e9, held = v41_rss_now();
+    if (rg && atof(rg) > 0 && held > 0 && atof(rg) * 1e9 - held < room) room = atof(rg) * 1e9 - held;
+    for (int i = 0; i < m->c.n_layers; i++)
+        if (m->cache[i].slot) room -= (double)(m->cache[i].cap - m->cache[i].n) * (double)slot;
+    size_t stage = 0;
+    for (int part = 0; m->spec.active && part < V41_EXPERT_TENSORS; part++) stage += (size_t)stage_part_bytes(m, part);
+    for (int i = 0; m->spec.active && i < m->c.n_mtp; i++)
+        room -= (double)(m->spec.cache[i].cap - m->spec.cache[i].n) * (double)stage;
+    return room;
+}
+/* Every prefetch in flight landed: no reader thread holds a slot after it. */
+static void prefetch_drain(Model *m) {
+    if (!g_rq_live) return;
+    pthread_mutex_lock(&g_rq_mx);
+    for (int busy = 1; busy; ) {
+        busy = 0;
+        for (int i = 0; i < m->c.n_layers && !busy; i++)
+            for (int k = 0; k < m->cache[i].n && !busy; k++) busy = m->cache[i].slot[k].pf_pend > 0;
+        if (busy) pthread_cond_wait(&g_rq_done, &g_rq_mx);
+    }
+    pthread_mutex_unlock(&g_rq_mx);
+}
+/* A slot's whole pages back to the kernel; the windows stay, and read as zeros until an expert lands again. */
+static void cache_slot_release(Model *m, Slot *s) {
+#ifdef __linux__
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (int part = 0; part < V41_EXPERT_TENSORS; part++) {
+        uintptr_t lo = ((uintptr_t)s->base[part] + page - 1) & ~(page - 1);
+        uintptr_t hi = ((uintptr_t)s->base[part] + (uintptr_t)slot_part_bytes(m, part) + ST_DIRECT_ALIGN) & ~(page - 1);
+        if (hi > lo && madvise((void *)lo, (size_t)(hi - lo), MADV_DONTNEED)) {
+            static int told;
+            if (!told++)
+                fprintf(stderr, "[v41] V41_CAP_DECODE: madvise could not give a slot's pages back (%s): its RAM stays "
+                                "held\n", strerror(errno));
+        }
+        *slot_part(s, part) = s->base[part];
+    }
+#endif
+    free(s->vk_rows);
+    s->vk_rows = NULL;
+    s->eid = -1; s->used = 0; s->pf_pend = s->pf_fresh = 0;
+    s->gt[0] = s->gt[1] = s->gt[2] = -1;
+}
+/* The first decode step after a prompt: the slots past --cap the free host RAM holds now beside V41_CAP_KEEP. They
+ * fill as experts are read; what a later prompt needs of them, v41_cap_give takes back. */
+static void v41_cap_grow(Model *m) {
+    const Cfg *c = &m->c;
+    g_v41_cap_due = 0;
+    int L = 0, was = 0, now = 0;
+    for (int i = 0; i < c->n_layers; i++) L += m->cache[i].slot && m->cache[i].top > m->cache[i].cap;
+    if (L) {
+        size_t slot = 0;
+        for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
+        double room = v41_cap_room(m, slot), per = (double)slot * L;
+        int add = room > V41_CAP_KEEP ? (int)((room - V41_CAP_KEEP) / per) : 0;
+        for (int i = 0; i < c->n_layers; i++) {
+            LCache *lc = &m->cache[i];
+            if (!lc->slot || lc->top <= lc->cap) continue;
+            was = lc->cap;
+            lc->cap = lc->cap + add < lc->top ? lc->cap + add : lc->top;
+            now = lc->cap;
+        }
+        if (now > was)
+            fprintf(stderr, "[v41] expert cache: %d slots a layer for decode, not %d (V41_CAP_DECODE: up to %d, a "
+                            "prompt's %d); %.2f GiB of host RAM were free for them\n", now, was, m->cache[0].top,
+                    m->cache[0].base, (room - V41_CAP_KEEP) / 1073741824.0);
+    }
+}
+/* A prompt forward of n rows is about to take its host RAM (v41_prefill_row_bytes): the slots past --cap give back
+ * what the free RAM lacks for it beside V41_CAP_KEEP, a layer's coldest experts first (pick_victim's order), the
+ * pages to the kernel. A prompt the free RAM holds leaves the cache as decode had it. */
+static void v41_cap_give(Model *m, int n) {
+    const Cfg *c = &m->c;
+    g_v41_cap_due = 1;
+    int L = 0, was = 0, now = 0, chain = 0, partial = 0, lw = 0;
+    for (int i = 0; i < c->n_layers; i++) L += m->cache[i].slot && m->cache[i].cap > m->cache[i].base;
+#ifdef COLI_VULKAN
+    chain = g_vk_chain != 0; partial = chain && g_v41_partial; lw = chain && v41c_lw_on();
+#endif
+    size_t slot = 0;
+    for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
+    double need = (double)n * (double)v41_prefill_row_bytes(m, chain, partial, lw) + V41_CAP_KEEP;
+    double room = L ? v41_cap_room(m, slot) : need, per = (double)slot * (L ? L : 1);
+    if (need > room) {
+        int cut = (int)((need - room) / per) + 1;
+        prefetch_drain(m);
+        for (int i = 0; i < c->n_layers; i++) {
+            LCache *lc = &m->cache[i];
+            if (!lc->slot || lc->cap <= lc->base) continue;
+            int cap = lc->cap - cut > lc->base ? lc->cap - cut : lc->base;
+            while (lc->n > cap) {   /* the coldest to the end of the filled slots, then out */
+                int v = pick_victim(m, lc, "layers", i, UINT64_MAX);
+                Slot gone = lc->slot[v];
+                lc->slot[v] = lc->slot[lc->n - 1];
+                lc->slot[--lc->n] = gone;
+            }
+            for (int k = cap; k < lc->cap; k++) cache_slot_release(m, &lc->slot[k]);
+            was = lc->cap; now = lc->cap = cap;
+        }
+        fprintf(stderr, "[v41] expert cache: %d slots a layer, not %d: a prompt forward of %d rows takes %.2f GiB of "
+                        "host RAM and %.2f GiB were free (V41_CAP_DECODE)\n", now, was, n,
+                (need - V41_CAP_KEEP) / 1073741824.0, (room - V41_CAP_KEEP) / 1073741824.0);
+    }
+}
+
 /* The prompt's tail past the cross-layer source (DeepSeek's "decoder SWA bounded replay"
  * in its deployment notes). From the first layer with compress_ratio 1 on
  * (20 in V4.1, n_prefill_layer there), the layers read the long context only from that
@@ -5282,6 +5529,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          const float *image_rows, int image_at, int image_h, int image_w,
                          const uint8_t *image_mask, int keep_rows) {
     Cfg *c = &m->c;
+    /* V41_CAP_DECODE: a prompt's forward takes its host RAM from decode's slots, the first step after it grows them */
+    if (n > 1 && !spec_batch) v41_cap_give(m, n);
+    else if (n == 1 && g_v41_cap_due) v41_cap_grow(m);
     int dim = c->dim, hc = c->hc_mult;
     int start_pos = m->pos;
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
@@ -5452,11 +5702,17 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             float w[MOE_TOPK_MAX];
             mvb(scores, &l->gate_w, probe);
             moe_gate(m, l, c->n_routed, c->n_activated, scores, g_lookahead[layer], w);
-            free(scores);
             g_lookahead_valid[layer] = 1;
             /* Stream the guessed experts while attention runs. */
             if (v41_lookahead())
-                expert_prefetch(m, layer, g_lookahead[layer], v41_lookahead_k(c->n_activated));
+                expert_prefetch(m, layer, g_lookahead[layer], v41_lookahead_k(c->n_activated), 0);
+            /* V41_LOOKAHEAD_DEPTH: the layers after it from the same stream, the nearest first */
+            for (int j = 1; j <= v41_lookahead_depth() && layer + j < c->n_layers && layer + j < V41_MAX_LAYERS; j++) {
+                rms_into(probe, collapsed, m->L[layer + j].ffn_norm.w, dim, c->norm_eps);
+                mvb(scores, &m->L[layer + j].gate_w, probe);
+                lookahead_deep(m, layer + j, j, scores);
+            }
+            free(scores);
             prof_add(P_LOOK, pt);
         }
         trace("attn_in", layer, branch_in + (size_t)trace_row * dim, dim);
@@ -5557,6 +5813,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     double head0 = now_s();
 #ifdef COLI_VULKAN
     int head_done = v41c_head(m, branch_in, n - t0, logits);
+    if (n_all == 1 && !spec_batch) v41c_tier_step(m, start_all + 1);   /* COLI_VK_TIER_DECODE_GB */
 #else
     int head_done = 0;
 #endif
@@ -6588,6 +6845,11 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         mir_bytes0[r] = g_mir_bytes[r];
         mir_reads0[r] = g_mir_nread[r];
     }
+#ifdef COLI_VULKAN
+    /* COLI_VK_TIER_DECODE_GB: decode's room back as the turn starts, so the driver counts the memory free
+     * again by the time the prompt's forward plans its chunks */
+    v41c_tier_prompt();
+#endif
     int n_prompt = tok_encode(tokenizer, (const char *)cmd->payload,
                               (int)cmd->payload_bytes, ids, c->max_positions + 1);
     int budget = serve_budget(n_prompt, cmd->max_tokens, c->max_positions,
@@ -7181,6 +7443,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                     (unsigned long long)g_lookahead_named, (unsigned long long)g_lookahead_routed,
                     100.0 * (double)g_lookahead_named / (double)g_lookahead_routed,
                     100.0 * c->n_activated / c->n_routed);
+            lookahead_deep_report(g_lookahead_named, g_lookahead_routed);
             g_lookahead_named = g_lookahead_routed = 0;
             /* used: prefetches then routed to; waited: still in flight, so attention did not hide the whole read. */
             if (g_pf_issued)
@@ -7378,11 +7641,12 @@ static void vk_ram_given(void *ctx, size_t bytes) {
         if (cap < c->n_activated) cap = c->n_activated;
         if (cap < lc->n) cap = lc->n;   /* slots filled already stay */
         if (cap > lc->cap) cap = lc->cap;
-        for (int k = cap; k < lc->cap; k++)   /* never read: their windows back (posix_memalign'd: _aligned_malloc on Windows) */
+        /* never read: their windows back (posix_memalign'd: _aligned_malloc on Windows), V41_CAP_DECODE's too */
+        for (int k = cap; k < lc->top; k++)
             for (int part = 0; part < V41_EXPERT_TENSORS; part++) {
                 compat_aligned_free(lc->slot[k].base[part]); lc->slot[k].base[part] = NULL; *slot_part(&lc->slot[k], part) = NULL;
             }
-        was = lc->cap; now = cap; lc->cap = cap;
+        was = lc->cap; now = cap; lc->cap = lc->base = lc->top = cap;
     }
     fprintf(stderr, "%s deepseek_v41: the tier's host pool took %.1f GiB of the RAM the expert cache was sized from: %d slots a layer, not %d\n", XT_TAG,
             bytes / 1073741824.0, now, was);
@@ -7898,6 +8162,7 @@ int main(int argc, char **argv) {
                         "verification path was NOT exercised\n");
         spec_failed = 1;
     }
+    if (v41_stats()) lookahead_deep_report(g_lookahead_named, g_lookahead_routed);
     vk_report();
 #ifdef COLI_VULKAN
     v41c_turn();

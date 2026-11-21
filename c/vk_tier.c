@@ -193,6 +193,9 @@ static struct {
     int st_ok, st_slots, st_n, st_per, st_half, st_rows_env, gemm_rows, st_par;
     int st_wcap;                          /* a sub-batch's work in GEMM rows (COLI_VK_TIER_SLICE) */
     int st_lent, lends;                   /* slots' worth of residents lent to decode (vkt_stream_lend) */
+    /* decode's growth (vkt_decode_grow): the residents' room it added (0: none now) and the tier as it was before:
+     * its budget, the pool's limit, the residents' room without the slots lent */
+    int dg_n, dg_dmax; size_t dg_budget, dg_lim; unsigned long long dg_grows, dg_backs;
     VStage *st;
     double bw_up, cpu_row_ms;             /* measured: bytes per ms into a slot; CPU ms per (row, expert) */
     int big, big_fail, big_n, big_taken, said_fwd;
@@ -1064,11 +1067,8 @@ unsigned long long vkt_stream_bytes(void) { return T.st_bytes; }
 /* a part of `rows` rows of one expert in GEMM rows: the GEMV route decodes the weights per row */
 static int st_work(int rows) { return rows >= T.gemm_rows ? rows : 4 * rows; }
 
-/* Decode streams nothing: between prompts the slots' room holds residents (vkt_stream_lend), and
- * the next streaming step takes it back, the coldest residents out, before the slots are made. */
-static void st_reclaim(void) {
-    if (!T.st_lent) return;
-    T.dmax[0] -= T.st_lent; T.max_resident -= T.st_lent; T.st_lent = 0;
+/* The primary device's coldest residents out until its count holds them again (a count that came down). */
+static void evict_over(void) {
     size_t n = (size_t)T.c.layers * T.c.experts;
     for (int over = T.dres[0] + T.dque[0] - T.dmax[0]; over > 0; over--) {
         size_t at = n; uint64_t lo = UINT64_MAX;
@@ -1089,6 +1089,13 @@ static void st_reclaim(void) {
     }
     pthread_mutex_lock(&T.mx); T.evict_pending = T.nevict; pthread_mutex_unlock(&T.mx);
     quiesce();
+}
+/* Decode streams nothing: between prompts the slots' room holds residents (vkt_stream_lend), and
+ * the next streaming step takes it back, the coldest residents out, before the slots are made. */
+static void st_reclaim(void) {
+    if (!T.st_lent) return;
+    T.dmax[0] -= T.st_lent; T.max_resident -= T.st_lent; T.st_lent = 0;
+    evict_over();
 }
 void vkt_stream_lend(void) {
     static int on = -1;
@@ -2917,6 +2924,74 @@ size_t vkt_give_back(size_t bytes) {
 #endif
 }
 
+/* ---- decode's growth ----------------------------------------------------------------------
+ * COLI_VK_TIER_DECODE_GB=g (default unset: off): the device memory the tier may hold while tokens are decoded,
+ * above its budget (COLI_VK_TIER_GB). The budget is what a prompt leaves the tier: a chunk's scratch, the KV
+ * mirrors and the head's copy come out of the same memory, and a tier sized past that cut a prompt's chunks to a
+ * few rows. Decode takes none of the scratch, so that memory stays free then: 1.9 GiB of 16 at 34k positions on a
+ * Radeon RX 6900 XT, beside a 2.0 GiB tier whose 96 experts carried 18% of the routes. With g set the engine
+ * offers the free device memory during decode (vkt_decode_grow: whole pool blocks, up to g in all, once the
+ * residents' room is full) and has the growth back before a prompt or a mirror's growth plans its memory
+ * (vkt_decode_shrink: the coldest blocks' residents leave the tier, the CPU computes them from then on). An
+ * expert runs on the device or the CPU as it is resident, as ever, so only the low bits follow the switch. The
+ * primary device's own memory, experts of one form: not with a second device, shared RAM, or a host pool that
+ * holds every expert. */
+#ifndef VKT_NO_GIVE_BACK
+size_t vkt_decode_want(void) {
+    static double goal = -1;
+    if (goal < 0) goal = env_gb("COLI_VK_TIER_DECODE_GB", 0) * 1073741824.0;
+    if (!T.on || T.dg_n || T.inflight || T.d2 || T.uma || T.full || T.per_layer || T.c.max_experts > 0 || !T.exp_bytes)
+        return 0;
+    if (goal <= (double)T.budget || T.dres[0] + T.dque[0] < T.dmax[0]) return 0;
+    return (size_t)(goal - (double)T.budget);
+}
+int vkt_decode_grow(size_t room) {
+    size_t want = vkt_decode_want();
+    const size_t blk = coli_vk_block_bytes((size_t)256 << 20);
+    if (want > room) want = room;
+    const long long per = T.exp_bytes ? (long long)(blk / T.exp_bytes) : 0;
+    const long long left = (long long)T.main_layers * T.c.experts - T.dmax[0];
+    long long nb = (long long)(want / blk);
+    if (per > 0 && nb * per > left) nb = (left + per - 1) / per;
+    if (per < 1 || nb < 1) return 0;
+    ColiVkPoolStats st; coli_vk_pool_stats(1, &st);
+    T.dg_lim = (size_t)(st.limit ? st.limit : st.total);
+    T.dg_budget = T.budget; T.dg_dmax = T.dmax[0] - T.st_lent;
+    T.dg_n = (int)(nb * per);
+    T.dmax[0] += T.dg_n; T.max_resident += T.dg_n; T.budget += (size_t)nb * blk; T.dg_grows++;
+    coli_vk_tier_pool_limit(T.dg_lim + (size_t)nb * blk);
+    char hb[32], hr[32];
+    fprintf(stderr, VKT_TAG " tier %s: decode: room for %d more experts (%s of the %s free beside the engine's; "
+            "COLI_VK_TIER_DECODE_GB), %d in all until a prompt\n", T.engine, T.dg_n,
+            human((double)nb * (double)blk, hb, sizeof hb), human((double)room, hr, sizeof hr), T.dmax[0]);
+    return T.dg_n;
+}
+size_t vkt_decode_shrink(void) {
+    if (!T.on || !T.dg_n || T.inflight) return 0;
+    pthread_mutex_lock(&T.mx);
+    while ((T.qn || T.busy) && T.th_on && !T.stop) pthread_cond_wait(&T.cv_done, &T.mx);
+    pthread_mutex_unlock(&T.mx);
+    quiesce();
+    ColiVkPoolStats st; coli_vk_pool_stats(1, &st);
+    /* the blocks the growth made: vkt_give_back empties that many, then brings the count down to its residents */
+    const size_t over = st.total > T.dg_lim ? (size_t)(st.total - T.dg_lim) : 0;
+    const int dmax = T.dmax[0], maxr = T.max_resident, res = T.dres[0];
+    const size_t gave = over ? vkt_give_back(over) : 0;
+    if (over && !gave) return 0;   /* their residents could not go now: the growth stays for the next call */
+    int to = T.dg_dmax + T.st_lent;
+    if (to > dmax) to = dmax;      /* a refused upload brought the count down meanwhile: that stands */
+    T.max_resident = maxr - (dmax - to); T.dmax[0] = to;
+    T.budget = T.dg_budget;
+    evict_over();
+    coli_vk_tier_pool_limit(T.dg_lim);
+    T.dg_n = 0; T.dg_backs++;
+    char hg[32];
+    fprintf(stderr, VKT_TAG " tier %s: decode's room back: %s of device memory, %d experts out of the tier, %d stay\n",
+            T.engine, human((double)gave, hg, sizeof hg), res - T.dres[0], T.dres[0]);
+    return gave;
+}
+#endif
+
 int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     if (T.on || !cfg) return 0;
     if (!vkt_wanted()) return 0;
@@ -3229,6 +3304,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
     if (T.c.extra_layers)
         fprintf(stderr, " | extra layers (%d): %llu of %llu routed experts on the device, resident %d (budget %d)",
                 T.c.extra_layers, T.extra_served, T.extra_routed, T.xres, T.xmax);
+    if (T.dg_grows) fprintf(stderr, " | decode's room: grown %llu times, taken back %llu", T.dg_grows, T.dg_backs);
     if (T.excl) fprintf(stderr, " | exclusive: %llu RAM copies of device experts given up first",
                         __atomic_load_n(&T.ram_gave, __ATOMIC_RELAXED));
     if (T.st_ok && T.st_steps) {

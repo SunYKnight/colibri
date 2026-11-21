@@ -107,6 +107,8 @@ typedef struct {
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate blocks and the index list, down */
     VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
     VkcBuf *lac, *lan, *lsc;                   /* the lookahead's collapse, norm and gate scores (v41c_look) */
+    VkcBuf *lsd[V41_LOOK_DEEP];                /* and the scores of the lnd layers after it (V41_LOOKAHEAD_DEPTH) */
+    int lnd;
     VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
     VkcBuf *dsd;                               /* a chunk's shared expert rows down (v41c_lw) */
 } V41Chain;
@@ -1159,9 +1161,18 @@ static int v41c_look(V41Chain *ch, Model *m, int i, int merge, unsigned long lon
     ColiVkTensor *g = v41c_wb(&m->L[i].gate_w);
     if (!g || !v41c_res(&ch->lac, D, VKC_DEV) || !v41c_res(&ch->lan, D, VKC_DEV) ||
         !v41c_res(&ch->lsc, c->n_routed, VKC_DOWN)) return 0;
+    /* V41_LOOKAHEAD_DEPTH: the chain's layers after it that have their router and scores' room here */
+    int nd = 0;
+    while (nd < v41_lookahead_depth() && i + nd + 1 < ch->lo + ch->n && i + nd + 1 < V41_MAX_LAYERS &&
+           v41c_wb(&m->L[i + nd + 1].gate_w) && v41c_res(&ch->lsd[nd], c->n_routed, VKC_DOWN)) nd++;
+    ch->lnd = nd;
     VkcMhc co = {1, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, 0, 0, c->norm_eps, c->hc_eps, 0.f};
     if (!vkc_mhc_norm(ch->xs, ch->hpa, ch->prm, ch->lac, ch->lan, &co, (int)ch->o_fn[i], c->norm_eps) ||
         !vkc_matmul(g, ch->lan, 0, ch->lsc, 0, 1)) return -1;
+    /* the same collapse through each of those layers' FFN norm and router, in this frame: no submission more */
+    for (int j = 1; j <= nd; j++)
+        if (!v41c_norm(ch, ch->lac, 0, D, ch->o_fn[i + j], ch->lan, 0, D, 1, D, c->norm_eps) ||
+            !vkc_matmul(v41c_wb(&m->L[i + j].gate_w), ch->lan, 0, ch->lsd[j - 1], 0, 1)) return -1;
     if (merge && (*serial = vkc_mark())) return 2;
     if (!vkc_submit(0)) return -1;
     *serial = vkc_serial();
@@ -1175,9 +1186,13 @@ static int v41c_look_take(V41Chain *ch, Model *m, int i, int lk, unsigned long l
     float *scores = xmalloc((size_t)c->n_routed * sizeof(float), "lookahead scores"), w[MOE_TOPK_MAX];
     memcpy(scores, vkc_ptr(ch->lsc), (size_t)c->n_routed * sizeof(float));
     moe_gate(m, &m->L[i], c->n_routed, c->n_activated, scores, g_lookahead[i], w);
-    free(scores);
     g_lookahead_valid[i] = 1;
-    if (v41_lookahead()) expert_prefetch(m, i, g_lookahead[i], v41_lookahead_k(c->n_activated));
+    if (v41_lookahead()) expert_prefetch(m, i, g_lookahead[i], v41_lookahead_k(c->n_activated), 0);
+    for (int j = 1; j <= ch->lnd; j++) {
+        memcpy(scores, vkc_ptr(ch->lsd[j - 1]), (size_t)c->n_routed * sizeof(float));
+        lookahead_deep(m, i + j, j, scores);
+    }
+    free(scores);
     return 1;
 }
 /* RoPE on interleaved pairs from this chunk's tables (ch->cs): nseg segments, per_row a row */
@@ -1724,6 +1739,39 @@ static int v41c_merged(V41Chain *ch, Model *m, const V41Fwd *f, int c0, int top,
     }
     return ok;
 }
+/* ---- the tier's room in decode (COLI_VK_TIER_DECODE_GB; vk_tier.c, vkt_decode_grow) -------
+ * The engine's part, which knows what else the device memory is for. The tier may grow once a prompt's scratch is
+ * back and the head's copy is up: from the fifth decode step after a prompt, tried every eighth step until it
+ * took (the tier fills first, the free memory moves), into what the driver's budget has free beside v41c_spare
+ * and one pool block. The growth goes back before v41c_plan and v41c_rows_free read that budget: when a turn
+ * starts, at a prompt's forward, and V41C_TIER_AHEAD positions before a kv_source layer's mirrors grow in decode
+ * (mirrors planned beside the grown tier would be split, for good); within four times that it does not grow. */
+#define V41C_TIER_AHEAD 64
+static int g_v41c_tier_steps;                 /* decode steps since the last prompt */
+/* 1 when a mirror this chain keeps grows within `ahead` positions of E, or its mirrors are not planned yet */
+static int v41c_mirror_near(const V41Chain *ch, const Model *m, int E, int ahead) {
+    const Cfg *c = &m->c;
+    int near = ch->nsl && !ch->planned;
+    for (int i = 0; i < c->n_layers && !near; i++) {
+        int r = c->compress_ratio[i];
+        if (!c->kv_source[i] || r < 1 || (!v41c_own(ch, i) && !ch->ccap[i])) continue;
+        int host = c->max_positions / r, want = (E + ahead) / r;
+        near = ch->ccap[i] < (want < host ? want : host);
+    }
+    return near;
+}
+/* a decode step that ended at position E is through, its head too */
+static void v41c_tier_step(Model *m, int E) {
+    V41Chain *ch = g_v41c;
+    int at = g_v41c_tier_steps++;
+    if (at < 4 || at % 8 != 4 || !g_vk_chain || !ch || !ch->ok || ch->failed || g_v41c2 || !vkt_decode_want()) return;
+    if ((v41c_head_on() && !v41c_head_bytes(m)) || v41c_mirror_near(ch, m, E, 4 * V41C_TIER_AHEAD)) return;
+    double used = 0, bud = 0;
+    if (!coli_vk_mem_budget(&used, &bud)) return;
+    double room = (bud - used) * 1e9 - (double)v41c_spare() - (double)coli_vk_block_bytes((size_t)256 << 20);
+    if (room > 0) vkt_decode_grow((size_t)room);
+}
+static void v41c_tier_prompt(void) { g_v41c_tier_steps = 0; vkt_decode_shrink(); }
 
 /* One chain's layers (lo..lo+n-1, on its device, current) for n rows of streams h
  * (positions start..), from h and pre_mix (the mix of the FFN site before its first
@@ -1741,6 +1789,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     const char *nmc = v41c_name(ch);
     if (hi < L) all = 1;
     if (spec && n > W) return 0;                           /* the undo rows: one window at most */
+    if (!ch->d && n > 1 && !spec) v41c_tier_prompt();
+    else if (!ch->d && v41c_mirror_near(ch, m, E, V41C_TIER_AHEAD)) vkt_decode_shrink();
     if (!v41c_plan(ch, m, E, !spec && n > 1)) {
         fprintf(stderr, "[VK] %s chain: device memory for the split's compressed rows refused; the CPU runs the layers\n", nmc);
         v41c_off(ch);
