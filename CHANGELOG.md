@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: three switches for decode, each off by default and not measured
+  yet. `V41_LOOKAHEAD_DEPTH=d` guesses the experts of the d layers after a
+  layer's own from the same pre-attention stream and starts their reads then
+  (66% of the nearest guess's prefetches were still landing when routed); the
+  turn's stats get a `[v41] lookahead depth j:` line a depth.
+  `V41_CAP_DECODE=n` gives the expert cache up to n slots a layer while tokens
+  are decoded and takes the slots past `--cap` back (`madvise`) before a
+  prompt forward the free host RAM does not hold. `COLI_VK_TIER_DECODE_GB=g`
+  lets the Vulkan tier grow into the free device memory during decode, up to g
+  in all, and has the growth back before a prompt or a growing KV mirror plans
+  its memory. Tokens of the tiny fixtures unchanged with each.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the

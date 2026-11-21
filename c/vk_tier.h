@@ -400,12 +400,23 @@ int  vkt_score(int layer, uint64_t *score);
  * out of the tier; the tier then holds that much less. Between steps, on the engine's
  * thread. The bytes released, 0 when none could be. */
 size_t vkt_give_back(size_t bytes);
+/* Decode's growth (COLI_VK_TIER_DECODE_GB, vk_tier.c): the engine's part. Between steps, on its thread.
+ *   vkt_decode_want    the device bytes a growth would take now; 0: off, grown, or the residents' room not full
+ *   vkt_decode_grow    room: the device bytes the engine leaves it now; the experts' room it added (0 none)
+ *   vkt_decode_shrink  before the engine plans device memory for a prompt or a growing KV mirror: the growth
+ *                      back, its residents out of the tier; the bytes released */
+size_t vkt_decode_want(void);
+int  vkt_decode_grow(size_t room);
+size_t vkt_decode_shrink(void);
 #else
 static inline int vkt_host_pool_on(void){return 0;}
 static inline size_t vkt_stage_room(void){return 0;}
 static inline int vkt_dev_host(int l,uint8_t *h){(void)l;(void)h;return -1;}
 static inline int vkt_score(int l,uint64_t *s){(void)l;(void)s;return -1;}
 static inline size_t vkt_give_back(size_t b){(void)b;return 0;}
+static inline size_t vkt_decode_want(void){return 0;}
+static inline int vkt_decode_grow(size_t r){(void)r;return 0;}
+static inline size_t vkt_decode_shrink(void){return 0;}
 typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const float *sg, *su, *sd; int gsgu, gsd; } VktHostExpert;
 static inline int vkt_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
 static inline int vkt_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
