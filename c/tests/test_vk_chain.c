@@ -4698,7 +4698,9 @@ static void test_fp8_codes(void) {
  * 2400 compressed rows, 512 of them listed) and wo_a matrices of their own come round (16 of
  * 33 MiB): a Radeon RX 6900 XT's 128 MiB cache holds one layer's rows from the token before no
  * more than the model's does. COLI_VK_BENCH_CASE=<k> runs one case, COLI_VK_BENCH_CNT sets
- * the list's entries (640; a layer without compressed rows has 128). */
+ * the list's entries (640; a layer without compressed rows has 128), COLI_VK_BENCH_ITERS the
+ * Sinkhorn rounds. On a card shared with another process the short cases came out up to
+ * half again as long in some runs (the split 6.4 or 9.3 us): take several. */
 #define DSDEC_NL 40
 #define DSDEC_NW 16
 typedef struct {
