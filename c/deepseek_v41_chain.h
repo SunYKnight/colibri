@@ -1984,6 +1984,17 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         int pending = 0, top = v41c_top(m, ch, c0, nr, n);
         if (f.merge) { ok = v41c_merged(ch, m, &f, c0, top, cand_out, look, er); pending = top > lo; }
         for (int i = lo; i < top && ok && !f.merge; i++) {
+            /* a served prompt's STOP or CANCEL between two layers of a chunk too: a prompt of one chunk has no
+             * other place to stop, and the reply an idle prefill reads (V41_IDLE_REPLY) is one chunk: checked
+             * between chunks only, the request that stops it waits for all its layers (151 rows: 11 s). The frame
+             * the layer before opened goes out as it is and every frame is waited for; the caller starts over as
+             * above. A merged decode step (V41_CHAIN_MERGE) is one row and never a served prompt forward. */
+            if (i > lo && coli_prompt_break()) {
+                if (!vkc_finish()) goto lost;
+                free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+                vkc_slice(slice_was);
+                return 0;
+            }
             Layer *l = &m->L[i];
             if (pending) { ok = v41c_ffn_post(ch, m, nr); pending = 0; }   /* the FFN branch of the layer before */
             ok = ok && v41c_lead(ch, m, i, &f, er);

@@ -465,6 +465,7 @@ and costs the contention. Anything that tries again has to start from that.
 | `V41_PREFILL_TAIL` | the exact tail (2414 rows on V4.1) | how many of a prompt's last rows the layers after layer 20 run on (see "The prompt's tail"). Unset: the exact tail, the same bits as every row. `0` runs every row; a smaller number (DeepSeek serves with 140) is faster and approximate. |
 | `V41_PREFILL_CHUNK` | 8192 | positions a text prefill runs per forward. A startup line says what a forward's rows take in host RAM against the room, and lowers a block past it (see "Vulkan" below). |
 | `V41_CHAIN_LAYERWISE` | 0 | `VK=1` with the dense chain: `1` runs a prompt forward of more chunks than one layer by layer, a layer's routed experts once for all its rows (see "Vulkan" below). |
+| `V41_IDLE_REPLY` | 0 | `1`: after a chat turn the gateway sends the conversation up to the end of the reply as the next request will render it, and the engine prefills it from a checkpoint while it waits (a resumed prefill, never the state the decode left); the next turn restores that state and reads only its new message. Stopped between two layers by the next command. `V41_IDLE_REPLY_MAX` (4096) bounds the rows of one idle prefill. |
 | `V41_SPEC_FORCE` | unset | oracle mode only: draft the reference's tokens (`1`), corrupt the last one (`2`), use the head's own (`3`), corrupt the first one (`4`) or a different one each round (`5`), to exercise the verification path on a fixture whose draft head is random. |
 
 ## Vulkan (`VK=1`)

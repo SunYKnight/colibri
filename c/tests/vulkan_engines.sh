@@ -3607,6 +3607,13 @@ family_deepseek_chain() {
   V41_CHAIN_LAYERWISE=1 COLI_VK_TIER=0 DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest \
     tests.test_dsv41_prefill_tail.PrefillTailChainTest || fail "chain deepseek_v41: the prompt's tail layer by layer"
   echo "OK chain deepseek_v41 the prompt's tail layer by layer: the logits of every row's run, fewer ops"
+  # a reply prefilled in idle time (V41_IDLE_REPLY) is one chunk: the request that follows stops it between two
+  # layers of that chunk, and the reply read to its end is restored as a cold prefill's state
+  for lw in 0 1; do
+    V41_CHAIN_LAYERWISE=$lw DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest \
+      tests.test_dsv41_idle_reply.Dsv41IdleReplyChainTest || fail "chain deepseek_v41: the idle reply (layerwise=$lw)"
+  done
+  echo "OK chain deepseek_v41 the idle reply: a one-chunk prefill stopped between two layers, its state a cold prefill's"
   FAULT_BACK=100 v41_gate "chain deepseek_v41 device lost in the prompt" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
   FAULT_BACK=8 v41_gate "chain deepseek_v41 device lost between drafts" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
   # a GGUF's block types: the trunk on the chain, the experts in the tier, as the file has them

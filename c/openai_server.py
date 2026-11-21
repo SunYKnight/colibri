@@ -4526,6 +4526,38 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
     return "".join(prompt)
 
 
+def idle_reply_on():
+    """V41_IDLE_REPLY (default off; deepseek_v41.c reads the same variable and documents it): after a
+    chat turn the engine gets the conversation as the next request will start, reply included, and
+    prefills it while nothing is asked."""
+    try:
+        return ARCH == "deepseek_v41" and int(os.environ.get("V41_IDLE_REPLY", "0")) != 0
+    except ValueError:
+        return False
+
+
+def render_dsv41_idle_reply(messages, reply, enable_thinking=False, reasoning_effort=None, tools=None,
+                            tool_choice=None):
+    """The next request's prompt up to the end of `reply`, the assistant message just sent.
+
+    Rendered as that request itself, with a probe for its new user turn, and cut where the turn
+    opens: whether a past turn keeps its reasoning depends on the turns after it (render_chat_dsv41),
+    so the prompt that produced the reply does not say how the reply will read as history. The
+    reasoning goes in only if this client has sent a past turn's back (resends_reasoning); on a
+    first turn that is not known and the client is taken for one that does not. A wrong guess costs
+    an idle prefill nothing uses: the engine compares token ids before it restores a state.
+    """
+    past = {"role": "assistant", "content": reply.get("content") or ""}
+    if reply.get("tool_calls"):
+        past["tool_calls"] = reply["tool_calls"]
+    if reply.get("reasoning_content") and resends_reasoning(messages):
+        past["reasoning_content"] = reply["reasoning_content"]
+    probe = "idle-reply-" + uuid.uuid4().hex
+    text = render_chat_dsv41(messages + [past, {"role": "user", "content": probe}], enable_thinking,
+                             reasoning_effort, tools, tool_choice)
+    return text[:text.rindex(DSV41_USER + probe)]
+
+
 # ---- continuing an unfinished assistant turn (COLI_CONTINUE_ASSISTANT) ----------------
 # A trailing `assistant` message means "continue writing this turn", not "here is a turn I
 # already finished". The official template says exactly that, and says it in one place --
@@ -7642,6 +7674,21 @@ class Engine:
                                    "prompt", "invalid_value") from value
                 raise value
 
+    def idle_prefill(self, prompt):
+        """SUBMIT idle=1 (deepseek_v41.c, v41_idle_prefill): a prompt the engine reads while it has
+        nothing else to do, and drops when its next command arrives. No pending entry: nobody
+        waits for its DONE or ERROR CANCELLED, and the dispatcher discards the frames of an id it
+        does not hold. The header's max_tokens, temperature and top_p only satisfy the codec."""
+        payload = prompt.encode("utf-8")
+        with self.pending_lock:
+            request_id = str(self.next_request_id)
+            self.next_request_id += 1
+        with self.write_lock:
+            _write_all(self.process.stdin,
+                       f"SUBMIT {request_id} 0 {len(payload)} 1 0 1 idle=1\n".encode() + payload + b"\n",
+                       "SUBMIT")
+            self.process.stdin.flush()
+
     def close(self):
         with self.pending_lock:
             if self.closed:
@@ -9165,7 +9212,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
                    enable_thinking=False, audio=None, image=None,
-                   add_generation_prompt=True, compaction=None):
+                   add_generation_prompt=True, compaction=None, reply_prefix=None):
         # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
         # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
         # tool results into `prompt`, so level 2 is the full conversation the engine saw.
@@ -9330,6 +9377,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 if compaction:
                     reply["compaction"] = compaction
                 self.send_json(200, reply, request_id, queue_headers)
+                if chat:
+                    self.idle_reply(reply_prefix, choice["message"])
                 return
 
             stream_object = "chat.completion.chunk" if chat else object_name
@@ -9382,13 +9431,20 @@ class APIHandler(BaseHTTPRequestHandler):
                     if time.time() - last_write[0] >= KA_GAP:
                         event(ping)
 
+            # the reply as the client assembles it from the deltas, for idle_reply
+            sent = None if reply_prefix is None else {"content": [], "reasoning_content": []}
+
             def emit(text):
+                if sent is not None:
+                    sent["content"].append(text)
                 choice = ({"index": 0, "delta": {"content": text}, "logprobs": None,
                            "finish_reason": None} if chat else
                           {"index": 0, "text": text, "logprobs": None, "finish_reason": None})
                 event([choice])
 
             def emit_reasoning(text):     # thinking → reasoning_content deltas (chat only)
+                if sent is not None:
+                    sent["reasoning_content"].append(text)
                 event([{"index": 0, "delta": {"reasoning_content": text},
                         "logprobs": None, "finish_reason": None}])
 
@@ -9565,7 +9621,26 @@ class APIHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except OSError:
                         pass
+            if sent is not None and connected:
+                self.idle_reply(reply_prefix, {"content": "".join(sent["content"]),
+                                               "reasoning_content": "".join(sent["reasoning_content"]),
+                                               "tool_calls": calls if tools else []})
             # close_connection was already set when the 200 was committed (#597 item 3).
+
+    def idle_reply(self, render, reply):
+        """V41_IDLE_REPLY: send the engine the conversation up to the reply just delivered, as the
+        next request will start (render_dsv41_idle_reply), to prefill until that request comes.
+
+        Called with the admission still held, so the text is in the engine's pipe before the next
+        request's SUBMIT, which is what stops the prefill. With a request already queued there is
+        no idle time to use. The response is out by now: a text that does not render or reach the
+        engine is reported here and the next request prefills the reply itself, as without this."""
+        if render is None or self.server.scheduler.snapshot()["queued"]:
+            return
+        try:
+            self.server.engine.idle_prefill(render(reply))
+        except (APIError, OSError, RuntimeError) as error:
+            sys.stderr.write(f"[api] idle reply not sent to the engine: {error}\n")
 
     def client_disconnected(self):
         try:
@@ -9682,11 +9757,16 @@ class APIHandler(BaseHTTPRequestHandler):
             exceeded = self._context_pressure(body, prompt) if compact and attempt == 0 else None
             if exceeded is None:
                 try:
+                    reply_prefix = None
+                    if (idle_reply_on() and image is None and add_generation_prompt
+                            and self.server.kv_slots == 1):
+                        reply_prefix = lambda reply, history=expanded: render_dsv41_idle_reply(
+                            history, reply, enable_thinking, reasoning_effort, tools, tool_choice)
                     self.generation(body, prompt, request_id, True, tools, tool_choice,
                                     enable_thinking=enable_thinking,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
-                                    image=image, compaction=report)
+                                    image=image, compaction=report, reply_prefix=reply_prefix)
                     return
                 except APIError as error:
                     context = getattr(error, "context", None)
