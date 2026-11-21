@@ -437,6 +437,15 @@ int vkc_mhc_ready(void);
 typedef struct { int S, H, D, iters, x_off, x_row, m_off, m_row, hp_off, hp_row, y_off, y_row, prm_off, n;
                  float eps, hc_eps, lim; } VkcMhc;
 int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p);
+/* A collapse and the RMSNorm of its output: y[s] = c[s] * r * w, c the VKC_MHC_COLLAPSE of p
+ * (its y_off and y_row place both c in col and the result in y), r = 1 / sqrt(mean(c[s]^2) +
+ * eps), w the D weights at w_off in prm. The two ops through col, or with COLI_VK_MHC_DEC's 2
+ * one dispatch that leaves col alone (D up to 6144): the same bits. */
+int vkc_mhc_norm(VkcBuf *x, VkcBuf *hp, VkcBuf *prm, VkcBuf *col, VkcBuf *y, const VkcMhc *p, int w_off, float eps);
+/* VKC_MHC_POST with the branch a + b (both [S][D] at m_off, m_row = D): the sum into `sum`
+ * and the write back from it, or with COLI_VK_MHC_DEC's 4 one dispatch that leaves `sum`
+ * alone: the same bits. */
+int vkc_mhc_post2(VkcBuf *x, VkcBuf *a, VkcBuf *b, VkcBuf *sum, VkcBuf *hp, VkcBuf *y, const VkcMhc *p);
 /* Inkling's ops, their pipelines made on first use (an engine checks *_ready at setup:
  * a build without the shader keeps every other op, and that engine's chain off).
  * chain_sconv.comp (mode 0: the depthwise causal short convolution, residual inside, in
@@ -861,6 +870,25 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
  * queries is through, while the device runs its own part in the next frame. */
 unsigned long long vkc_serial(void);
 int vkc_wait_serial(unsigned long long serial);
+/* Marks: a point in the open frame the host can wait for while the rest of the frame runs
+ * on, so a host round trip in the middle of a layer costs no submission. vkc_mark() records
+ * it (everything recorded before it done and visible to the host, then a Vulkan event of the
+ * frame's own, VKC_MARKS a frame) and returns its handle; 0: no mark, the caller ends the
+ * frame there as before (the frame's marks are used up, the device made no event, or events
+ * did not show before their frame's end on this driver four times: off for the run, a line
+ * says so). vkc_mark_wait(h) polls the event beside the frame's fence for the chain's spin
+ * (COLI_VK_CHAIN_SPIN_US), then waits for the frame: 1 once the mark is passed, 0 on a lost
+ * device. The frame itself is waited for when its slot comes round (vkc_begin), or by
+ * vkc_finish. */
+#define VKC_MARKS 4
+unsigned long long vkc_mark(void);
+int vkc_mark_wait(unsigned long long mark);
+/* vkc_hold(fn, u): fn(u) runs once before the open frame is next ended, whoever ends it
+ * (the caller's vkc_submit, a cut by vkc_slice, vkc_finish). An engine that records a frame
+ * ahead of data the host still writes into a buffer the frame reads sets it to the step that
+ * writes the data: the frame cannot reach the device before. vkc_hold(NULL, NULL) takes it
+ * back. */
+void vkc_hold(void (*fn)(void *), void *u);
 /* ---- the decision engines' encoders (chain_enc.comp) ---------------------------------
  * Laya's ModernBERT and decision head (laya.c) and GLiNER2.5-Decide's DeBERTa-v3
  * (gliner_decide.c) as one recorded forward: no cache, no state, every row of a request
@@ -956,15 +984,27 @@ typedef struct {
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
     unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
+    unsigned long long ds_attn_dec;    /* of them, a step's few rows through chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
+    unsigned long long mhc_dec;        /* hyper-connection ops through chain_mhcd.comp (COLI_VK_MHC_DEC) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
+    unsigned long long marks;          /* points the host waited for inside a frame (vkc_mark) */
+    unsigned long long mark_misses;    /* of them, those whose event showed only with the frame's end */
+    double gemv_bytes;                 /* weight bytes the GEMVs read (a matrix's rows times the rows of x) */
+    double gemv_ms;                    /* COLI_VK_CHAIN_PROF: device time of the GEMV kinds and the per-head weight
+                                        * blocks (a decode step's: all GEMVs; a prompt's blocks are tiled) */
     unsigned long long frames_timed;   /* frames whose span the timestamps measured */
     double frame_ms, frame_max_ms;     /* their total and the longest, on the device */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */
 void vkc_prof_print(void);
+/* The profile's device time so far by kind of op: ms[k] and, with name, name[k] for k below
+ * the count returned (at most VKC_PROF_KINDS); 0 without COLI_VK_CHAIN_PROF. An engine takes
+ * the difference over the steps it wants apart (a turn's decode steps). */
+#define VKC_PROF_KINDS 32
+int vkc_prof_kinds(double *ms, const char **name);
 
 #ifdef __cplusplus
 }

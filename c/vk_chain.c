@@ -102,6 +102,7 @@ typedef struct {
     VkQueryPool qp; int nq; unsigned char kind[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF: a timestamp after each op */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
     VkQueryPool tq; int timed;        /* the frame's first and last timestamps (vkc_frame_peak) */
+    VkEvent ev[VKC_MARKS]; int nev;   /* its marks (vkc_mark): made on first use, reset when the frame comes back */
 } VkcFrame;
 
 typedef struct {
@@ -158,6 +159,7 @@ typedef struct {
     VkPipeline adg[VKC_ADG_MAX]; int adg_hd[VKC_ADG_MAX], adg_gq[VKC_ADG_MAX], adg_kv[VKC_ADG_MAX], nadg;   /* its grouped mode's */
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
+    VkShaderModule mod_mhcd; VkPipeline mhcd; int mhcd_tried;   /* chain_mhcd.comp (COLI_VK_MHC_DEC), made on first use */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
@@ -188,6 +190,8 @@ typedef struct {
     double fpeak;                     /* the longest frame since vkc_frame_peak(1), ms */
     long long slice; double fwork;    /* vkc_slice: a frame's budget, and what the open frame holds */
     int deep;                         /* vkc_slice (1) or vkc_slice_step (0): all VKC_FRAMES in flight */
+    int marks_off;                    /* vkc_mark gives none: no event, or they showed too late (mark_misses) */
+    void (*hold_fn)(void *); void *hold_u;   /* vkc_hold: before the open frame is ended */
 } VkcCtx;
 /* One context per device (vkc_device): 0 the primary, 1 COLI_VK_DEV2's, for the layers an
  * engine places there. Every call works on the current device's; a buffer remembers its
@@ -514,6 +518,18 @@ static uint32_t kc_shared_limit(void) {
 #ifndef VKC_SANITIZED
 #define VKC_SANITIZED 0
 #endif
+/* COLI_VK_CHAIN_FP8_LOADS=4: an fp8 row's lanes (chain_gemv.comp fmt 12, chain_hgemv.comp mode 2)
+ * issue four 16-byte loads before the first is used, as the int8 rows do, instead of two: a
+ * lane that waits for each load in turn leaves the memory short of loads in flight (an RTX
+ * 3070, int8 8192 x 2048: 81 -> 48 us a matrix). The steps go into the same sums in the same
+ * order, so a row's bits are those of two loads. Off (2) unless set. The kernel alone on a
+ * Radeon RX 6900 XT (tests/test_vk_chain, COLI_VK_CHAIN_BENCH=1 COLI_VK_BENCH_FMTS=12, V4.1
+ * Flash's shapes, the card shared with another process): 240 to 320 GB/s with two loads, within
+ * 8% of that either way with four; not measured in a decode step yet. */
+static int32_t fp8_loads(void) {
+    const char *e = getenv("COLI_VK_CHAIN_FP8_LOADS");
+    return e && atoi(e) == 4 ? 4 : 2;
+}
 int vkc_init(void) {
     if (KC.ready) return !KC.lost;
     if (!coli_vk_core_dev(g_kd, &KC.core)) return 0;
@@ -569,10 +585,11 @@ int vkc_init(void) {
         }
         if (!(e && *e == '0') && xs >= 256 && (KC.mod_gemv4 = load_module(KC.core.spv_path, "chain_gemv.spv"))) {
             /* and its variant for a row past the staging, x read from its buffer */
-            VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-            int32_t v[3] = {xs, 0, 1}, vx[3] = {xs, 1, 1}, vn[3] = {xs, 0, 4}, vxn[3] = {xs, 1, 4};
-            VkSpecializationInfo si = {3, me, sizeof v, v}, six = {3, me, sizeof vx, vx},
-                                 sin = {3, me, sizeof vn, vn}, sixn = {3, me, sizeof vxn, vxn};
+            VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+            int32_t fl = fp8_loads();
+            int32_t v[4] = {xs, 0, 1, fl}, vx[4] = {xs, 1, 1, fl}, vn[4] = {xs, 0, 4, fl}, vxn[4] = {xs, 1, 4, fl};
+            VkSpecializationInfo si = {4, me, sizeof v, v}, six = {4, me, sizeof vx, vx},
+                                 sin = {4, me, sizeof vn, vn}, sixn = {4, me, sizeof vxn, vxn};
             if ((KC.gemv4 = make_pipe(KC.mod_gemv4, &si))) KC.gemv4_xs = xs;
             KC.gemv4x = KC.gemv4 ? make_pipe(KC.mod_gemv4, &six) : VK_NULL_HANDLE;
             /* a verify's rows: COLI_VK_CHAIN_GEMV_NR=1 keeps them a workgroup each */
@@ -667,9 +684,9 @@ int vkc_init(void) {
         int xs = ((int)pp.limits.maxComputeSharedMemorySize - 4096) / 16;
         if (xs > 1024) xs = 1024;
         if (!(e && *e == '0') && xs >= 256) {
-            int32_t v = xs;
-            VkSpecializationMapEntry me = {0, 0, 4};
-            VkSpecializationInfo si = {1, &me, 4, &v};
+            int32_t v[2] = {xs, fp8_loads()};
+            VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+            VkSpecializationInfo si = {2, me, sizeof v, v};
             if ((KC.hgemv4 = make_pipe(KC.mmod[PM_HGEMV], &si))) KC.hgemv4_xs = xs;
         }
     }
@@ -814,6 +831,8 @@ static int frame_wait(VkcFrame *f) {
             for (int i = 1; i < f->nq; i++) {
                 uint64_t d = (ts[i] - ts[i - 1]) & (KC.ts_mask == 0xffffffffu ? ~0ull : (uint64_t)KC.ts_mask);
                 KC.prof_ms[f->kind[i]] += (double)d * KC.ts_period / 1e6; KC.prof_n[f->kind[i]]++;
+                if (f->kind[i] == PK_GEMV8 || f->kind[i] == PK_GEMV || f->kind[i] == PK_MLAW)
+                    KC.st.gemv_ms += (double)d * KC.ts_period / 1e6;
                 if (f->shape[i]) { KC.prof_sh_ms[f->shape[i] - 1] += (double)d * KC.ts_period / 1e6; KC.prof_sh_n[f->shape[i] - 1]++; }
             }
         f->nq = 0;
@@ -872,6 +891,8 @@ int vkc_begin(void) {
     int i = (int)(KC.serial % (KC.slice > 0 && KC.deep ? VKC_FRAMES : VKC_RING));
     VkcFrame *f = &KC.fr[i];
     if (!frame_wait(f)) return 0;
+    for (int k = 0; k < f->nev; k++) vkResetEvent(KC.dev, f->ev[k]);   /* the frame is back: nothing sets them now */
+    f->nev = 0;
     frame_reclaim(f);
     if (vkResetCommandBuffer(f->cmd, 0) != VK_SUCCESS) { lose("command buffer reset", VK_ERROR_DEVICE_LOST); return 0; }
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -904,6 +925,11 @@ int vkc_begin(void) {
 }
 int vkc_submit(int wait) {
     if (KC.cur < 0) return vkc_ready();
+    if (KC.hold_fn) {   /* the host's step this frame was recorded ahead of (vkc_hold) */
+        void (*fn)(void *) = KC.hold_fn;
+        KC.hold_fn = NULL;
+        fn(KC.hold_u);
+    }
     VkcFrame *f = &KC.fr[KC.cur];
     barrier_now(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     if (f->tq) vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->tq, 1);
@@ -1674,6 +1700,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         ok = record(KC.gemm[path], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + KC.gemm_bm[path] - 1) / KC.gemm_bm[path]),
                     (uint32_t)((S + KC.gemm_bn[path] - 1) / KC.gemm_bn[path]), 1);
     else ok = record(KC.pipe[P_GEMV], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + 7) / 8), (uint32_t)S, 1);
+    if (ok && path < 0) KC.st.gemv_bytes += (double)ti->rowWords * 4.0 * ti->O * S;
     KC.st.matmuls += ok; KC.st.gemms += ok && path >= 0;
     return ok;
 }
@@ -2338,6 +2365,16 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
     const char *e8 = f == 12 ? getenv("COLI_VK_CHAIN_HGEMV_FP8") : NULL;
     while (pc.lpr < 64 && pc.lpr * 16 < ti.rowWords / 4) pc.lpr *= 2;
     while (pc.rpw > 16 && (int64_t)p->H * ((p->n + pc.rpw - 1) / pc.rpw) < 512) pc.rpw /= 2;
+    /* COLI_VK_HGEMV_RPW=<rows> (off unless set): mode 2's rows a workgroup. The rule above
+     * halves 64 while fewer than 512 workgroups would remain, which leaves DeepSeek V4.1
+     * Flash's wo_a (8 groups of 1024 rows of 4096) 16 rows: each of its 512 workgroups stages
+     * 16 KiB of x for 64 KiB of weights. A row's lanes and their sums do not depend on the
+     * rows beside it, so the bits are the same at any value (tests/test_vk_chain compares
+     * them). A Radeon RX 6900 XT, wo_a of 16 layers in turn (COLI_VK_CHAIN_BENCH=dsdec, the
+     * card shared with another process): 16 rows 211 us a layer (160 GB/s of weights), 64
+     * 133, 128 97 (343 GB/s), 256 135. */
+    const char *er = getenv("COLI_VK_HGEMV_RPW");
+    if (er && atoi(er) > 0 && atoi(er) <= 65535) pc.rpw = atoi(er);
     int m2 = !hp && !p->trans && f == 12 && KC.hgemv4 && !(e8 && *e8 == '0') && ti.gs >= 16 && !(ti.gs & (ti.gs - 1)) &&
              ti.rowWords % 4 == 0 && ti.I % 4 == 0 && ti.I <= 4 * KC.hgemv4_xs && p->x_off % 4 == 0 &&
              p->x_row % 4 == 0 && p->x_seg % 4 == 0 && (p->n + pc.rpw - 1) / pc.rpw <= 65535;
@@ -2364,6 +2401,7 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
         } else if (!record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, p->trans ? (uint32_t)p->H : (uint32_t)wg,
                            (uint32_t)n, 1))
             return 0;
+        if (!hp) KC.st.gemv_bytes += (double)ti.rowWords * 4.0 * p->H * p->n * n;
         slice_used(per * n);
         r0 += n;
     }
@@ -2492,6 +2530,35 @@ int vkc_kda_rec_flags(int KD, VkcBuf *m, VkcBuf *f, VkcBuf *b, VkcBuf *g, VkcBuf
 
 /* ---- manifold-constrained hyper-connections (chain_mhc.comp) ------------------------ */
 int vkc_mhc_ready(void) { return vkc_ready() && KC.mpipe[PM_MHC]; }
+/* COLI_VK_MHC_DEC (off unless set; a sum of 1, 2 and 4, 7 for all three): chain_mhcd.comp's
+ * forms of the hyper-connection ops. Each does chain_mhc.comp's operations in the same order
+ * on every value, so the bits are the same (tests/test_vk_chain compares them, the tiny
+ * models' logits too); without the shader the ops stay as they are.
+ *   1  the split's Sinkhorn rounds on a thread's own values, hp[] written once at the end
+ *      (four streams: DeepSeek V4.1's and GLM-5.3's; other counts keep chain_mhc.comp).
+ *      chain_mhc.comp runs them on hp[] in its buffer, a store and a load again per value
+ *      and round, each load waiting for the store before it.
+ *   2  a collapse and the RMSNorm of its output in one dispatch (vkc_mhc_norm), nothing
+ *      stored in between: a site's entry and the lookahead's.
+ *   4  the write back with the branch the sum of two buffers (vkc_mhc_post2) instead of an
+ *      add into the branch first: the FFN's routed sum and shared expert.
+ * A Radeon RX 6900 XT, DeepSeek V4.1 Flash's decode shapes (4 streams of 5120, 20 rounds),
+ * the kernels alone in a frame, each waiting for the one before (tests/test_vk_chain,
+ * COLI_VK_CHAIN_BENCH=dsdec; the card shared with another process): the split 164 us a row
+ * -> 6.4 to 9.3 (the rounds themselves about 1), collapse and norm 13.6 -> 7.9 to 12, add
+ * and write back 3.9 -> 2.5 to 3.8; a layer's eight mHC dispatches and three site norms
+ * 357 us -> 35 to 44. */
+static VkShaderModule opt_module(const char *file);
+static int mhcd_on(int bit) {
+    const char *e = getenv("COLI_VK_MHC_DEC");
+    if (!e || !(atoi(e) & bit)) return 0;
+    if (!KC.mhcd && !KC.mhcd_tried) {
+        KC.mhcd_tried = 1;
+        if ((KC.mod_mhcd = opt_module("chain_mhcd.spv"))) KC.mhcd = make_pipe(KC.mod_mhcd, NULL);
+    }
+    return KC.mhcd != VK_NULL_HANDLE;
+}
+typedef struct { int mode; VkcMhc b; int b_off, b_row, w_off; float neps, post; } MhcdPC;
 int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p) {
     KC.kind = PK_MHC;
     if (!KC.mpipe[PM_MHC] || mode < 0 || mode > 4 || p->S < 0 || (mode != 4 && (p->H < 1 || p->H > 8 || p->D < 1))) return 0;
@@ -2499,9 +2566,42 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
     struct { int mode; VkcMhc b; } pc = {mode, *p};
     VkcBind bd[5] = {B(x, 0), B(m, 0), B(hp, mode == 0), B(prm, 0), B(y, mode != 0)};
     uint64_t n = mode == 4 ? (uint64_t)p->n : mode == 2 ? (uint64_t)p->S * p->H * p->D : (uint64_t)p->S * p->D;
+    if (mode == 0 && p->S > 0 && p->H == 4 && mhcd_on(1)) {
+        MhcdPC dc = {0, *p, 0, 0, 0, 0.f, 0.f};
+        int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
     if (mode == 0) return p->S == 0 || record(KC.mpipe[PM_MHC], bd, 5, &pc, sizeof pc, (uint32_t)p->S, 1, 1);
     uint32_t gx, gy; grid((n + 255) / 256, &gx, &gy);
     return n == 0 || record(KC.mpipe[PM_MHC], bd, 5, &pc, sizeof pc, gx, gy, 1);
+}
+int vkc_mhc_norm(VkcBuf *x, VkcBuf *hp, VkcBuf *prm, VkcBuf *col, VkcBuf *y, const VkcMhc *p, int w_off, float eps) {
+    if (p->S > 0 && p->H >= 1 && p->H <= 8 && p->D >= 1 && p->D <= 256 * 24 && KC.mpipe[PM_MHC] && mhcd_on(2)) {
+        KC.kind = PK_MHC;
+        MhcdPC dc = {1, *p, 0, 0, w_off, eps, 1.f};
+        VkcBind bd[5] = {B(x, 0), B(NULL, 0), B(hp, 0), B(prm, 0), B(y, 1)};
+        int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
+    VkcNorm np = {p->S, p->D, 1, p->y_off, p->y_row, p->D, p->y_off, p->y_row, p->D, w_off, 0, 0, eps, 1.f};
+    return vkc_mhc(VKC_MHC_COLLAPSE, x, NULL, hp, NULL, col, p) && vkc_norm(col, prm, y, &np);
+}
+int vkc_mhc_post2(VkcBuf *x, VkcBuf *a, VkcBuf *b, VkcBuf *sum, VkcBuf *hp, VkcBuf *y, const VkcMhc *p) {
+    if (p->S < 0 || p->H < 1 || p->H > 8 || p->D < 1 || p->m_row != p->D) return 0;
+    uint64_t n = (uint64_t)p->S * p->H * p->D;
+    if (n > 0 && KC.mpipe[PM_MHC] && mhcd_on(4)) {
+        KC.kind = PK_MHC;
+        MhcdPC dc = {2, *p, p->m_off, p->m_row, 0, 0.f, 0.f};
+        VkcBind bd[6] = {B(x, 0), B(a, 0), B(hp, 0), B(NULL, 0), B(y, 1), B(b, 0)};
+        uint32_t gx, gy; grid((n + 255) / 256, &gx, &gy);
+        int ok = record(KC.mhcd, bd, 6, &dc, sizeof dc, gx, gy, 1);
+        KC.st.mhc_dec += ok;
+        return ok;
+    }
+    VkcEw add = {VKC_EW_ADD, p->S * p->D, p->D, 1, 0, 1, p->m_off, p->m_off, p->m_off, 0, 0, 1.f};
+    return vkc_ew(sum, a, b, NULL, NULL, &add) && vkc_mhc(VKC_MHC_POST, x, sum, hp, NULL, y, p);
 }
 
 /* ---- attention residuals and SiTU-GLU (chain_ares.comp) ---------------------------- */
@@ -3651,6 +3751,12 @@ void vkc_layer_free(ColiVkTensor **const *t, int nt, VkcBuf **const *b, int nb) 
     for (int i = 0; i < nb; i++) if (b[i] && *b[i]) { vkc_free(*b[i]); *b[i] = NULL; }
 }
 
+_Static_assert(PK_N <= VKC_PROF_KINDS, "vkc_prof_kinds: the caller's arrays hold every kind");
+int vkc_prof_kinds(double *ms, const char **name) {
+    if (!KC.prof) return 0;
+    for (int k = 0; k < PK_N; k++) { ms[k] = KC.prof_ms[k]; if (name) name[k] = pk_name[k]; }
+    return PK_N;
+}
 void vkc_prof_print(void) {
     if (!KC.prof) return;
     double tot = 0; for (int k = 0; k < PK_N; k++) tot += KC.prof_ms[k];
@@ -3685,6 +3791,7 @@ void vkc_shutdown(void) {
         if (f->fence) vkDestroyFence(KC.dev, f->fence, NULL);
         if (f->qp) vkDestroyQueryPool(KC.dev, f->qp, NULL);
         if (f->tq) vkDestroyQueryPool(KC.dev, f->tq, NULL);
+        for (int k = 0; k < VKC_MARKS; k++) if (f->ev[k]) vkDestroyEvent(KC.dev, f->ev[k], NULL);
     }
     if (KC.tsem_g) p_vkDestroySemaphore(KC.dev, KC.tsem_g, NULL);
     if (KC.tsem_h) p_vkDestroySemaphore(KC.dev, KC.tsem_h, NULL);
@@ -3740,6 +3847,8 @@ void vkc_shutdown(void) {
     if (KC.adec) vkDestroyPipeline(KC.dev, KC.adec, NULL);
     if (KC.mdec) vkDestroyPipeline(KC.dev, KC.mdec, NULL);
     if (KC.mod_mdec) vkDestroyShaderModule(KC.dev, KC.mod_mdec, NULL);
+    if (KC.mhcd) vkDestroyPipeline(KC.dev, KC.mhcd, NULL);
+    if (KC.mod_mhcd) vkDestroyShaderModule(KC.dev, KC.mod_mhcd, NULL);
     if (KC.mod_adec) vkDestroyShaderModule(KC.dev, KC.mod_adec, NULL);
     if (KC.hgemv4) vkDestroyPipeline(KC.dev, KC.hgemv4, NULL);
     if (KC.mod_gemv4) vkDestroyShaderModule(KC.dev, KC.mod_gemv4, NULL);
@@ -3805,7 +3914,7 @@ void vkc_shutdown(void) {
  * Its own optional pipeline: without the shader only these ops decline. With it, two
  * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
  * memory) and chain_hgemm.comp (vkc_mla_hgemv's tiled form). */
-static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, hpipe; int ksz; } g_d4[2];
+static struct { VkShaderModule mod, amod, hmod, dmod, dvmod; VkPipeline pipe, apipe, hpipe, dpipe, dvpipe; int ksz; } g_d4[2];
 #define D4 (g_d4[g_kd])
 /* a shader next to qmatmul.spv, or none without a message: the optional ones */
 static VkShaderModule opt_module(const char *file) {
@@ -3833,13 +3942,20 @@ static void dsv4_init(void) {
         VkSpecializationMapEntry me = {0, 0, 4};
         VkSpecializationInfo si = {1, &me, 4, &v};
         if ((D4.apipe = make_pipe(D4.amod, &si))) D4.ksz = ksz;
+        /* chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC): the same clusters, whole ones in its scores'
+         * workgroup of 64; its values' workgroup of 1024 with 28 KiB of shared memory */
+        if (D4.apipe && p2.properties.limits.maxComputeSharedMemorySize >= 28672 &&
+            p2.properties.limits.maxComputeWorkGroupInvocations >= 1024 && p2.properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+            (D4.dmod = opt_module("chain_dsattd.spv")) && (D4.dvmod = opt_module("chain_dsattd_v.spv")) &&
+            (D4.dpipe = make_pipe(D4.dmod, NULL)))
+            D4.dvpipe = make_pipe(D4.dvmod, NULL);
     }
     if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[3] = {D4.pipe, D4.apipe, D4.hpipe};
-    VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
-    for (int i = 0; i < 3; i++) {
+    VkPipeline pp[5] = {D4.pipe, D4.apipe, D4.hpipe, D4.dpipe, D4.dvpipe};
+    VkShaderModule mm[5] = {D4.mod, D4.amod, D4.hmod, D4.dmod, D4.dvmod};
+    for (int i = 0; i < 5; i++) {
         if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
         if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     }
@@ -3891,12 +4007,50 @@ static int dsattn_rec(int mode, const VkcDsAttn *a, int hg, int T, int flags, in
     KC.st.ds_attn += ok;
     return ok;
 }
+/* COLI_VK_DSV41_ATTN_DEC=1 (off unless set): a step of fewer than COLI_VK_DSV41_ATTN_HG_ROWS
+ * rows (a decode step, a speculative verify) over a list of up to 1024 entries takes
+ * chain_dsattd.comp where it would take chain_dsattn.comp at 2 heads a workgroup: the
+ * scores of 8 heads a subgroup that holds the queries in registers, then each head's
+ * values in a workgroup of 1024, the softmax with the maximum first as the CPU's. Two
+ * dispatches; the scores go through the decode scratch. Decided by the step's rows and
+ * its list as the heads per workgroup are by the rows, so slices, the split cache's rows
+ * and a verify's keep a decode step's bits. Those differ from chain_dsattn.comp's by
+ * rounding (the softmax's order; tests/test_vk_chain holds both within 2e-5 of the scalar
+ * kernel and prints their distance). A Radeon RX 6900 XT, V4.1 Flash's decode step (64
+ * heads of 512 over 640 rows, every layer its own rows; COLI_VK_CHAIN_BENCH=dsdec, the
+ * card shared with another process): 195 us a layer -> 40 to 50. Returns the list entries a
+ * scores workgroup takes (8; COLI_VK_DSV41_ATTN_DEC_E sets them: the same bits), 0: not
+ * taken. */
+static int dsattd_pick(int S, int cnt) {
+    const char *e = getenv("COLI_VK_DSV41_ATTN_DEC"), *r = getenv("COLI_VK_DSV41_ATTN_HG_ROWS");
+    const char *g = getenv("COLI_VK_DSV41_ATTN_HG"), *n = getenv("COLI_VK_DSV41_ATTN_DEC_E");
+    if (!e || atoi(e) != 1 || !D4.dvpipe || (g && *g) || cnt > 1024 || S >= (r && *r ? atoi(r) : 8)) return 0;
+    int E = n && *n ? atoi(n) : 8;
+    return E >= 1 && E <= 1024 ? E : 0;
+}
+/* Its two dispatches for S rows; bd as chain_dsattn's (q, win, cmp, list, prm, out, cold,
+ * tab). kvs: the split cache's entries; blk its block's rows. */
+static int dsattd_rec(int kvs, const VkcDsAttn *a, int E, int flags, int blk, int bt_off, int nblk, const VkcBind *bd) {
+    VkcBuf *sc = adec_scratch((size_t)a->S * a->H * a->cnt * sizeof(float));
+    if (!sc) return 0;
+    int v[24] = {kvs ? 2 : 0, a->S, a->H, a->hd, a->cnt, a->l_off, a->l_row, a->nwin, a->w_off, a->c_off, a->q_off,
+                 a->q_row, a->o_off, a->o_row, a->sink_off, 0, 0, 0, flags, blk, bt_off, nblk, 0, E};
+    memcpy(&v[15], &a->scale, sizeof(float));
+    KC.kind = PK_ATTN;
+    VkcBind b0[8] = {bd[0], bd[1], bd[2], bd[3], B(NULL, 0), B(sc, 1), bd[6], bd[7]};
+    VkcBind b1[8] = {B(sc, 0), bd[1], bd[2], bd[3], bd[4], bd[5], bd[6], bd[7]};
+    int ok = record(D4.dpipe, b0, 8, v, sizeof v, (uint32_t)((a->H + 7) / 8), (uint32_t)((a->cnt + E - 1) / E), (uint32_t)a->S) &&
+             record(D4.dvpipe, b1, 8, v, sizeof v, (uint32_t)a->H, (uint32_t)a->S, 1);
+    KC.st.ds_attn += ok; KC.st.ds_attn_dec += ok;
+    return ok;
+}
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->cnt > 3072)
         return 0;
     if (p->cnt == 0) return 0;
     int T = 0, hg = !(p->flags & 1) && al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
                     ? dsattn_pick(p->S, p->H, p->hd, &T) : 0;
+    int E = hg ? dsattd_pick(p->S, p->cnt) : 0;
     /* the scores and the value sum; chain_dsattn reads the listed rows whole, as a GEMM */
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
@@ -3907,7 +4061,7 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
         if (hg) {
             VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1), B(NULL, 0),
                              B(NULL, 0)};
-            if (!dsattn_rec(0, &a, hg, T, 0, 1, 0, 0, bd)) return 0;
+            if (!(E ? dsattd_rec(0, &a, E, 0, 1, 0, 0, bd) : dsattn_rec(0, &a, hg, T, 0, 1, 0, 0, bd))) return 0;
         } else {
             VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
             if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
@@ -4183,6 +4337,7 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
     int T = 0, hg = (p->flags & VKC_KVS_DSFIN) && !(p->flags & VKC_KVS_V4) &&
                     al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
                     ? dsattn_pick(p->rows > 0 ? p->rows : p->S, p->H, p->hd, &T) : 0;
+    int E = hg ? dsattd_pick(p->rows > 0 ? p->rows : p->S, p->cnt) : 0;
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
@@ -4192,7 +4347,8 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
                            p->q_off + r0 * p->q_row, p->q_row, p->o_off + r0 * p->o_row, p->o_row, p->sink_off, 0, p->scale};
             VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1),
                              B(p->flags & VKC_KVS_DSCOLD ? cold : NULL, 0), B(tab, 0)};
-            if (!dsattn_rec(1, &a, hg, T, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd)) return 0;
+            if (!(E ? dsattd_rec(1, &a, E, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd)
+                    : dsattn_rec(1, &a, hg, T, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd))) return 0;
         } else {
             struct { int mode; VkcKvsDs b; } pc = {4, *p};
             pc.b.S = n; pc.b.l_off += r0 * p->l_row; pc.b.q_off += r0 * p->q_row; pc.b.o_off += r0 * p->o_row;
@@ -4223,3 +4379,48 @@ int vkc_wait_serial(unsigned long long serial) {
     }
     return !KC.lost;   /* reused since: it completed long ago */
 }
+/* ---- marks and frames recorded ahead (vk_chain.h) --------------------------------- */
+unsigned long long vkc_mark(void) {
+    VkcFrame *f = open_frame();
+    if (!f || KC.lost || KC.marks_off || f->nev >= VKC_MARKS) return 0;
+    if (!f->ev[f->nev]) {
+        VkEventCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        if (vkCreateEvent(KC.dev, &ci, NULL, &f->ev[f->nev]) != VK_SUCCESS) {
+            f->ev[f->nev] = VK_NULL_HANDLE; KC.marks_off = 1;
+            return 0;
+        }
+    }
+    /* one barrier for both readers: the host (what the mark announces) and the ops after it */
+    barrier_now(f->cmd, ALL_STAGES | VK_PIPELINE_STAGE_HOST_BIT, ALL_RW | VK_ACCESS_HOST_READ_BIT);
+    track_reset();
+    vkCmdSetEvent(f->cmd, f->ev[f->nev], ALL_STAGES);
+    return f->serial * VKC_MARKS + (unsigned long long)f->nev++;
+}
+int vkc_mark_wait(unsigned long long mark) {
+    if (!vkc_ready()) return 0;
+    VkcFrame *f = NULL;
+    for (int i = 0; i < VKC_FRAMES; i++) if (KC.fr[i].serial == mark / VKC_MARKS) f = &KC.fr[i];
+    if (f && f->open) return 0;                /* not sent yet: nothing to wait for */
+    if (!f || !f->inflight) return !KC.lost;   /* waited for since, or its slot reused: passed long ago */
+    if (g_hyb_flush) g_hyb_flush();            /* as frame_wait: a host part the frame may wait for */
+    VkEvent ev = f->ev[mark % VKC_MARKS];
+    double t0 = vkc_now_ms();
+    VkResult e = VK_EVENT_RESET, r = VK_NOT_READY;
+    for (long spin = chain_spin_us(); e == VK_EVENT_RESET && r == VK_NOT_READY; ) {
+        e = vkGetEventStatus(KC.dev, ev);
+        if (e == VK_EVENT_RESET) r = vkGetFenceStatus(KC.dev, f->fence);
+        if ((vkc_now_ms() - t0) * 1000.0 >= spin) break;
+    }
+    KC.st.wait_ms += vkc_now_ms() - t0; KC.st.waits++; KC.st.marks++;
+    if (e == VK_EVENT_SET) return 1;
+    /* The frame's end instead: the spin ran out, an error, or the fence showed first. An event
+     * still unset behind its frame's fence did not do its work: after four, no more marks. */
+    if (r == VK_SUCCESS && vkGetEventStatus(KC.dev, ev) == VK_EVENT_RESET && ++KC.st.mark_misses >= 4 &&
+        !KC.marks_off) {
+        KC.marks_off = 1;
+        fprintf(stderr, "[VK] chain: a frame's events showed only with its end %llu times: no more marks, the "
+                        "frames end where the host waits\n", KC.st.mark_misses);
+    }
+    return frame_wait(f) && !KC.lost;
+}
+void vkc_hold(void (*fn)(void *), void *u) { KC.hold_fn = fn; KC.hold_u = u; }

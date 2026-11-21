@@ -1,0 +1,175 @@
+#version 450
+// chain_mhc.comp's hyper-connection arithmetic laid out for a decode step (vk_chain.c:
+// COLI_VK_MHC_DEC), the same operations in the same order on every value: the same bits.
+//
+// mode 0, the split of four streams (chain_mhc.comp mode 0): one workgroup per row s.
+// There one thread runs the Sinkhorn rounds on hp[] in its buffer, every value stored and
+// loaded again a round (2000 loads each waiting for the store before it: 164 us a row of
+// 4 streams and 20 rounds on a Radeon RX 6900 XT). Here the rounds run on the thread's own
+// values and hp is written once at the end; a thread's loads of x for the row's mean
+// square are issued before the first is used (up to XR of them, else one at a time).
+// mode 1, collapse and RMSNorm (chain_mhc.comp mode 1, then chain_norm.comp on its
+// output): y[s][d] = c[d] * r * w[d] * post, c[d] = sum_i pre[i] * x[s][i*D + d],
+// r = 1 / sqrt(mean(c^2) + neps), w at w_off in prm. One workgroup per row; thread t
+// holds c[t], c[t + 256], ... (D <= 256 * VR), sums their squares in that order and the
+// 256 partials pairwise, as chain_norm.comp does, and no c is stored in between.
+// mode 2, write back with the branch the sum of two (chain_ew.comp's ADD into the
+// branch, then chain_mhc.comp mode 2):
+//   y[s][j*D + d] = sum_i comb[i*H + j] * x[s][i*D + d] + post[j] * (a[s][d] + b[s][d])
+// Offsets in floats, as chain_mhc.comp's; b at b_off, b_row a row.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XB { float x[]; };    // streams
+layout(std430, binding = 1) readonly buffer MB { float mx[]; };   // 0: mix; 2: branch a
+layout(std430, binding = 2) buffer HB { float hp[]; };            // pre | post | comb per row
+layout(std430, binding = 3) readonly buffer PB { float prm[]; };  // 0: scale, base; 1: weight
+layout(std430, binding = 4) writeonly buffer YB { float y[]; };
+layout(std430, binding = 5) readonly buffer BB { float bb[]; };   // 2: branch b
+
+layout(push_constant) uniform P {
+    int mode, S, H, D, iters;
+    int x_off, x_row, m_off, m_row, hp_off, hp_row, y_off, y_row, prm_off, n;
+    float eps, hc_eps, lim;
+    int b_off, b_row, w_off;
+    float neps, post;
+} p;
+
+const int XR = 96;   // mode 0: a thread's values of x held at once (H*D <= 256 * XR)
+const int VR = 24;   // mode 1: a thread's collapsed values (D <= 256 * VR)
+
+shared float red[256];
+shared float ms[96];
+
+float sig(float v) {
+    if (v >= 0.0) { float d = exp(-v); return 1.0 / (1.0 + d); }
+    float g = exp(v);
+    return g / (1.0 + g);
+}
+// chain_mhc.comp's two expressions of the rounds whose product a driver may contract into
+// the add (RADV does: an FMA). Functions of their own, reading their memory themselves:
+// `precise` in split() reaches neither their bodies nor what ms was made from, so a driver
+// treats them as it does chain_mhc.comp's.
+float mix_logit(int i, int pb) { return ms[i] * prm[pb + 2] + prm[pb + 3 + i]; }
+float div_add(float a, float b, float c) { return a / b + c; }
+
+// Four streams. The comb's softmax and Sinkhorn rounds are chain_mhc.comp's statements with
+// c[] for hp[cb + ..]; there every sum's terms are loads and the loops are the order. Here
+// the values are in registers and the loops unrolled, where a compiler may reorder a sum
+// (Mesa 26 does): `precise` keeps each sum and each division as written.
+void split() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    const int H = 4;
+    int HD = H * p.D, nm = (2 + H) * H;
+    int xb = p.x_off + s * p.x_row;
+    float a = 0.0;
+    if (HD <= 256 * XR) {
+        float v[XR];
+        [[unroll]] for (int k = 0; k < XR; k++) v[k] = x[xb + min(tid + 256 * k, HD - 1)];
+        // each add under its own lane's test: a sum the compiler cannot reorder
+        [[unroll]] for (int k = 0; k < XR; k++) { if (tid + 256 * k < HD) a += v[k] * v[k]; }
+    } else
+        for (int i = tid; i < HD; i += 256) { float v = x[xb + i]; a += v * v; }
+    red[tid] = a;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(HD) + p.eps);
+    for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
+    barrier();
+    if (tid != 0) return;
+    int hb = p.hp_off + s * p.hp_row, pb = p.prm_off;
+    for (int i = 0; i < H; i++) {
+        hp[hb + i] = sig(ms[i] * prm[pb] + prm[pb + 3 + i]) + p.hc_eps;
+        hp[hb + H + i] = 2.0 * sig(ms[H + i] * prm[pb + 1] + prm[pb + 3 + H + i]);
+    }
+    int cb = hb + 2 * H, mo = 2 * H;
+    precise float c[16];
+    precise float sums[4];
+    [[unroll]] for (int row = 0; row < H; row++) {
+        precise float mxv = -3.0e38;
+        [[unroll]] for (int col = 0; col < H; col++) {
+            precise float v = mix_logit(mo + row * H + col, pb);
+            c[row * H + col] = v;
+            if (v > mxv) mxv = v;
+        }
+        precise float sum = 0.0;
+        [[unroll]] for (int col = 0; col < H; col++) {
+            precise float v = exp(c[row * H + col] - mxv);
+            c[row * H + col] = v;
+            sum += v;
+        }
+        [[unroll]] for (int col = 0; col < H; col++) c[row * H + col] = div_add(c[row * H + col], sum, p.hc_eps);
+    }
+    [[unroll]] for (int col = 0; col < H; col++) {
+        precise float sm = 0.0;
+        [[unroll]] for (int row = 0; row < H; row++) sm += c[row * H + col];
+        sums[col] = sm;
+    }
+    [[unroll]] for (int row = 0; row < H; row++) {
+        [[unroll]] for (int col = 0; col < H; col++) c[row * H + col] /= sums[col] + p.hc_eps;
+    }
+    for (int it = 1; it < p.iters; it++) {
+        [[unroll]] for (int row = 0; row < H; row++) {
+            precise float sm = 0.0;
+            [[unroll]] for (int col = 0; col < H; col++) sm += c[row * H + col];
+            sums[row] = sm;
+        }
+        [[unroll]] for (int row = 0; row < H; row++) {
+            [[unroll]] for (int col = 0; col < H; col++) c[row * H + col] /= sums[row] + p.hc_eps;
+        }
+        [[unroll]] for (int col = 0; col < H; col++) {
+            precise float sm = 0.0;
+            [[unroll]] for (int row = 0; row < H; row++) sm += c[row * H + col];
+            sums[col] = sm;
+        }
+        [[unroll]] for (int row = 0; row < H; row++) {
+            [[unroll]] for (int col = 0; col < H; col++) c[row * H + col] /= sums[col] + p.hc_eps;
+        }
+    }
+    [[unroll]] for (int i = 0; i < 16; i++) hp[cb + i] = c[i];
+}
+
+void colnorm() {
+    int s = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int H = p.H, D = p.D;
+    int xb = p.x_off + s * p.x_row, hb = p.hp_off + s * p.hp_row, yb = p.y_off + s * p.y_row;
+    float c[VR];
+    [[unroll]] for (int k = 0; k < VR; k++) c[k] = 0.0;
+    // a stream a round, its loads issued together; the streams in order as chain_mhc.comp's
+    // loop adds them (the round is the order: nothing for a compiler to reorder)
+    for (int i = 0; i < H; i++) {
+        float h = hp[hb + i], xv[VR];
+        [[unroll]] for (int k = 0; k < VR; k++) xv[k] = x[xb + i * D + min(tid + 256 * k, D - 1)];
+        [[unroll]] for (int k = 0; k < VR; k++) c[k] += h * xv[k];
+    }
+    float acc = 0.0;
+    [[unroll]] for (int k = 0; k < VR; k++) { if (tid + 256 * k < D) { float a = c[k]; acc += a * a; } }
+    red[tid] = acc;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(D) + p.neps);
+    [[unroll]] for (int k = 0; k < VR; k++) {
+        int d = tid + 256 * k;
+        if (d < D) y[yb + d] = c[k] * prm[p.w_off + d] * r * p.post;
+    }
+}
+
+void main() {
+    if (p.mode == 0) { split(); return; }
+    if (p.mode == 1) { colnorm(); return; }
+    int i = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u);
+    int H = p.H, D = p.D;
+    if (i >= p.S * H * D) return;
+    int s = i / (H * D), r = i - s * H * D, j = r / D, d = r - j * D;
+    int xb = p.x_off + s * p.x_row, hb = p.hp_off + s * p.hp_row;
+    float v = 0.0;
+    for (int k = 0; k < H; k++) v += hp[hb + 2 * H + k * H + j] * x[xb + k * D + d];
+    v += hp[hb + H + j] * (mx[p.m_off + s * p.m_row + d] + bb[p.b_off + s * p.b_row + d]);
+    y[p.y_off + s * p.y_row + j * D + d] = v;
+}

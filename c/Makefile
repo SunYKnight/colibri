@@ -737,12 +737,12 @@ VK_SPV   += shaders/chain_norm.spv shaders/chain_rope.spv shaders/chain_attn.spv
 # blocks, the DSA indexer's selection
 VK_SPV   += shaders/chain_mla.spv shaders/chain_hgemv.spv shaders/chain_dsa.spv
 # Kimi Delta Attention and manifold-constrained hyper-connections (vk_chain.h)
-VK_SPV   += shaders/chain_kda.spv shaders/chain_kda_rows.spv shaders/chain_mhc.spv
+VK_SPV   += shaders/chain_kda.spv shaders/chain_kda_rows.spv shaders/chain_mhc.spv shaders/chain_mhcd.spv
 # the int8 decode GEMV with per-matrix rows per workgroup (optional at run time)
 VK_SPV   += shaders/chain_gemv2.spv
 # DeepSeek V4.1 Flash and DeepSeek V4 attention (vk_chain.h: vkc_dsv4_*); the coalesced
 # sparse attention and the tiled per-head block matmul beside it (optional at run time)
-VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsattn.spv shaders/chain_hgemm.spv
+VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsattn.spv shaders/chain_hgemm.spv shaders/chain_dsattd.spv shaders/chain_dsattd_v.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
 # the router's pick on the device, every MoE engine's kind (vk_chain.h: vkc_route)
@@ -982,6 +982,11 @@ shaders/qmatmul_grp_gate_up_q.spv: shaders/qmatmul_grp_q.comp
 shaders/chain_kda_rows.spv: shaders/chain_kda.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DROWS $< -o $@
+# chain_dsattd.comp twice: the scores, and with -DVALUES the values (their shared memory would
+# hold the scores' workgroups to two a compute unit)
+shaders/chain_dsattd_v.spv: shaders/chain_dsattd.comp
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DVALUES $< -o $@
 shaders/qmatmul_grp_gate_up_qc.spv: shaders/qmatmul_grp_qc.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@

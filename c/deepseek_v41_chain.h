@@ -23,6 +23,8 @@
  *   host: the router and the routed experts (moe_run_at without the shared expert: the
  *     expert tier's batch and the CPU's share).
  *   device, frame A2 (not waited for): the shared expert (clamped SwiGLU).
+ *   A decode step with V41_CHAIN_MERGE: A1 and A2 one frame, the host waiting at marks
+ *     inside it for what it reads (v41c_merged).
  * The final streams and the last FFN site's mix come back to the host, which collapses
  * them and runs the final norm and the head as before.
  *
@@ -98,7 +100,9 @@ typedef struct {
     int lo, d;                                 /* its layers start at lo, on device d (vkc_device) */
     unsigned long long dsteps, dframes, dslices;   /* the turn's decode steps so far (v41c_turn) */
     int dpos0, dpos1;
-    double dsec;
+    double dsec, dwait, ddev, dbytes;          /* their time, the host's waits, the frames' spans, GEMV bytes */
+    unsigned long long dmarks, dmiss;          /* their waits on marks inside a frame, the marks that showed late */
+    double dprof0[VKC_PROF_KINDS], dgb0, dgms0;   /* COLI_VK_CHAIN_PROF: the profile where the turn's steps began */
     int n;                                     /* the layers on the device: lo..lo+n-1 (a partial chain) */
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate blocks and the index list, down */
     VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
@@ -1121,14 +1125,15 @@ static int v41c_pre(V41Chain *ch, Model *m, ColiVkTensor *fn, size_t hco, VkcBuf
     VkcMhc sp = {n, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, (int)hco, 0, c->norm_eps, c->hc_eps, 0.f};
     VkcMhc co = sp;
     return vkc_matmul(fn, ch->xs, 0, ch->mix, 0, n) && vkc_mhc(VKC_MHC_SPLIT, ch->xs, ch->mix, hp, ch->prm, NULL, &sp) &&
-           vkc_mhc(VKC_MHC_COLLAPSE, ch->xs, NULL, prev, NULL, ch->col, &co) &&
-           v41c_norm(ch, ch->col, 0, D, lno, ch->nrm, 0, D, n, D, c->norm_eps);
+           vkc_mhc_norm(ch->xs, prev, ch->prm, ch->col, ch->nrm, &co, (int)lno, c->norm_eps);
 }
-/* mHC's exit: xn = comb(xs) + post * br, then the two swap */
-static int v41c_post(V41Chain *ch, Model *m, VkcBuf *hp, int n) {
+/* mHC's exit: xn = comb(xs) + post * br, then the two swap. ffn: the branch is the routed sum
+ * from the host plus the shared expert (vkc_mhc_post2: through br, or added in the write back) */
+static int v41c_post(V41Chain *ch, Model *m, VkcBuf *hp, int n, int ffn) {
     Cfg *c = &m->c; int H = c->hc_mult, D = c->dim, HD = H * D, hr = 2 * H + H * H;
     VkcMhc po = {n, H, D, c->hc_iters, 0, HD, 0, D, 0, hr, 0, HD, 0, 0, c->norm_eps, c->hc_eps, 0.f};
-    if (!vkc_mhc(VKC_MHC_POST, ch->xs, ch->br, hp, NULL, ch->xn, &po)) return 0;
+    if (!(ffn ? vkc_mhc_post2(ch->xs, ch->routed, ch->ds, ch->br, hp, ch->xn, &po)
+              : vkc_mhc(VKC_MHC_POST, ch->xs, ch->br, hp, NULL, ch->xn, &po))) return 0;
     VkcBuf *t = ch->xs; ch->xs = ch->xn; ch->xn = t;
     return 1;
 }
@@ -1146,26 +1151,27 @@ static ColiVkTensor *v41c_router(Model *m, int i) {
  * pre and normed as the FFN site will, in a frame of its own that ends here (*serial) and
  * a new frame opened for the attention. The host reads the guess while the attention's
  * frame runs and streams its experts from disk meanwhile (v41c_look_take). 1 taken, 0 not
- * (no device copy of the router, no room: the frame goes on as before), -1 failed. */
-static int v41c_look(V41Chain *ch, Model *m, int i, unsigned long long *serial) {
+ * (no device copy of the router, no room: the frame goes on as before), -1 failed. With
+ * merge (V41_CHAIN_MERGE) the frame goes on past a mark instead (*serial its handle): 2. */
+static int v41c_look(V41Chain *ch, Model *m, int i, int merge, unsigned long long *serial) {
     Cfg *c = &m->c;
     int H = c->hc_mult, D = c->dim, HD = H * D, nm = (2 + H) * H, hr = 2 * H + H * H;
     ColiVkTensor *g = v41c_wb(&m->L[i].gate_w);
     if (!g || !v41c_res(&ch->lac, D, VKC_DEV) || !v41c_res(&ch->lan, D, VKC_DEV) ||
         !v41c_res(&ch->lsc, c->n_routed, VKC_DOWN)) return 0;
     VkcMhc co = {1, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, 0, 0, c->norm_eps, c->hc_eps, 0.f};
-    if (!vkc_mhc(VKC_MHC_COLLAPSE, ch->xs, NULL, ch->hpa, NULL, ch->lac, &co) ||
-        !v41c_norm(ch, ch->lac, 0, D, ch->o_fn[i], ch->lan, 0, D, 1, D, c->norm_eps) ||
+    if (!vkc_mhc_norm(ch->xs, ch->hpa, ch->prm, ch->lac, ch->lan, &co, (int)ch->o_fn[i], c->norm_eps) ||
         !vkc_matmul(g, ch->lan, 0, ch->lsc, 0, 1)) return -1;
+    if (merge && (*serial = vkc_mark())) return 2;
     if (!vkc_submit(0)) return -1;
     *serial = vkc_serial();
     return vkc_begin() ? 1 : -1;
 }
 /* The guess once its frame is through: layer i's experts as moe_gate picks them, the first
  * V41_LOOKAHEAD_K of them read ahead (V41_LOOKAHEAD_PROBE alone only counts the hits). */
-static int v41c_look_take(V41Chain *ch, Model *m, int i, unsigned long long serial) {
+static int v41c_look_take(V41Chain *ch, Model *m, int i, int lk, unsigned long long serial) {
     Cfg *c = &m->c;
-    if (!vkc_wait_serial(serial)) return 0;
+    if (!(lk == 2 ? vkc_mark_wait(serial) : vkc_wait_serial(serial))) return 0;
     float *scores = xmalloc((size_t)c->n_routed * sizeof(float), "lookahead scores"), w[MOE_TOPK_MAX];
     memcpy(scores, vkc_ptr(ch->lsc), (size_t)c->n_routed * sizeof(float));
     moe_gate(m, &m->L[i], c->n_routed, c->n_activated, scores, g_lookahead[i], w);
@@ -1187,6 +1193,7 @@ typedef struct {
     int csB;              /* the compress table's offset in ch->cs: its row 0 is position pb - rmax + 1 */
     int *keyl;            /* per index source layer and row: whose index keys it scores (spec: per row) */
     size_t *praw;         /* per layer: where a speculative step's raw compressor rows go in ch->pull */
+    int merge;            /* a decode step with a frame a layer (V41_CHAIN_MERGE, v41c_merged) */
 } V41Fwd;
 
 /* attention_run for nr rows on the device: the projections, the window ring, the
@@ -1413,11 +1420,7 @@ static int v41c_sync(V41Chain *ch, Model *m, int start, const int *need) {
 }
 /* The FFN branch of the layer before (the routed sum from the host plus the shared expert)
  * into the streams: mHC post with the FFN site's mix */
-static int v41c_ffn_post(V41Chain *ch, Model *m, int nr) {
-    int D = m->c.dim;
-    VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr);
-}
+static int v41c_ffn_post(V41Chain *ch, Model *m, int nr) { return v41c_post(ch, m, ch->hpf, nr, 1); }
 /* Layer i's lead-in for the chunk f->pb, f->nr rows: on an engram layer the engram, on a
  * DSpark target layer the streams' mean */
 static int v41c_lead(V41Chain *ch, Model *m, int i, const V41Fwd *f, float *er) {
@@ -1440,8 +1443,8 @@ static int v41c_layer(V41Chain *ch, Model *m, int i, const V41Fwd *f, ColiVkTens
     Cfg *c = &m->c;
     int nr = f->nr, D = c->dim;
     int ok = v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr);
-    if (ok && look && i < V41_MAX_LAYERS) { *lk = v41c_look(ch, m, i, ls); ok = *lk >= 0; }   /* A1a */
-    return ok && v41c_attention(ch, m, i, f) && v41c_post(ch, m, ch->hpa, nr) &&
+    if (ok && look && i < V41_MAX_LAYERS) { *lk = v41c_look(ch, m, i, f->merge, ls); ok = *lk >= 0; }   /* A1a */
+    return ok && v41c_attention(ch, m, i, f) && v41c_post(ch, m, ch->hpa, nr, 0) &&
            v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
            vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!rt || vkc_matmul(rt, ch->nrm, 0, ch->rsc, 0, nr)) &&
            (!cand || i != c->candidate_source || vkc_copy(ch->cmd, 0, ch->blist, 0, (size_t)nr * c->candidate_topk_blocks));
@@ -1619,6 +1622,109 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
     return ret;
 }
 
+/* ---- a decode step with a frame a layer (V41_CHAIN_MERGE) ---------------------------------
+ * A decode step took three submissions a layer (v41c_forward_seg's loop): the lookahead's
+ * frame (A1a), the attention's (A1) and the shared expert's (A2), 121 a token on 40 layers,
+ * because the host reads something after each: the guess, then the FFN input and the
+ * router's scores. V41_CHAIN_MERGE=1 records the three as one frame with a mark (vkc_mark)
+ * where each read becomes possible: the host waits for the mark, the device runs on, and
+ * the shared expert still overlaps the routed experts on the host. One submission a layer,
+ * the same ops on the same rows in the same order: the same bits.
+ * While a layer's frame runs, the host records the next layer's (its FFN post first), which
+ * reads the routed experts' sum the host has not written yet: it stays open until the sum
+ * is there, and vkc_hold makes whoever would end it earlier (a cut by COLI_VK_CHAIN_SLICE)
+ * run the host's part first (v41c_host), so a cut frame never reads an old sum. The engram
+ * rows a layer looks up on the host are then fetched under the frame before it.
+ * V41_CHAIN_MERGE=2: the frames merged, each recorded after the host's part (to tell the
+ * two effects apart). Off (0) unless set: not measured on the model yet. A Radeon RX 6900 XT
+ * with one tiny op a frame (the card shared with another process): the three frames 107 to
+ * 121 us a layer, one frame with two marks 62 to 68, and recording about 2 us an op. Without
+ * marks (no events on the device, or they showed late: vkc_mark) every layer falls back to
+ * the three frames. Only for a plain decode step: a verify and a split KV mirror keep theirs. */
+static int v41c_merge(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("V41_CHAIN_MERGE"); v = e ? atoi(e) : 0; if (v < 0 || v > 2) v = 0; }
+    return v;
+}
+/* a layer's frame as recorded: the lookahead (lk, ls as v41c_look gives them), the mark behind
+ * the FFN input (at; 0: none, the frame ends there and the shared expert follows in its own) */
+typedef struct { int lk; unsigned long long ls, at; ColiVkTensor *rt; } V41Rec;
+static int v41c_rec(V41Chain *ch, Model *m, int i, const V41Fwd *f, int post, int cand, int look, float *er,
+                    V41Rec *r) {
+    memset(r, 0, sizeof *r);
+    int ok = (!post || v41c_ffn_post(ch, m, f->nr)) && v41c_lead(ch, m, i, f, er);
+    r->rt = v41c_router(m, i);
+    ok = ok && v41c_layer(ch, m, i, f, r->rt, cand, look, &r->lk, &r->ls);
+    if (ok) r->at = vkc_mark();
+    return ok && (!r->at || v41c_shared(ch, m, &m->L[i], f->nr));
+}
+/* The host's part of layer i once its frame is past the FFN input: the routed experts, their
+ * sum where the next frame reads it. Once (due): from the loop, or from vkc_hold's call. */
+typedef struct {
+    V41Chain *ch; Model *m; const V41Fwd *f;
+    int i, c0, cand, due, ok;
+    V41Rec r;
+    double ta, en0, pt;   /* since the frame went: the time, the engram's so far, the profile's */
+} V41Host;
+static void v41c_host(void *u) {
+    V41Host *h = u;
+    if (!h->due) return;
+    h->due = 0;
+    V41Chain *ch = h->ch; Model *m = h->m; Cfg *c = &m->c; Layer *l = &m->L[h->i];
+    int nr = h->f->nr, i = h->i;
+    h->ok = h->r.at ? vkc_mark_wait(h->r.at) : vkc_finish();
+    /* the next layer's engram rows were looked up meanwhile: theirs stays the engram's time */
+    m->t_attn += now_s() - h->ta - (m->t_engram - h->en0);
+    prof_add(P_DEV, h->pt);
+    if (h->ok && h->cand && i == c->candidate_source)   /* the CPU's readers' mask */
+        v41c_cand_mask(m, (const int32_t *)vkc_ptr(ch->cmd), h->f->pb, nr, h->c0);
+    if (h->ok && !h->r.at) h->ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);   /* A2 */
+    if (!h->ok) return;
+    double t1 = now_s(), pt = prof_t(nr);
+    moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
+               ch->host_routed, 0, h->r.rt ? (const float *)vkc_ptr(ch->rsc) : NULL);
+    prof_add(P_MOE, pt);
+    memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * c->dim * sizeof(float));
+    ch->host_ms += (now_s() - t1) * 1e3;
+}
+/* Nothing ends the frame recorded ahead while the host's part runs (no chain call is under
+ * moe_run_at). Should one ever, the frame has read an old sum: the forward is given up as on
+ * a lost device, and the CPU runs it again. */
+static void v41c_early(void *u) { *(int *)u = 1; }
+/* The chunk's layers lo..top-1, a frame each, from the frame v41c_open left open; a frame is
+ * left open behind the last layer's host part, for its FFN post (the caller's). */
+static int v41c_merged(V41Chain *ch, Model *m, const V41Fwd *f, int c0, int top, int cand, int look, float *er) {
+    int lo = ch->lo, nr = f->nr, ahead = v41c_merge() == 1;
+    V41Rec cur = {0, 0, 0, NULL}, nxt = cur;
+    int ok = top <= lo || v41c_rec(ch, m, lo, f, 0, cand, look, er, &cur);
+    for (int i = lo; i < top && ok; i++) {
+        ok = vkc_submit(0);
+        V41Host h = {ch, m, f, i, c0, cand, 1, 1, cur, now_s(), m->t_engram, prof_t(nr)};
+        if (ok && cur.lk > 0) ok = v41c_look_take(ch, m, i, cur.lk, cur.ls);
+        if (ok) vkt_stream_prefetch(i, nr);
+        int more = i + 1 < top, done = 0;
+        if (ok && ahead && cur.at && more) {   /* the next layer's frame while this one runs */
+            ok = vkc_begin();
+            vkc_hold(v41c_host, &h);
+            ok = ok && v41c_rec(ch, m, i + 1, f, 1, cand, look, er, &nxt);
+            vkc_hold(NULL, NULL);
+            done = 1;
+        }
+        if (ok) {
+            int early = 0;
+            if (done && h.due) vkc_hold(v41c_early, &early);
+            v41c_host(&h);
+            vkc_hold(NULL, NULL);
+            if (early) fprintf(stderr, "[VK] %s chain: a frame recorded ahead of layer %d's routed experts went to the "
+                                       "device before them\n", v41c_name(ch), i);
+            ok = h.ok && !early;
+        }
+        if (ok && !done) ok = vkc_begin() && (!more || v41c_rec(ch, m, i + 1, f, 1, cand, look, er, &nxt));
+        cur = nxt;
+    }
+    return ok;
+}
+
 /* One chain's layers (lo..lo+n-1, on its device, current) for n rows of streams h
  * (positions start..), from h and pre_mix (the mix of the FFN site before its first
  * layer: [1, 0, ...] at layer 0): the streams after its last layer and that layer's FFN
@@ -1673,7 +1779,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             if (list_w < 0) list_w = 0;
         }
     }
-    V41Fwd f = {start, n, 0, 0, spec, rows * rd, NULL, NULL};
+    V41Fwd f = {start, n, 0, 0, spec, rows * rd, NULL, NULL, 0};
     /* whose index keys each index source reads, per row (indexer_run, published_owner) */
     f.keyl = malloc((size_t)L * n * sizeof(int));
     f.praw = calloc((size_t)L, sizeof(size_t));
@@ -1780,8 +1886,13 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     /* a prompt chunk's layer is seconds of device work in one frame, and a decode step's
      * indexer grows with the context: every forward cut by its work */
     int prompt = !spec && n > 1;
+    f.merge = n == 1 && !spec && !ch->ks.on && v41c_merge() > 0;
     long long slice_was = prompt ? vkc_slice(v41c_slice()) : vkc_slice_step(v41c_slice());
     VkcStats st0; vkc_stats(&st0);
+    if (!prompt && !ch->dsteps) {   /* COLI_VK_CHAIN_PROF: where the turn's decode steps begin */
+        vkc_prof_kinds(ch->dprof0, NULL);
+        ch->dgb0 = st0.gemv_bytes; ch->dgms0 = st0.gemv_ms;
+    }
     if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
     unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
@@ -1821,7 +1932,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
         if (!ok) goto lost;
         int pending = 0, top = v41c_top(m, ch, c0, nr, n);
-        for (int i = lo; i < top && ok; i++) {
+        if (f.merge) { ok = v41c_merged(ch, m, &f, c0, top, cand_out, look, er); pending = top > lo; }
+        for (int i = lo; i < top && ok && !f.merge; i++) {
             Layer *l = &m->L[i];
             if (pending) { ok = v41c_ffn_post(ch, m, nr); pending = 0; }   /* the FFN branch of the layer before */
             ok = ok && v41c_lead(ch, m, i, &f, er);
@@ -1830,7 +1942,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             int lk = 0;
             ColiVkTensor *rt = v41c_router(m, i);
             ok = ok && v41c_layer(ch, m, i, &f, rt, cand_out, look, &lk, &ls) && vkc_submit(0);   /* A1 */
-            if (ok && lk > 0) ok = v41c_look_take(ch, m, i, ls);
+            if (ok && lk > 0) ok = v41c_look_take(ch, m, i, lk, ls);
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
             if (ok) vkt_stream_prefetch(i, nr);
@@ -1943,10 +2055,14 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 head_kept ? "; the head's copy kept beside it" : "", eb / 1e6, eb / 1e6 / n, sb / 1e6);
         v41c_mem_report(ch, m, E);
     } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
+        if (f.merge) vkc_finish();   /* its frames were waited for by their marks: their spans read now */
         vkc_stats(&st1);
         if (!ch->dsteps) ch->dpos0 = start;
         ch->dsteps++; ch->dpos1 = E; ch->dsec += now_s() - fwd0;
         ch->dframes += st1.frames - st0.frames; ch->dslices += st1.slices - st0.slices;
+        ch->dwait += st1.wait_ms - st0.wait_ms; ch->ddev += st1.frame_ms - st0.frame_ms;
+        ch->dbytes += st1.gemv_bytes - st0.gemv_bytes;
+        ch->dmarks += st1.marks - st0.marks; ch->dmiss += st1.mark_misses - st0.mark_misses;
     }
     if (prompt) v41c_trim(ch);
     ch->forwards++;
@@ -2016,7 +2132,32 @@ static void v41c_turn(void) {
                         "COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest batch %.1f ms; "
                         "%.2f s\n", v41c_name(ch), ch->dsteps, ch->dpos0, ch->dpos1 - 1, ch->dframes, ch->dslices,
                 v41c_slice(), peak, d ? 0.0 : vkt_peak_ms(1), ch->dsec);
-        ch->dsteps = ch->dframes = ch->dslices = 0; ch->dsec = 0;
+        /* The steps' device time apart: what a step submits, how long the host waited for the
+         * device (fences and marks), how long its frames ran there (their timestamps), and the
+         * weights the GEMVs read in that time: a floor of their rate, the frames hold the
+         * attention's other ops too. The head's frame between two steps is in neither. */
+        double ns = (double)ch->dsteps;
+        fprintf(stderr, "[VK] %s chain: a decode step (V41_CHAIN_MERGE=%d): %.1f submissions, %.2f ms waiting for the "
+                        "device, %.2f ms of frames on the device, GEMVs over %.2f GiB of weights (%.0f GB/s of the "
+                        "frames' time); %llu waits on marks inside a frame, %llu shown late\n",
+                v41c_name(ch), v41c_merge(),
+                ch->dframes / ns, ch->dwait / ns, ch->ddev / ns, ch->dbytes / ns / 1073741824.0,
+                ch->ddev > 0 ? ch->dbytes / 1e9 / (ch->ddev / 1e3) : 0.0, ch->dmarks, ch->dmiss);
+        double pm[VKC_PROF_KINDS];
+        const char *pn[VKC_PROF_KINDS];
+        int nk = vkc_prof_kinds(pm, pn);
+        if (nk) {   /* COLI_VK_CHAIN_PROF: the same time by kind of op, and the GEMVs' own rate */
+            VkcStats st; vkc_stats(&st);
+            double gms = st.gemv_ms - ch->dgms0, gb = st.gemv_bytes - ch->dgb0;
+            fprintf(stderr, "[VK] %s chain: a decode step's device time by op, the head's GEMV in it "
+                            "(COLI_VK_CHAIN_PROF):", v41c_name(ch));
+            for (int k = 0; k < nk; k++)
+                if (pm[k] > ch->dprof0[k]) fprintf(stderr, " %s %.2f ms |", pn[k], (pm[k] - ch->dprof0[k]) / ns);
+            fprintf(stderr, " the GEMVs' %.2f GiB of weights in %.2f ms: %.0f GB/s\n", gb / ns / 1073741824.0, gms / ns,
+                    gms > 0 ? gb / 1e9 / (gms / 1e3) : 0.0);
+        }
+        ch->dsteps = ch->dframes = ch->dslices = ch->dmarks = ch->dmiss = 0;
+        ch->dsec = ch->dwait = ch->ddev = ch->dbytes = 0;
         vkc_device(was);
     }
 }
@@ -2031,9 +2172,11 @@ static void v41c_report(void) {
                         "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
                         "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm), "
                         "%llu indexer scores spread over the keys (chain_dsv4 mode 10), %llu fp8 GEMVs (chain_gemv, "
-                        "chain_hgemv mode 2)\n",
+                        "chain_hgemv mode 2); %llu attentions of a step's few rows (chain_dsattd, "
+                        "COLI_VK_DSV41_ATTN_DEC), %llu mHC ops on chain_mhcd (COLI_VK_MHC_DEC)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs,
+                st.ds_attn_dec, st.mhc_dec);
         if (!d && (g_v41c_heads || g_v41c_head_parks))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
                             "for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch), g_v41c_heads,

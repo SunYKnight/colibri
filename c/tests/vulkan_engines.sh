@@ -3009,6 +3009,70 @@ v41_slice_gate() {
   cmp -s cut.f32 vk.f32 || fail "$tag: the cut frames' logits differ from the uncut chain's"
   echo "OK $tag: $cuts frames cut, logits = the uncut chain's bit for bit"
 }
+# v41_merge_gate <tag> <env...> -- <argv...>: v41_gate with a decode step's layers a frame each
+# (V41_CHAIN_MERGE=1): its marks waited for and none shown late, then the logits of the same run
+# with the three frames a layer (0) and with each frame recorded after the host's part (2), bit
+# for bit, and (MERGE_FEWER=1, where no frame is cut) fewer submissions a step than the three
+v41_merge_gate() {
+  local tag=$1; shift
+  v41_gate "$tag" V41_CHAIN_MERGE=1 "$@"
+  local step='s/^\[VK\] deepseek_v41 chain: a decode step (V41_CHAIN_MERGE=[0-9]): \([0-9.]*\) submissions,'
+  step+='.*; \([0-9]*\) waits on marks inside a frame, \([0-9]*\) shown late$/\1 \2 \3/p'
+  local sub marks late; read -r sub marks late <<< "$(sed -n "$step" vk.log | tail -1)"
+  [ "${marks:-0}" -gt 0 ] && [ "${late:-1}" = 0 ] ||
+    { grep -a 'a decode step' vk.log; fail "$tag: no mark was waited for, or one showed late"; }
+  mv vk.f32 merged.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  local m sub0=
+  for m in 2 0; do
+    rm -f chain.usage
+    env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 \
+      V41_CHAIN_MERGE=$m ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+    cmp -s merged.f32 vk.f32 || fail "$tag: the merged frames' logits differ from V41_CHAIN_MERGE=$m's"
+    read -r sub0 _ <<< "$(sed -n "$step" vk.log | tail -1)"
+  done
+  rm -f merged.f32
+  [ "${MERGE_FEWER:-0}" != 1 ] || $PY -c "import sys; sys.exit(0 if float('$sub') < float('$sub0') else 1)" ||
+    fail "$tag: $sub submissions a step merged, $sub0 as three frames a layer"
+  echo "OK $tag: $sub submissions a step ($sub0 as three frames a layer), $marks marks, logits = the unmerged" \
+    "chain's bit for bit"
+}
+# v41_switch_gate <tag> <"VAR=value ..."> <env...> -- <argv...>: v41_gate with switches of a decode step's
+# kernels set (COLI_VK_MHC_DEC and its like), its chain line counting the ops they moved (COUNT: the line's
+# words after the number that must be above 0), then the logits of the same run without them: bit for bit,
+# or with REL=<x> within x of the largest logit (a switch that sums in another order)
+v41_switch_gate() {
+  local tag=$1 sw=$2; shift 2
+  # shellcheck disable=SC2086
+  v41_gate "$tag" $sw "$@"
+  local n="" ops=""
+  if [ -n "${COUNT:-}" ]; then
+    n=$(sed -n "s/^\[VK\] deepseek_v41 chain: [0-9]* forwards, .* \([0-9][0-9]*\) $COUNT.*/\1/p" vk.log | tail -1)
+    [ "${n:-0}" -gt 0 ] || { grep -a '\[VK\] deepseek_v41 chain: [0-9]* forwards' vk.log; fail "$tag: no op took the switch ($COUNT)"; }
+    ops="$n $COUNT, "
+  fi
+  mv vk.f32 sw.f32
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 \
+    ./deepseek_v41 "$@" > /dev/null 2> vk.log || true
+  local how="bit for bit"
+  if [ -n "${REL:-}" ]; then
+    how=$($PY - sw.f32 vk.f32 "$REL" <<'PY'
+import array, sys
+a = array.array("f", open(sys.argv[1], "rb").read()); b = array.array("f", open(sys.argv[2], "rb").read())
+d = max(abs(x - y) for x, y in zip(a, b)) if a and len(a) == len(b) else float("inf")
+m = max(abs(x) for x in b) if b else 0.0
+print(f"within {d / m if m else d:.2e} of the largest")
+sys.exit(0 if d <= float(sys.argv[3]) * m else 1)
+PY
+    ) || { echo "$how"; fail "$tag: the logits are further than $REL from the chain's without the switches"; }
+  else
+    cmp -s sw.f32 vk.f32 || fail "$tag: the logits differ from the chain's without the switches"
+  fi
+  rm -f sw.f32
+  echo "OK $tag: ${ops}logits = the chain's without the switches $how"
+}
 # v41_lw_gate <tag> <env...> -- <argv...>: v41_gate with a prompt of more chunks than one
 # run layer by layer (V41_CHAIN_LAYERWISE=1), its line saying so (unless a loss ends it);
 # LW_SAME=1: also the logits of the same run chunk by chunk, bit for bit. Only where the
@@ -3480,6 +3544,59 @@ family_deepseek_chain() {
   v41_gate "chain deepseek_v41 the per-row GEMV" SNAP=dsv41_tiny COLI_VK_CHAIN_GEMV=0 -- 8 dsv41_tiny/ref.json
   v41_gate "chain deepseek_v41 V41_INDEX_OWNER=1" SNAP=dsv41_long V41_INDEX_OWNER=1 -- 8 dsv41_long/ref.json
   FAULT_BACK=5 v41_gate "chain deepseek_v41 device lost mid-decode" SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  # a decode step's layers a frame each (V41_CHAIN_MERGE, v41c_merged): the lookahead's guess and
+  # the FFN input read at marks inside the frame, the next layer's frame recorded ahead; every
+  # frame cut (the host's part runs at the cut), the 3000-token context, the router and the head
+  # on the device, no lookahead, a verify beside it, a loss; fp8 rows with four loads a lane
+  MERGE_FEWER=1 v41_merge_gate "chain deepseek_v41 a decode step's layers a frame each" SNAP=dsv41_tiny \
+    -- 8 dsv41_tiny/ref.json
+  v41_merge_gate "chain deepseek_v41 a frame a layer, every frame cut" SNAP=dsv41_tiny COLI_VK_CHAIN_SLICE=1 \
+    -- 8 dsv41_tiny/ref.json
+  MERGE_FEWER=1 v41_merge_gate "chain deepseek_v41 a frame a layer, 3000-token context" SNAP=dsv41_ctx \
+    -- 8 dsv41_ctx/ref.json
+  MERGE_FEWER=1 v41_merge_gate "chain deepseek_v41 a frame a layer, the router and the head on the device" \
+    SNAP=dsv41_long COLI_VK_DENSE=1 -- 8 dsv41_long/ref.json
+  MERGE_FEWER=1 v41_merge_gate "chain deepseek_v41 a frame a layer, no lookahead" SNAP=dsv41_long V41_LOOKAHEAD=0 \
+    -- 8 dsv41_long/ref.json
+  v41_merge_gate "chain deepseek_v41 a frame a layer, DSpark spec=5" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 \
+    -- 8 dsv41_tiny/ref.json
+  FAULT_BACK=5 v41_gate "chain deepseek_v41 a frame a layer, device lost mid-decode" SNAP=dsv41_long \
+    V41_CHAIN_MERGE=1 -- 8 dsv41_long/ref.json
+  v41_gate "chain deepseek_v41 fp8 rows, four loads a lane" SNAP=dsv41_long COLI_VK_CHAIN_FP8_LOADS=4 \
+    -- 8 dsv41_long/ref.json
+  # a decode step's hyper-connections on chain_mhcd.comp (COLI_VK_MHC_DEC: the Sinkhorn rounds in registers,
+  # collapse and norm one dispatch, the FFN's add in the write back), bit for bit: a prompt's rows, each of
+  # the three alone, the 3000-token context, a frame a layer with a verify's rows beside the steps
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd" "COLI_VK_MHC_DEC=7" \
+    SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  for b in 1 2 4; do
+    COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, COLI_VK_MHC_DEC=$b" \
+      "COLI_VK_MHC_DEC=$b" SNAP=dsv41_tiny -- 8 dsv41_tiny/ref.json
+  done
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, 3000-token context" \
+    "COLI_VK_MHC_DEC=7" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  COUNT="mHC ops on chain_mhcd" v41_switch_gate "chain deepseek_v41 mHC on chain_mhcd, a frame a layer, DSpark spec=5" \
+    "COLI_VK_MHC_DEC=7" SNAP=dsv41_tiny V41_CHAIN_MERGE=1 V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
+  # wo_a's fp8 rows at other rows a workgroup (COLI_VK_HGEMV_RPW): the same bits
+  v41_switch_gate "chain deepseek_v41 wo_a at 128 rows a workgroup" "COLI_VK_HGEMV_RPW=128" \
+    SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  # a decode step's attention on chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC), the softmax's maximum first:
+  # within 2e-6 of the largest logit; the 3000-token context, a verify's rows; then the decode step's three
+  # switches together with a frame a layer, with every frame cut, and through a loss
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 a step's attention on chain_dsattd" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 chain_dsattd, 3000-token context" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 chain_dsattd, DSpark spec=5" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 the decode step's three switches, a frame a layer" \
+    "COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_long V41_CHAIN_MERGE=1 \
+    -- 8 dsv41_long/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 the three switches, every frame cut" \
+    "COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_tiny COLI_VK_CHAIN_SLICE=1 \
+    -- 8 dsv41_tiny/ref.json
+  FAULT_BACK=5 v41_gate "chain deepseek_v41 the three switches, device lost mid-decode" SNAP=dsv41_long \
+    COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1 -- 8 dsv41_long/ref.json
   # a 200-row prompt past the tail (v41_prefill_tail): the chain's chunks before it stop at the
   # source layer, and every forward's logits are the bytes of the run with every row
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||

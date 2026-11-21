@@ -25,6 +25,9 @@
  *            blocks too, with equal scores across the cut and rows that take every block
  *   ple      the gate and the dilated convolution with its ring and snapshot
  *   frames   vkc_write, vkc_read, a frame left in flight and one ordered after it
+ *   marks    vkc_mark: the host reads what a frame made before a mark while the frame
+ *            runs on; vkc_hold: a frame recorded ahead of the host's write runs the
+ *            write first, ended by its caller or cut by vkc_slice
  *   mla      the per-head weight blocks in every format, both ways, with a gate; RoPE
  *            interleaved and rotate-half, in place and into a cache row; LayerNorm;
  *            the layer op against colibri.c's absorbed attention over several
@@ -98,6 +101,12 @@ static double relerr(const float *a, const float *b, size_t n, double floor) {
     return e / (m + floor);
 }
 static int bad(const float *a, size_t n) { for (size_t i = 0; i < n; i++) if (!isfinite(a[i])) return 1; return 0; }
+/* a result's bits, to compare two runs of the test (COLI_VK_CHAIN_FP8_LOADS=4 against unset) */
+static unsigned fnv(const void *p, size_t n) {
+    unsigned h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
+    return h;
+}
 
 static VkcBuf *up(const float *v, size_t n) {   /* a device buffer holding v */
     VkcBuf *b = vkc_buf(n * 4, VKC_DEV);
@@ -1552,6 +1561,52 @@ static void test_mhc(int H, int D, int iters) {
     free(hp); free(col); free(out); free(mean); free(ga); free(ua); free(rr); free(yy);
 }
 
+/* COLI_VK_MHC_DEC: chain_mhcd.comp's split, collapse with its norm and write back with a summed
+ * branch, each bit for bit the ops it stands for (chain_mhc.comp's, chain_norm.comp's and
+ * chain_ew.comp's add), on rows inside wider ones at offsets; and COLI_VK_MHC_DEC unset records
+ * the old ops (their dispatches counted). woff: the norm weights' offset in prm. */
+static void test_mhc_dec(int S, int H, int D, int iters, int woff) {
+    int HD = H * D, nm = (2 + H) * H, hr = 2 * H + H * H;
+    int xoff = 8, xrow = HD + 12, moff = 3, mrow = nm + 5, hoff = 2, hrow = hr + 3, yoff = 4, yrow = D + 8, orow = HD + 4;
+    float eps = 1e-20f, hce = 1e-6f;
+    float *x = fvec(xoff + (size_t)S * xrow, 1.f), *mix = fvec(moff + (size_t)S * mrow, 2.f);
+    float *prm = fvec((size_t)woff + D + 3 + nm, 1.f), *ba = fvec(yoff + (size_t)S * D, 1.f), *bb = fvec(yoff + (size_t)S * D, 1.f);
+    for (int i = 0; i < 3; i++) prm[i] = 0.5f + (rnd() % 100) / 100.f;
+    VkcBuf *xb = up(x, xoff + (size_t)S * xrow), *mb = up(mix, moff + (size_t)S * mrow), *pb = up(prm, (size_t)woff + D + 3 + nm);
+    VkcBuf *ab = up(ba, yoff + (size_t)S * D), *bbb = up(bb, yoff + (size_t)S * D);
+    size_t nh = hoff + (size_t)S * hrow, ny = yoff + (size_t)S * yrow, no = yoff + (size_t)S * orow;
+    VkcBuf *hb = vkc_buf(nh * 4, VKC_DEV), *cb = vkc_buf(ny * 4, VKC_DEV), *nb = vkc_buf(ny * 4, VKC_DEV);
+    VkcBuf *sb = vkc_buf((yoff + (size_t)S * D) * 4, VKC_DEV), *ob = vkc_buf(no * 4, VKC_DEV);
+    VkcMhc sp = {S, H, D, iters, xoff, xrow, moff, mrow, hoff, hrow, yoff, yrow, 0, 0, eps, hce, 0.f};
+    VkcMhc po = {S, H, D, iters, xoff, xrow, yoff, D, hoff, hrow, yoff, orow, 0, 0, eps, hce, 0.f};
+    float *got[2][3];
+    unsigned long long ops[2];
+    for (int k = 0; k < 2; k++) {
+        if (k) setenv("COLI_VK_MHC_DEC", "7", 1); else unsetenv("COLI_VK_MHC_DEC");
+        VkcStats s0, s1; vkc_stats(&s0);
+        int ok = vkc_begin() && vkc_zero(hb, 0, nh) && vkc_zero(nb, 0, ny) && vkc_zero(ob, 0, no) &&
+                 vkc_mhc(VKC_MHC_SPLIT, xb, mb, hb, pb, NULL, &sp) && vkc_mhc_norm(xb, hb, pb, cb, nb, &sp, woff, eps) &&
+                 vkc_mhc_post2(xb, ab, bbb, sb, hb, ob, &po) && vkc_submit(1);
+        vkc_stats(&s1); ops[k] = s1.ops - s0.ops;
+        got[k][0] = down(hb, 0, nh); got[k][1] = down(nb, 0, ny); got[k][2] = down(ob, 0, no);
+        CHECK(ok && !bad(got[k][0], nh) && !bad(got[k][1], ny) && !bad(got[k][2], no), "mhc dec S %d H %d D %d: run %d failed", S, H, D, k);
+    }
+    unsetenv("COLI_VK_MHC_DEC");
+    int fused = D <= 256 * 24;
+    CHECK(!memcmp(got[0][0], got[1][0], nh * 4), "mhc dec S %d H %d D %d iters %d: the split's bits differ", S, H, D, iters);
+    CHECK(!memcmp(got[0][1], got[1][1], ny * 4), "mhc dec S %d H %d D %d: collapse and norm, the bits differ", S, H, D);
+    CHECK(!memcmp(got[0][2], got[1][2], no * 4), "mhc dec S %d H %d D %d: the write back's bits differ", S, H, D);
+    CHECK(ops[0] == 5 && ops[1] == (fused ? 3u : 4u), "mhc dec S %d H %d D %d: %llu and %llu dispatches", S, H, D, ops[0], ops[1]);
+    double nz = 0; for (size_t i = 0; i < ny; i++) nz += fabs(got[1][1][i]);
+    CHECK(nz > 0, "mhc dec: an empty result");
+    printf("  mhc dec S %d H %d D %d iters %d: split, collapse and norm, write back = chain_mhc's bits (%llu dispatches for %llu); bits %08x\n",
+           S, H, D, iters, ops[1], ops[0], fnv(got[1][0], nh * 4) ^ fnv(got[1][1], ny * 4) ^ fnv(got[1][2], no * 4));
+    for (int k = 0; k < 2; k++) for (int j = 0; j < 3; j++) free(got[k][j]);
+    vkc_free(xb); vkc_free(mb); vkc_free(pb); vkc_free(ab); vkc_free(bbb); vkc_free(hb); vkc_free(cb); vkc_free(nb);
+    vkc_free(sb); vkc_free(ob);
+    free(x); free(mix); free(prm); free(ba); free(bb);
+}
+
 /* k-pooling against sparse_index.h. Equal gates and no bias make each pooled key the
  * exact mean of its members, so with quarter-step values and power-of-two scales the
  * scores are exact on both sides and the selection must be the CPU's slot for slot;
@@ -2169,6 +2224,92 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
 
+/* COLI_VK_DSV41_ATTN_DEC: chain_dsattd.comp for a step of fewer than 8 rows over up to 1024
+ * entries, against the scalar kernel within 2e-5 as chain_dsattn.comp is, its distance from
+ * chain_dsattn.comp's; the bits the same for a row alone, for rows cut into frames and at
+ * other entries a scores workgroup; a row with no entry exactly zero; 8 rows, a longer list
+ * and the switch unset keep chain_dsattn.comp's bits */
+static void test_ds_attn_dec(int S, int H, int hd, int nwin, int ncmp, int cnt) {
+    int qrow = H * hd + 4, lrow = cnt + 2, orow = H * hd + 4;
+    size_t no = (size_t)S * orow;
+    float *q = fvec((size_t)S * qrow, 1.f), *win = fvec((size_t)(nwin * hd + 8), 1.f), *cmp = fvec((size_t)(ncmp * hd + 12), 1.f);
+    float *sink = fvec((size_t)H + 2, 2.f), *ref = calloc(no, 4), *sc = malloc((size_t)cnt * 4);
+    int *list = malloc((size_t)S * lrow * 4);
+    float *kvall = malloc((size_t)(nwin + ncmp) * hd * 4);
+    memcpy(kvall, win + 8, (size_t)nwin * hd * 4); memcpy(kvall + (size_t)nwin * hd, cmp + 12, (size_t)ncmp * hd * 4);
+    for (int s = 0; s < S; s++)
+        for (int j = 0; j < lrow; j++) {
+            int r = (int)(rnd() % 5);
+            list[s * lrow + j] = s == S - 1 && S > 1 ? -1
+                               : r == 0 ? -1 : r < 3 ? (int)(rnd() % (unsigned)nwin) : nwin + (int)(rnd() % (unsigned)ncmp);
+        }
+    float scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++)
+        for (int h = 0; h < H; h++)
+            coli_sparse_attend_scalar(ref + (size_t)s * orow + 4 + h * hd, q + (size_t)s * qrow + 4 + h * hd, kvall,
+                                      list + s * lrow + 1, cnt, hd, sink[1 + h], scale, sc);
+    VkcBuf *qb = up(q, (size_t)S * qrow), *wb = up(win, (size_t)nwin * hd + 8), *cb = up(cmp, (size_t)ncmp * hd + 12);
+    VkcBuf *sb = up(sink, (size_t)H + 2), *ob = vkc_buf(no * 4, VKC_DEV), *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, list, (size_t)S * lrow * 4); vkc_submit(1);
+    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 8, 12, 4, qrow, 4, orow, 1, 0, scale};
+    unsigned long long coal;
+    VkcStats s0, s1;
+    float *old = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    int want = S < 8 && cnt <= 1024;
+    setenv("COLI_VK_DSV41_ATTN_DEC", "1", 1);
+    vkc_stats(&s0);
+    float *got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    vkc_stats(&s1);
+    int took = s1.ds_attn_dec > s0.ds_attn_dec;
+    double e = 0, ev = 0;
+    for (int s = 0; s < S; s++) {
+        double r = relerr(got + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > e) e = r;
+        r = relerr(got + (size_t)s * orow + 4, old + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > ev) ev = r;
+    }
+    CHECK(took == want && coal == 1 && e < 2e-5 && !bad(got, no), "dsattd S %d H %d hd %d cnt %d: rel err %.2e (taken %d, wanted %d)",
+          S, H, hd, cnt, e, took, want);
+    if (!want) CHECK(!memcmp(got, old, no * 4), "dsattd S %d cnt %d: not taken, yet not chain_dsattn's bits", S, cnt);
+    if (want) {
+        if (S > 1) {   /* the empty row is exactly zero */
+            int z = 1; for (int i = 0; i < H * hd; i++) z &= got[(size_t)(S - 1) * orow + 4 + i] == 0.f;
+            CHECK(z, "dsattd: a row with no entry is not zero");
+        }
+        /* every row its own frame (vkc_slice), every row a call of its own, other entries a workgroup */
+        long long was = vkc_slice(1);
+        float *cut = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+        vkc_slice(was);
+        CHECK(!memcmp(cut, got, no * 4) && coal == (unsigned long long)S, "dsattd S %d: one-row frames changed the bits (%llu)", S, coal);
+        free(cut);
+        int ok = vkc_begin() && vkc_zero(ob, 0, no);
+        for (int s = 0; s < S && ok; s++) {
+            VkcDsAttn p1 = p; p1.S = 1; p1.l_off += s * lrow; p1.q_off += s * qrow; p1.o_off += s * orow;
+            ok = vkc_dsv4_attn(qb, wb, cb, lb, sb, ob, &p1);
+        }
+        ok = ok && vkc_submit(1);
+        float *one = down(ob, 0, no);
+        int same = ok;
+        for (int s = 0; s < S; s++) same = same && !memcmp(one + (size_t)s * orow + 4, got + (size_t)s * orow + 4, (size_t)H * hd * 4);
+        CHECK(same, "dsattd S %d H %d hd %d: a row's bits depend on the rows beside it", S, H, hd);
+        free(one);
+        const char *es[] = {"1", "5", "64", "1024"};
+        for (int k = 0; k < 4; k++) {
+            setenv("COLI_VK_DSV41_ATTN_DEC_E", es[k], 1);
+            float *ge = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+            CHECK(!memcmp(ge, got, no * 4), "dsattd S %d: %s entries a scores workgroup changed the bits", S, es[k]);
+            free(ge);
+        }
+        unsetenv("COLI_VK_DSV41_ATTN_DEC_E");
+    }
+    unsetenv("COLI_VK_DSV41_ATTN_DEC");
+    float *off = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    CHECK(!memcmp(off, old, no * 4), "dsattd S %d: the switch unset does not give chain_dsattn's bits again", S);
+    free(off);
+    printf("  dsattd S %d H %d hd %d cnt %d: %s, rel err %.2e against the scalar kernel, %.2e against chain_dsattn's; bits %08x\n",
+           S, H, hd, cnt, took ? "chain_dsattd" : "chain_dsattn (not a decode step's shape)", e, ev, fnv(got, no * 4));
+    vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
+    free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(old); free(got);
+}
+
 /* deepseek_v41.c's rope_apply: interleaved pairs, forward and inverse, segments at a stride */
 static void test_ds_rope(int flags) {
     int rows = 3, per = 4, seg = 40, rd = 16, xrow = per * seg + 2, csrow = rd + 1;
@@ -2683,6 +2824,67 @@ static void test_frames(void) {
     VkcStats st; vkc_stats(&st);
     CHECK(ok && e < 1e-5, "frames: err %.2e (%llu frames, %llu barriers)", e, st.frames, st.barriers);
     vkc_free(x); vkc_free(y); free(a); free(acc); free(got);
+}
+/* vkc_mark and vkc_hold. A frame of two stages, each brought down and marked, with more work
+ * behind them: at each mark the host finds its stage's rows, at the end the last. Then a frame
+ * that reads a buffer the host fills only in the hold's step, ended by the caller and, with a
+ * budget of one, cut by its second upload: the step ran before either, once each. A device
+ * without events gives no mark (0): the hold alone is checked. */
+typedef struct { VkcBuf *u; const float *v; int n, calls; } MarkHold;
+static void mark_hold_fn(void *p) {
+    MarkHold *h = p;
+    memcpy(vkc_ptr(h->u), h->v, (size_t)h->n * 4);
+    h->calls++;
+}
+static void test_marks(void) {
+    int n = 4096;
+    float *a = fvec(n, 1.f), *b = fvec(n, 1.f), *s1 = malloc((size_t)n * 4), *s9 = malloc((size_t)n * 4);
+    for (int i = 0; i < n; i++) { s1[i] = a[i] + b[i]; s9[i] = s1[i]; }
+    for (int k = 0; k < 8; k++) for (int i = 0; i < n; i++) s9[i] += b[i];
+    VkcBuf *x = vkc_buf((size_t)n * 4, VKC_DEV), *y = up(b, n), *u = vkc_buf((size_t)n * 4, VKC_UP);
+    VkcBuf *d1 = vkc_buf((size_t)n * 4, VKC_DOWN), *d2 = vkc_buf((size_t)n * 4, VKC_DOWN);
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    VkcStats st0, st1; vkc_stats(&st0);
+    int ok = vkc_begin() && vkc_write(x, 0, a, (size_t)n * 4) && vkc_copy(d1, 0, x, 0, n);
+    unsigned long long m1 = vkc_mark();
+    ok = ok && vkc_ew(x, x, y, NULL, NULL, &p) && vkc_copy(d2, 0, x, 0, n);
+    unsigned long long m2 = vkc_mark();
+    for (int k = 0; k < 8; k++) ok = ok && vkc_ew(x, x, y, NULL, NULL, &p);
+    ok = ok && vkc_submit(0);
+    if (m1 && m2) {
+        int w1 = vkc_mark_wait(m1), g1 = !memcmp(vkc_ptr(d1), a, (size_t)n * 4);
+        int w2 = vkc_mark_wait(m2), g2 = !memcmp(vkc_ptr(d2), s1, (size_t)n * 4);
+        vkc_stats(&st1);
+        CHECK(ok && w1 && g1 && w2 && g2 && st1.marks - st0.marks == 2 && st1.frames - st0.frames == 1,
+              "marks: ok %d, mark 1 %d rows %d, mark 2 %d rows %d, %llu waits in %llu frames", ok, w1, g1, w2, g2,
+              st1.marks - st0.marks, st1.frames - st0.frames);
+    } else printf("  marks: the device gave none (no events): the frames end where the host waits\n");
+    float *got = down(x, 0, n);
+    CHECK(ok && !memcmp(got, s9, (size_t)n * 4), "marks: the frame's end differs from its ops in order");
+    MarkHold h = {u, b, n, 0};
+    ok = vkc_begin() && vkc_copy(d1, 0, u, 0, n);
+    vkc_hold(mark_hold_fn, &h);
+    ok = ok && vkc_submit(1);
+    CHECK(ok && h.calls == 1 && !memcmp(vkc_ptr(d1), b, (size_t)n * 4), "hold: ok %d, %d calls before the frame's end",
+          ok, h.calls);
+    long long was = vkc_slice_step(1);
+    vkc_stats(&st0);
+    h.v = a;
+    ok = vkc_begin() && vkc_copy(d2, 0, u, 0, n);
+    vkc_hold(mark_hold_fn, &h);
+    ok = ok && vkc_write(x, 0, a, (size_t)n * 4) && vkc_write(x, 0, b, (size_t)n * 4);   /* the second cuts the frame */
+    int cut = h.calls;
+    vkc_hold(NULL, NULL);
+    ok = ok && vkc_submit(1);
+    vkc_slice(was);
+    vkc_stats(&st1);
+    CHECK(ok && cut == 2 && h.calls == 2 && st1.slices > st0.slices && !memcmp(vkc_ptr(d2), a, (size_t)n * 4),
+          "hold under a cut: ok %d, %d calls at the cut, %d in all, %llu cuts", ok, cut, h.calls,
+          st1.slices - st0.slices);
+    printf("  marks: %s; a held frame ran the host's step first, at its end and at a cut\n",
+           m1 && m2 ? "two stages read at their marks inside one frame" : "none");
+    vkc_free(x); vkc_free(y); vkc_free(u); vkc_free(d1); vkc_free(d2);
+    free(a); free(b); free(s1); free(s9); free(got);
 }
 
 /* ---- the KV cache split between the device and the host (chain_kvs, vk_kvsplit.h) --
@@ -3253,15 +3455,17 @@ static void bench_gemv(void) {
     int fmts[3] = {1, 4, 11}, nf = 3;
     const char *she = getenv("COLI_VK_BENCH_SHAPE");   /* "O I": one shape of your own */
     if (she && *she) { int o = 0, i = 0; if (sscanf(she, "%d %d", &o, &i) == 2 && o > 0 && i > 0) { shapes[0][0] = i; shapes[0][1] = o; nsh = 1; } }
-    const char *fe = getenv("COLI_VK_BENCH_FMTS");      /* one of 1, 4, 10, 11 */
+    const char *fe = getenv("COLI_VK_BENCH_FMTS");      /* one of 1, 4, 10, 11, 12 (fp8, a scale per 32) */
     if (fe && *fe) { fmts[0] = atoi(fe); nf = 1; }
     for (int f = 0; f < nf; f++) for (int k = 0; k < nsh; k++) {
-        int I = shapes[k][0], O = shapes[k][1], fmt = fmts[f], gs = fmt == 4 ? 64 : 0, nm = 24;
-        size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
+        int I = shapes[k][0], O = shapes[k][1], fmt = fmts[f], gs = fmt == 4 ? 64 : fmt == 12 ? 32 : 0, nm = 24;
+        size_t rb = fmt == 1 || fmt == 12 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4
+                  : (size_t)I * 2;
         ColiVkTensor **t = calloc(nm, sizeof *t);
-        uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
+        uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 32 + 1) * sizeof(float));
         for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
-        for (size_t i = 0; i < (size_t)O * (I / 64 + 1); i++) sc[i] = 0.01f;
+        if (fmt == 12) for (size_t i = 0; i < rb * O; i++) if ((w[i] & 0x7f) == 0x7f) w[i] ^= 1;   /* no NaN code */
+        for (size_t i = 0; i < (size_t)O * (I / 32 + 1); i++) sc[i] = 0.01f;
         for (int j = 0; j < nm; j++) coli_vk_tensor_ensure(&t[j], w, sc, fmt, I, O, gs);
         const char *se = getenv("COLI_VK_BENCH_S"); int S = se && *se ? atoi(se) : 1;
         if (S < 1 || S > 4) S = 1;
@@ -4370,8 +4574,8 @@ static void test_fp8_gemv(int O, int I) {
     double eq = relerr(vkc_ptr(y1), ref, (size_t)SM * O, 0);
     CHECK(ok && eq < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
           "fp8 gemv O %d I %d, COLI_VK_CHAIN_GEMV_FP8=0: ok %d err %.2e", O, I, ok, eq);
-    printf("  fp8 gemv [%5d x %5d]: rel err %.2e (S 1..4, %llu of %d on chain_gemv), %.2e on qmatmul.comp\n", O, I,
-           emax, fast, SM, eq);
+    printf("  fp8 gemv [%5d x %5d]: rel err %.2e (S 1..4, %llu of %d on chain_gemv), %.2e on qmatmul.comp; bits %08x\n",
+           O, I, emax, fast, SM, eq, fnv(vkc_ptr(ya), (size_t)SM * O * 4));
     vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(ref);
 }
@@ -4422,6 +4626,17 @@ static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate)
     CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4),
           "fp8 hgemv H %d n %d I %d: a row's bits depend on the rows beside it", H, n, I);
     CHECK(fast == (unsigned long long)SM, "fp8 hgemv H %d n %d I %d: %llu of %d calls on mode 2", H, n, I, fast, SM);
+    /* COLI_VK_HGEMV_RPW: other rows a workgroup, the same bits */
+    const char *rpws[] = {"128", "100", "5", "4096"};
+    for (int k = 0; k < 4; k++) {
+        setenv("COLI_VK_HGEMV_RPW", rpws[k], 1);
+        VkcStats r0, r1; vkc_stats(&r0);
+        ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
+        vkc_stats(&r1);
+        CHECK(ok && !memcmp(vkc_ptr(ya), vkc_ptr(y1), ny * 4) && r1.fp8_gemvs - r0.fp8_gemvs == 1,
+              "fp8 hgemv H %d n %d I %d: COLI_VK_HGEMV_RPW=%s changed the bits (ok %d)", H, n, I, rpws[k], ok);
+    }
+    unsetenv("COLI_VK_HGEMV_RPW");
     setenv("COLI_VK_CHAIN_HGEMV_FP8", "0", 1);
     VkcStats s0, s1; vkc_stats(&s0);
     ok = vkc_begin() && vkc_zero(y1, 0, ny) && vkc_mla_hgemv(t, xb, y1, gb, &p) && vkc_submit(1);
@@ -4430,7 +4645,8 @@ static void test_fp8_hgemv(int H, int n, int I, int hstride, int hoff, int gate)
     double e0 = relerr(vkc_ptr(y1), ref, ny, 0);
     CHECK(ok && e0 < 2e-5 && s1.fp8_gemvs == s0.fp8_gemvs,
           "fp8 hgemv H %d n %d I %d, COLI_VK_CHAIN_HGEMV_FP8=0: ok %d err %.2e", H, n, I, ok, e0);
-    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2), %.2e on mode 0\n", H, n, I, emax, e0);
+    printf("  fp8 hgemv H %d n %4d I %4d: rel err %.2e (S 1..4 on mode 2, the same at 5 to 4096 rows a workgroup), "
+           "%.2e on mode 0; bits %08x\n", H, n, I, emax, e0, fnv(vkc_ptr(ya), ny * 4));
     vkc_free(xb); vkc_free(gb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(q); free(sc); free(x); free(g); free(ref);
 }
@@ -4473,6 +4689,155 @@ static void test_fp8_codes(void) {
     vkc_free(xb); vkc_free(yb); coli_vk_tensor_free(t);
     free(q); free(sc);
 }
+/* COLI_VK_CHAIN_BENCH=dsdec: a DeepSeek V4.1 Flash decode step's ops that are not plain GEMVs, at
+ * the model's shapes (4 streams of 5120, 20 Sinkhorn rounds, 64 heads of 512 over a window of
+ * 128 and 512 selected rows, wo_a's 8 groups of 1024 fp8 rows of 4096), each as the forward
+ * records it, 40 a frame (a layer each) and each waiting for the one before as there: us an op
+ * of the frame's span on the device (its timestamps), the best of 6 frames, and what a token's
+ * 40 layers spend on it. As in the model every layer has kv rows of its own (a window ring and
+ * 2400 compressed rows, 512 of them listed) and wo_a matrices of their own come round (16 of
+ * 33 MiB): a Radeon RX 6900 XT's 128 MiB cache holds one layer's rows from the token before no
+ * more than the model's does. COLI_VK_BENCH_CASE=<k> runs one case, COLI_VK_BENCH_CNT sets
+ * the list's entries (640; a layer without compressed rows has 128), COLI_VK_BENCH_ITERS the
+ * Sinkhorn rounds. On a card shared with another process the short cases came out up to
+ * half again as long in some runs (the split 6.4 or 9.3 us): take several. */
+#define DSDEC_NL 40
+#define DSDEC_NW 16
+typedef struct {
+    int H, D, HD, nm, hr, iters, nh, hd, rd, W, K, QL, og, ol, I, cnt;
+    VkcBuf *xs, *xn, *mix, *hpa, *hpf, *prm, *col, *nrm, *lac, *lan, *br, *routed, *ds, *gs, *us, *hs;
+    VkcBuf *q, *kv, *win[DSDEC_NL], *ckv[DSDEC_NL], *list, *heads, *grp, *cs, *qa, *qr;
+    ColiVkTensor *fn, *woa[DSDEC_NW];
+    int layer;   /* the layer being recorded: whose rows and matrix */
+    float eps, hce;
+} DsDec;
+static int dsdec_pre(DsDec *b, VkcBuf *hp, VkcBuf *prev) {   /* v41c_pre */
+    VkcMhc sp = {1, b->H, b->D, b->iters, 0, b->HD, 0, b->nm, 0, b->hr, 0, b->D, 0, 0, b->eps, b->hce, 0.f};
+    return vkc_matmul(b->fn, b->xs, 0, b->mix, 0, 1) && vkc_mhc(VKC_MHC_SPLIT, b->xs, b->mix, hp, b->prm, NULL, &sp) &&
+           vkc_mhc_norm(b->xs, prev, b->prm, b->col, b->nrm, &sp, 64, b->eps);
+}
+static int dsdec_look(DsDec *b) {   /* v41c_look without the router */
+    VkcMhc co = {1, b->H, b->D, b->iters, 0, b->HD, 0, b->nm, 0, b->hr, 0, b->D, 0, 0, b->eps, b->hce, 0.f};
+    return vkc_mhc_norm(b->xs, b->hpa, b->prm, b->lac, b->lan, &co, 64, b->eps);
+}
+static int dsdec_post(DsDec *b, VkcBuf *hp, int ffn) {   /* v41c_post, v41c_ffn_post */
+    VkcMhc po = {1, b->H, b->D, b->iters, 0, b->HD, 0, b->D, 0, b->hr, 0, b->HD, 0, 0, b->eps, b->hce, 0.f};
+    if (!(ffn ? vkc_mhc_post2(b->xs, b->routed, b->ds, b->br, hp, b->xn, &po)
+              : vkc_mhc(VKC_MHC_POST, b->xs, b->br, hp, NULL, b->xn, &po))) return 0;
+    VkcBuf *t = b->xs; b->xs = b->xn; b->xn = t;
+    return 1;
+}
+static int dsdec_swiglu(DsDec *b) {
+    VkcMhc sw = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2304, 0.f, 0.f, 10.f};
+    return vkc_mhc(VKC_SWIGLU_CLAMP, b->gs, b->us, NULL, NULL, b->hs, &sw);
+}
+static int dsdec_attn(DsDec *b) {
+    int qrow = b->nh * b->hd;
+    VkcDsAttn a = {1, b->nh, b->hd, b->cnt, 0, b->W + b->K, b->W, 0, 0, 0, qrow, 0, qrow, 0, 0, 1.0f / sqrtf((float)b->hd)};
+    return vkc_dsv4_attn(b->q, b->win[b->layer], b->ckv[b->layer], b->list, b->prm, b->heads, &a);
+}
+static int dsdec_woa(DsDec *b) {
+    int qrow = b->nh * b->hd;
+    VkcHgemv g = {0, 1, b->og, b->ol, b->ol, 0, 0, qrow, qrow / b->og, 0, b->og * b->ol, b->ol, 0, 0, 0};
+    return vkc_mla_hgemm(b->woa[b->layer % DSDEC_NW], b->heads, b->grp, NULL, &g);
+}
+static int dsdec_case(DsDec *b, int k) {
+    int qrow = b->nh * b->hd;
+    VkcMhc sp = {1, b->H, b->D, b->iters, 0, b->HD, 0, b->nm, 0, b->hr, 0, b->D, 0, 0, b->eps, b->hce, 0.f};
+    VkcNorm nq = {1, b->QL, 1, 0, b->QL, b->QL, 0, b->QL, b->QL, 64, 0, 0, b->eps, 1.f};
+    VkcNorm nk = {1, b->hd, 1, 0, b->hd, b->hd, 0, b->hd, b->hd, 64, 0, 0, b->eps, 1.f};
+    VkcDsRope rq = {b->nh, b->nh, b->rd, b->hd - b->rd, qrow, b->hd, 0, b->rd, 0, 0}, rh = rq;
+    rh.inverse = 1;
+    switch (k) {
+    case 0: return vkc_matmul(b->fn, b->xs, 0, b->mix, 0, 1);
+    case 1: return vkc_mhc(VKC_MHC_SPLIT, b->xs, b->mix, b->hpa, b->prm, NULL, &sp);
+    case 2: return vkc_mhc(VKC_MHC_COLLAPSE, b->xs, NULL, b->hpf, NULL, b->col, &sp);
+    case 3: return vkc_mhc_norm(b->xs, b->hpf, b->prm, b->col, b->nrm, &sp, 64, b->eps);
+    case 4: return dsdec_pre(b, b->hpa, b->hpf);
+    case 5: return dsdec_look(b);
+    case 6: return dsdec_post(b, b->hpa, 0);
+    case 7: return dsdec_post(b, b->hpf, 1);
+    case 8: return dsdec_swiglu(b);
+    case 9: return dsdec_pre(b, b->hpa, b->hpf) && dsdec_look(b) && dsdec_post(b, b->hpa, 0) && dsdec_pre(b, b->hpf, b->hpa) &&
+                   dsdec_swiglu(b) && dsdec_post(b, b->hpf, 1);
+    case 10: return vkc_norm(b->qa, b->prm, b->qr, &nq);
+    case 11: return vkc_norm(b->kv, b->prm, b->kv, &nk);
+    case 12: return vkc_dsv4_rope(b->q, b->cs, &rq);
+    case 13: return dsdec_attn(b);
+    case 14: return vkc_dsv4_rope(b->heads, b->cs, &rh);
+    case 15: return dsdec_woa(b);
+    default: return dsdec_attn(b) && vkc_dsv4_rope(b->heads, b->cs, &rh) && dsdec_woa(b);
+    }
+}
+static void bench_dsdec(void) {
+    DsDec b = {.H = 4, .D = 5120, .iters = 20, .nh = 64, .hd = 512, .rd = 64, .W = 128, .K = 512, .QL = 1280, .og = 8,
+               .ol = 1024, .cnt = 640, .eps = 1e-20f, .hce = 1e-6f};
+    const char *ce = getenv("COLI_VK_BENCH_CNT"), *ke = getenv("COLI_VK_BENCH_CASE");
+    if (ce && atoi(ce) > 0 && atoi(ce) <= b.W + b.K) b.cnt = atoi(ce);
+    if (getenv("COLI_VK_BENCH_ITERS")) b.iters = atoi(getenv("COLI_VK_BENCH_ITERS"));
+    b.HD = b.H * b.D; b.nm = (2 + b.H) * b.H; b.hr = 2 * b.H + b.H * b.H; b.I = b.nh * b.hd / b.og;
+    int qrow = b.nh * b.hd, O = b.og * b.ol, ncmp = 2400, LR = b.W + b.K, gsz = 32, ng = b.I / gsz;
+    float *x = fvec((size_t)b.HD, 1.f), *fn = fvec((size_t)b.nm * b.HD, 0.05f), *prm = fvec(64 + (size_t)b.D, 1.f);
+    float *q = fvec((size_t)qrow, 1.f), *kvc = fvec((size_t)ncmp * b.hd, 1.f);
+    float *small = fvec((size_t)b.D, 1.f), *sc = malloc((size_t)O * ng * sizeof *sc);
+    uint8_t *w8 = malloc((size_t)O * b.I);
+    int *list = malloc((size_t)LR * sizeof *list);
+    for (int j = 0; j < LR; j++) list[j] = j < b.W ? j : b.W + (int)(rnd() % (unsigned)ncmp);
+    fp8_fill(w8, (size_t)O * b.I, sc, (size_t)O * ng);
+    int ok = coli_vk_tensor_ensure(&b.fn, fn, NULL, 10, b.HD, b.nm, 0);
+    for (int j = 0; j < DSDEC_NW && ok; j++) ok = coli_vk_tensor_ensure(&b.woa[j], w8, sc, 12, b.I, O, gsz);
+    for (int l = 0; l < DSDEC_NL; l++) { b.win[l] = up(kvc, (size_t)b.W * b.hd); b.ckv[l] = up(kvc, (size_t)ncmp * b.hd); }
+    b.xs = up(x, b.HD); b.xn = up(x, b.HD); b.prm = up(prm, 64 + (size_t)b.D); b.br = up(small, b.D);
+    b.routed = up(small, b.D); b.ds = up(small, b.D); b.gs = up(small, 2304); b.us = up(small, 2304);
+    b.q = up(q, qrow); b.cs = up(small, b.rd); b.qa = up(small, b.QL); b.kv = up(small, b.hd); b.heads = up(q, qrow);
+    b.mix = vkc_buf((size_t)b.nm * 4, VKC_DEV); b.hpa = vkc_buf((size_t)b.hr * 4, VKC_DEV); b.hpf = vkc_buf((size_t)b.hr * 4, VKC_DEV);
+    b.col = vkc_buf((size_t)b.D * 4, VKC_DEV); b.nrm = vkc_buf((size_t)b.D * 4, VKC_DEV);
+    b.lac = vkc_buf((size_t)b.D * 4, VKC_DEV); b.lan = vkc_buf((size_t)b.D * 4, VKC_DEV);
+    b.hs = vkc_buf((size_t)2304 * 4, VKC_DEV); b.qr = vkc_buf((size_t)b.QL * 4, VKC_DEV);
+    b.grp = vkc_buf((size_t)O * 4, VKC_DEV); b.list = vkc_buf((size_t)LR * 4, VKC_DEV);
+    VkcMhc sp = {1, b.H, b.D, b.iters, 0, b.HD, 0, b.nm, 0, b.hr, 0, b.D, 0, 0, b.eps, b.hce, 0.f};
+    ok = ok && vkc_begin() && vkc_write(b.list, 0, list, (size_t)LR * 4) && vkc_matmul(b.fn, b.xs, 0, b.mix, 0, 1) &&
+         vkc_mhc(VKC_MHC_SPLIT, b.xs, b.mix, b.hpa, b.prm, NULL, &sp) &&
+         vkc_mhc(VKC_MHC_SPLIT, b.xs, b.mix, b.hpf, b.prm, NULL, &sp) && vkc_submit(1);
+    /* per layer: how often the forward records the case */
+    static const struct { const char *name; double per; } cs[] = {
+        {"hc_fn GEMV, 24 f32 rows of 20480", 2}, {"mhc split", 2}, {"mhc collapse", 0}, {"mhc collapse and norm 5120", 3},
+        {"a site's entry: GEMV, split, collapse, norm", 2}, {"the lookahead's collapse and norm", 1}, {"mhc post", 1},
+        {"the FFN's add and mhc post", 1}, {"swiglu clamp 2304", 1},
+        {"a layer's mHC and site norms in order (2 entries, lookahead, 2 posts, swiglu)", 1},
+        {"norm 1280 (q)", 1}, {"norm 512 in place (kv)", 2}, {"rope 64 heads", 1},
+        {"attention, 64 heads of 512", 1}, {"rope 64 heads, inverse", 1}, {"wo_a, 8 x [1024 x 4096] fp8", 1},
+        {"attention, inverse rope, wo_a", 1}};
+    const int n = DSDEC_NL, nc = (int)(sizeof cs / sizeof *cs);
+    for (int k = 0; k < nc && ok; k++) {
+        if (ke && *ke && atoi(ke) != k) continue;
+        double best = 1e9, bw = 1e9;
+        for (int r = 0; r < 6 && ok; r++) {
+            VkcStats s0, s1;
+            ok = vkc_begin();
+            for (b.layer = 0; b.layer < n && ok; b.layer++) ok = dsdec_case(&b, k);
+            vkc_stats(&s0);
+            double t0 = bnow(); ok = vkc_submit(1) && vkc_finish() && ok; double dt = bnow() - t0;
+            vkc_stats(&s1);
+            double ms = s1.frames_timed > s0.frames_timed ? s1.frame_ms - s0.frame_ms : dt * 1e3;
+            if (ms < best) best = ms;
+            if (dt < bw) bw = dt;
+        }
+        if (ok && (k == 15 || k == 16))
+            printf("bench dsdec %2d %s: %.1f us (wall %.1f), x %.0f a layer = %.2f ms a token; the weights at %.0f GB/s\n", k,
+                   cs[k].name, best * 1e3 / n, bw * 1e6 / n, cs[k].per, best / n * cs[k].per * 40, (double)O * b.I * n / best / 1e6);
+        else if (ok) printf("bench dsdec %2d %s: %.1f us (wall %.1f), x %.0f a layer = %.2f ms a token\n", k, cs[k].name,
+                            best * 1e3 / n, bw * 1e6 / n, cs[k].per, best / n * cs[k].per * 40);
+        else printf("bench dsdec %2d %s: refused\n", k, cs[k].name);
+    }
+    VkcBuf *all[] = {b.xs, b.xn, b.mix, b.hpa, b.hpf, b.prm, b.col, b.nrm, b.lac, b.lan, b.br, b.routed, b.ds, b.gs, b.us,
+                     b.hs, b.q, b.kv, b.list, b.heads, b.grp, b.cs, b.qa, b.qr};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) vkc_free(all[i]);
+    for (int l = 0; l < DSDEC_NL; l++) { vkc_free(b.win[l]); vkc_free(b.ckv[l]); }
+    coli_vk_tensor_free(b.fn);
+    for (int j = 0; j < DSDEC_NW; j++) coli_vk_tensor_free(b.woa[j]);
+    free(x); free(fn); free(prm); free(q); free(kvc); free(small); free(sc); free(w8); free(list);
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4500,6 +4865,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "route")) bench_route();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "adec")) bench_adec();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "disp")) bench_disp();
+        else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsdec")) bench_dsdec();
         else bench_gemv();
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
@@ -4699,6 +5065,7 @@ int main(int argc, char **argv) {
     test_qsa();
     test_ple();
     test_frames();
+    test_marks();
     if (!vkc_mla_ready()) { fails++; printf("FAIL: the MLA shaders did not load\n"); }
     else {
         int hf[9] = {1, 2, 4, 5, 7, 10, 11, 12, 13};
@@ -4775,6 +5142,11 @@ int main(int argc, char **argv) {
         test_kda(2, 16, 4, 0.002f);
         printf("kda done\n");
         test_mhc(2, 64, 3); test_mhc(4, 96, 20); test_mhc(3, 40, 1);
+        /* chain_mhcd.comp (COLI_VK_MHC_DEC): V4.1 Flash's site, the tiny model's, streams and
+         * widths off the fast paths, a row past a thread's registers */
+        test_mhc_dec(1, 4, 5120, 20, 64); test_mhc_dec(3, 4, 64, 20, 27); test_mhc_dec(2, 4, 300, 7, 2);
+        test_mhc_dec(2, 2, 96, 3, 0); test_mhc_dec(3, 3, 1000, 1, 5); test_mhc_dec(2, 8, 768, 20, 0);
+        test_mhc_dec(1, 4, 6144, 20, 0); test_mhc_dec(1, 4, 6400, 2, 4); test_mhc_dec(1, 5, 5120, 4, 0);
         printf("mhc done\n");
         test_kda_k3(2, 16, 4, 1.f); test_kda_k3(3, 32, 4, 1.f); test_kda_k3(2, 128, 4, 1.f); test_kda_k3(1, 64, 2, 1.f);
         test_kda_k3(2, 16, 4, 0.002f);
@@ -4923,6 +5295,24 @@ int main(int argc, char **argv) {
         test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
         test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
         test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        /* chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC): V4.1 Flash's decode step, the tiny model's heads, a verify's
+         * rows, heads past a subgroup's eight, head dims of 96 and 256, a full list; not taken from 8 rows or
+         * past 1024 entries; then the split cache's rows (staged cold rows, slots, a row at a time of 9) */
+        test_ds_attn_dec(1, 64, 512, 128, 600, 640); test_ds_attn_dec(1, 4, 64, 8, 5, 13); test_ds_attn_dec(4, 4, 64, 8, 30, 33);
+        test_ds_attn_dec(3, 11, 128, 6, 9, 20); test_ds_attn_dec(2, 3, 96, 8, 50, 1024); test_ds_attn_dec(7, 2, 256, 16, 40, 300);
+        test_ds_attn_dec(9, 4, 64, 8, 30, 33); test_ds_attn_dec(2, 2, 64, 8, 12, 1100);
+        {
+            VkcStats k0, k1; vkc_stats(&k0);
+            setenv("COLI_VK_DSV41_ATTN_DEC", "1", 1); setenv("COLI_VK_KV_PIN", "1", 1);
+            test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 1); test_kvs_ds(3, 64, 512, 16, 200, 300, 0, 16, 64, 1);
+            vkc_stats(&k1);
+            CHECK(k1.ds_attn_dec - k0.ds_attn_dec >= 6, "dsattd: the split cache's rows took chain_dsattd %llu times",
+                  k1.ds_attn_dec - k0.ds_attn_dec);
+            test_kvs_ds(9, 4, 64, 8, 40, 30, 0, 4, 12, 1);
+            vkc_stats(&k0);
+            CHECK(k0.ds_attn_dec == k1.ds_attn_dec, "dsattd: a step of 9 rows staged a row at a time took chain_dsattd");
+            unsetenv("COLI_VK_DSV41_ATTN_DEC"); unsetenv("COLI_VK_KV_PIN");
+        }
         /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks); V4.1 Flash's indexer
          * at decode; a long row past its candidate blocks' list (many ranges, many passes) */
         test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);

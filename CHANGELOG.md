@@ -5,6 +5,76 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `COLI_VK_DSV41_ATTN_DEC=1` (off by default) runs the sparse
+  attention of a step of fewer than `COLI_VK_DSV41_ATTN_HG_ROWS` rows (a decode
+  step, a speculative verify) over a list of up to 1024 entries on
+  `chain_dsattd.comp` instead of `chain_dsattn.comp` at 2 heads a workgroup:
+  the scores of 8 heads a subgroup with the queries in registers, then each
+  head's values in one workgroup of 1024 with the softmax's maximum taken
+  first, as the CPU's kernel does. `chain_dsattn.comp` passes every listed row
+  through shared memory in tiles of 16 with three barriers, 40 tiles for V4.1
+  Flash's 640 rows in 32 workgroups. The sums run in another order: within
+  2e-5 of the scalar kernel as before, 3e-7 from `chain_dsattn.comp`'s on the
+  model's step, the tiny models' logits within 7e-7 of the largest
+  (`tests/vulkan_engines.sh deepseek-chain` holds them to 2e-6; RADV and
+  Lavapipe). Decided by the step's rows and its list, so cut frames, the split
+  cache's rows and a verify keep a decode step's bits. A Radeon RX 6900 XT, 64
+  heads of 512 over 640 rows, every layer its own rows: 195 us a layer -> 40 to
+  50, a layer's 128 window rows alone 66 -> 21. Not measured on the model yet.
+- vulkan: `COLI_VK_HGEMV_RPW=<rows>` (off by default) sets the rows a
+  workgroup of `chain_hgemv.comp`'s fp8 rows (mode 2). The rule gives DeepSeek
+  V4.1 Flash's `wo_a` (8 groups of 1024 rows of 4096) 16 rows: each of 512
+  workgroups stages 16 KiB of x for 64 KiB of weights. A row's sums do not
+  depend on it: the same bits at any value (`tests/test_vk_chain`). A Radeon RX
+  6900 XT, 16 such matrices in turn: 16 rows 211 us a layer (160 GB/s of
+  weights), 64 133, 128 97 (343 GB/s), 256 135. Not measured on the model yet.
+- vulkan: `COLI_VK_MHC_DEC` (off by default; a sum of 1, 2 and 4, `7` for all)
+  runs the hyper-connection ops of a decode step on `chain_mhcd.comp`. 1: the
+  split's Sinkhorn rounds on a thread's own values (four streams) where
+  `chain_mhc.comp` runs them on `hp[]` in its buffer, every value stored and
+  loaded again each round. 2: a collapse and the RMSNorm of its output as one
+  dispatch (`vkc_mhc_norm`: a site's entry, the lookahead's). 4: the write back
+  with the branch the sum of two buffers (`vkc_mhc_post2`: the FFN's routed sum
+  and shared expert) instead of an add first. The same operations in the same
+  order on every value: `tests/test_vk_chain` compares the bits with
+  `chain_mhc.comp`'s, `tests/vulkan_engines.sh deepseek-chain` the tiny models'
+  logits (RADV and Lavapipe). A Radeon RX 6900 XT, DeepSeek V4.1 Flash's shapes
+  (4 streams of 5120, 20 rounds), the kernels alone: the split 164 us a row ->
+  6.4 to 9.3, collapse and norm 13.6 -> 7.9 to 12, a layer's eight mHC
+  dispatches and three site norms 357 us -> 35 to 44 (14.3 -> 1.4 to 1.8 ms a
+  token of 40 layers). Not measured on the model yet.
+- tests: `COLI_VK_CHAIN_BENCH=dsdec` (`tests/test_vk_chain`) times a DeepSeek
+  V4.1 Flash decode step's ops that are not plain GEMVs at the model's shapes,
+  40 a frame as a token's layers record them, every layer with kv rows of its
+  own and 16 `wo_a` matrices in turn: us an op from the frame's timestamps and
+  ms a token.
+- deepseek_v41: `V41_CHAIN_MERGE=1` (off by default, not measured on the model
+  yet) runs a decode step's layer on the Vulkan chain as one submission instead
+  of three
+  (the lookahead's frame, the attention's, the shared expert's: 121 a token on
+  V4.1 Flash's 40 layers, 41 merged). The host reads the lookahead's guess and
+  the FFN input at marks inside the frame (`vkc_mark`: a Vulkan event the host
+  polls beside the frame's fence), the shared expert still runs under the
+  routed experts, and the next layer's frame is recorded while this one runs
+  (`vkc_hold`: a cut by `COLI_VK_CHAIN_SLICE` runs the host's part first).
+  `V41_CHAIN_MERGE=2` merges without recording ahead. The same ops in the same
+  order: the logits are the unmerged chain's bit for bit (Lavapipe and RADV, the
+  tiny fixtures, cut frames included). A device without events, or whose
+  events show only with the frame's end, keeps the three frames. A Radeon RX
+  6900 XT with one tiny op a frame: the three frames 107 to 121 us a layer, one
+  frame with two marks 62 to 68.
+- vulkan: `COLI_VK_CHAIN_FP8_LOADS=4` (off by default): the fp8 GEMVs
+  (chain_gemv.comp, chain_hgemv.comp mode 2) issue four 16-byte loads a lane
+  before the first is used, as the int8 rows do, instead of two; the same sums
+  in the same order, the same bits (test_vk_chain prints them). The kernel
+  alone on a Radeon RX 6900 XT (`COLI_VK_CHAIN_BENCH=1 COLI_VK_BENCH_FMTS=12`,
+  which the bench now takes) reads 240 to 320 GB/s with two loads and within 8%
+  of that either way with four; not measured in a decode step yet.
+- deepseek_v41: a turn's `[VK] ... chain: a decode step` line gives the decode
+  steps' device time apart: submissions a step, ms the host waited for the
+  device, ms of frames on the device (their timestamps) and the weights the
+  GEMVs read over that time in GB/s; with `COLI_VK_CHAIN_PROF=1` a second line
+  gives a step's device time by kind of op and the GEMVs' own rate.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
