@@ -4,8 +4,10 @@ After a chat turn the gateway sends `SUBMIT ... idle=1` with the conversation up
 as the next request will render it. The engine prefills that text only to restore it when the next prompt starts
 with it, so the one property that matters is checked here for every shape of reply: the next request's prompt,
 built by a client that sends the reply back as it received it, starts with the idle text byte for byte, and the
-idle text ends with the reply's closing token. Runs against a mock engine speaking the SERVE protocol, which logs
-every frame it is sent and answers an idle frame with a DONE the gateway holds no request for.
+idle text ends with the reply's closing token. And the next request must reach the engine while the idle frame is
+still unanswered: its SUBMIT on the engine's stdin is what stops the prefill. Runs against a mock engine speaking
+the SERVE protocol, which logs every frame it is sent and answers an idle frame with a terminal frame the gateway
+holds no request for.
 """
 import json
 import os
@@ -24,8 +26,8 @@ SERVER = HERE.parent / "openai_server.py"
 EOS = "<｜end▁of▁sentence｜>"
 
 MOCK_ENGINE = r'''#!/usr/bin/env python3
-import json, os, sys
-out, inp = sys.stdout.buffer, sys.stdin.buffer
+import json, os, select, sys
+out, inp = sys.stdout.buffer, open(0, "rb", buffering=0)   # unbuffered: select() sees every byte not yet read
 out.write(b"\x01\x01READY\x01\x01\n" + b"STAT 0 0 0 0 0\n"); out.flush()
 
 DSML = ("\n\n<｜DSML｜ calls>\n"
@@ -43,17 +45,29 @@ def reply(rid, text, chunks=4):
     out.write(("DONE %s STAT %d 1.0 50.0 10.0 42 0\n" % (rid, len(text.split()))).encode())
     out.flush()
 
+def read_exact(n):
+    data = b""
+    while len(data) < n:
+        part = inp.read(n - len(data))
+        if not part: break
+        data += part
+    return data
+
 while True:
     line = inp.readline()
     if not line: break
     f = line.decode().strip().split()
     if not f or f[0] != "SUBMIT": continue
     rid, plen = f[1], int(f[3])
-    prompt = inp.read(plen).decode("utf-8", "replace"); inp.read(1)
+    prompt = read_exact(plen).decode("utf-8", "replace"); read_exact(1)
     idle = "idle=1" in f[7:]
+    # MOCK_IDLE_WAITS: the idle prefill "runs" until the next command is on stdin, as the engine's does
+    stopped = bool(idle and os.environ.get("MOCK_IDLE_WAITS") and select.select([inp], [], [], 8)[0])
     with open(os.environ["MOCK_LOG"], "a") as log:
-        log.write(json.dumps({"idle": idle, "prompt": prompt}) + "\n")
-    if idle:
+        log.write(json.dumps({"idle": idle, "prompt": prompt, "stopped": stopped}) + "\n")
+    if stopped:
+        out.write(("ERROR %s CANCELLED\n" % rid).encode()); out.flush()
+    elif idle:
         out.write(("DONE %s STAT 0 0.000 0.0 0.01 7 0\n" % rid).encode()); out.flush()
     elif prompt.endswith("<think>"):
         reply(rid, "The user asks something.\nI answer.</think>A thought-out answer.")
@@ -234,6 +248,25 @@ class IdleReplyGatewayTest(unittest.TestCase):
         idle, prompt = frames[1]["prompt"], frames[2]["prompt"]
         self.assertTrue(idle.endswith("<think></think>" + reply["content"] + EOS), idle[-120:])
         self.assertTrue(prompt.startswith(idle))
+
+
+@unittest.skipUnless(os.name == "posix", "the mock engine is a shebang script the gateway execs directly")
+class IdleReplyStopTest(unittest.TestCase):
+    def test_the_next_request_reaches_the_engine_while_it_prefills(self):
+        # The engine stops an idle prefill when its stdin becomes readable, so the gateway must write the next
+        # request's SUBMIT without waiting for the idle frame's answer: held back behind it, the request would
+        # wait for the whole prefill it was meant to stop (the mock would sit out its 8 s here).
+        gateway = Gateway(V41_IDLE_REPLY="1", MOCK_IDLE_WAITS="1")
+        self.addCleanup(gateway.close)
+        messages = [{"role": "user", "content": "Hello?"}]
+        reply = gateway.turn(messages, stream=True)
+        started = time.time()
+        gateway.turn(messages + [reply, {"role": "user", "content": "And then?"}], stream=True)
+        waited = time.time() - started
+        frames = gateway.frames(3)
+        self.assertEqual([f["idle"] for f in frames[:3]], [False, True, False])
+        self.assertTrue(frames[1]["stopped"], "the request's SUBMIT did not arrive while the idle frame was open")
+        self.assertLess(waited, 4.0)
 
 
 @unittest.skipUnless(os.name == "posix", "the mock engine is a shebang script the gateway execs directly")

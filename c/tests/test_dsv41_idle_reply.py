@@ -73,8 +73,8 @@ def idle(engine, rid, text):
     return frames(engine, 1)[0][0]
 
 
-def cold(prompt, max_tok=6):
-    engine = spawn(V41_PREFIX_CACHE="0")
+def cold(prompt, max_tok=6, **env):
+    engine = spawn(V41_PREFIX_CACHE="0", **env)
     try:
         return engine.ask("cold", prompt, max_tok=max_tok)
     finally:
@@ -199,6 +199,53 @@ class Dsv41IdleReplyTest(unittest.TestCase):
             self.assertIsNotNone(loaded, log)
             self.assertRegex(log, rf"\[PREFIX\] restored {loaded.group(1)} of \d+ prompt tokens \(turn end\)")
             self.assertEqual(warm, cold(third))
+
+
+# The dense chain on a Vulkan device, at its default chunk size: a reply is then one chunk, as on the real model.
+CHAIN = {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "COLI_VK_TIER_SYNC": "1"}
+
+
+@unittest.skipUnless(os.environ.get("DSV41_CHAIN") == "1" and ENGINE.exists()
+                     and (FIXTURE / "model.safetensors").exists(),
+                     "DSV41_CHAIN=1, a VK=1 build and a Vulkan device required")
+class Dsv41IdleReplyChainTest(unittest.TestCase):
+    def one_chunk(self, log, rows):
+        """The chain ran the prompt, in one chunk: without that the scenario is the CPU's, or between chunks."""
+        self.assertRegex(log, rf"chain: a prompt of {rows} rows at positions \d+\.\.\d+ in chunks of up to {rows}\b")
+
+    def test_a_request_stops_a_one_chunk_idle_prefill_between_two_layers(self):
+        # The request's bytes are read from the third check on. A chain that looks between chunks only has two
+        # checks for a reply of one chunk (before the restore, before the chunk) and reads the reply to its end
+        # while the request waits: 11 s for 151 rows on V4.1 Flash.
+        engine = spawn(COLI_PROMPT_BREAK_AFTER="2", **CHAIN)
+        reply = engine.ask("1", FIRST, max_tok=6)
+        held = FIRST + reply + ENDING
+        second = held + b" question two"
+        submit = f"SUBMIT 2 0 {len(second)} 6 0 1\n".encode() + second + b"\n"
+        engine.p.stdin.write(idle_frame("i1", held) + submit)
+        engine.p.stdin.flush()
+        (stopped, _), (_, warm) = frames(engine, 2)
+        log = finish(engine)
+        self.one_chunk(log, len(FIRST))
+        self.assertEqual(stopped, "ERROR i1 CANCELLED", log)
+        self.assertIn("[v41] idle reply: cancelled by the next request", log)
+        self.assertNotIn("(idle reply)", log)
+        self.assertIn(f"[PREFIX] restored {len(FIRST)} of {len(second)} prompt tokens (turn end)", log)
+        self.one_chunk(log, len(second) - len(FIRST))   # the chain goes on after the stop
+        self.assertEqual(warm, cold(second, **CHAIN))
+
+    def test_the_idle_state_of_a_one_chunk_reply_matches_a_cold_prefill(self):
+        engine = spawn(**CHAIN)
+        reply = engine.ask("1", FIRST, max_tok=6)
+        held = FIRST + reply + ENDING
+        frame = idle(engine, "i1", held)
+        second = held + b" question two"
+        warm = engine.ask("2", second, max_tok=6)
+        log = finish(engine)
+        self.assertTrue(frame.startswith("DONE i1 STAT 0 "), frame)
+        self.one_chunk(log, len(held) - len(FIRST))
+        self.assertIn(f"[PREFIX] restored {len(held)} of {len(second)} prompt tokens (idle reply)", log)
+        self.assertEqual(warm, cold(second, **CHAIN))
 
 
 if __name__ == "__main__":

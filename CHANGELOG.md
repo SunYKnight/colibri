@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: a served prompt's STOP or CANCEL, and the request that stops
+  an idle prefill (`V41_IDLE_REPLY`), is read between two layers of a chain
+  chunk too. The chain looked between chunks only, so a prompt of one chunk
+  ran to its end whatever arrived: on V4.1 Flash a request sent 1 s into the
+  idle prefill of a 151-row reply waited 10.8 s for all 40 layers. Lavapipe,
+  tiny fixture, the reply one chunk: stopped at the second layer, the next
+  turn's reply a cold prefill's. Not measured on the real model yet.
 - deepseek_v41: `V41_IDLE_REPLY=1` (default off) prefills the reply a chat turn
   generated while the engine waits for the next request. A follow-up prompt is
   the previous prompt, the reply as the client sends it back, and the new
@@ -18,9 +25,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prefill, never the state the decode left. Anything arriving on stdin stops
   it between two layers and the next request starts as without the switch.
   `V41_STATE_FILE` carries the third checkpoint as format version 2, written
-  only while it holds a state. Tiny fixture, on the CPU and on the chain
-  (Lavapipe, Radeon RX 6900 XT): every turn's reply is a cold prefill's byte
-  for byte. Not measured on the real model yet.
+  only while it holds a state. Tiny fixture, on the CPU and on the chain on
+  Lavapipe: every turn's reply is a cold prefill's byte for byte. V4.1 Flash,
+  Radeon RX 6900 XT, a 2.1k-token chat with 150-token replies: a follow-up
+  turn's prefill 4.1 and 3.2 s instead of 14.9 and 12.9 s; the idle prefill
+  of a 151-row reply takes 11 to 14 s.
 - deepseek_v41: at startup a `[v41] prefill:` line says what a prompt forward
   of `V41_PREFILL_CHUNK` rows (8192) takes in host RAM a row and in all, against
   the room: MemAvailable, at most `RAM_GB` less what the process holds, less the
