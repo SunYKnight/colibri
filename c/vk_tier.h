@@ -197,6 +197,22 @@ typedef struct {
 /* The experts and file bytes read from the drives into the device's memory so far, the time those reads took
  * in ms, and the experts a raw slot took through RAM instead (its fallback). */
 typedef struct { unsigned long long experts, bytes, fallbacks; double ms; } VktRawStats;
+/* Decode's raw slots (vkt_rd_*), so far: the one-row steps and tokens they took part in; the routed experts by
+ * route: r_res the device's residents, r_slot found in a raw slot (read ahead of the route, or for an earlier
+ * one), r_miss read for the step because neither the device nor RAM held them, r_split read for the step
+ * though RAM held them (the drives beside the CPU), r_ram the CPU's from RAM, r_disk the CPU's after a read
+ * into RAM; the file bytes read for misses, for the split and ahead of a route; the reads ahead and how many
+ * were routed; reads that failed; the ms the engine waited for reads once its own share was computed, and for
+ * the batch that computes them; the measured ms the CPU takes an expert and a drive read of one. */
+typedef struct {
+    unsigned long long steps, tokens;
+    unsigned long long r_res, r_slot, r_miss, r_split, r_ram, r_disk;
+    unsigned long long b_miss, b_split, b_guess;
+    unsigned long long g_issued, g_used, failed;
+    double wait_ms, batch_ms, read_ms;
+    unsigned long long reads;
+    double cpu_ms_expert;
+} VktRdStats;
 
 typedef struct {
     const char *engine;            /* names the [VK] tier lines */
@@ -269,9 +285,12 @@ typedef struct {
      * through RAM. raw_slot: the bytes a slot needs for any expert's plan. raw_plan: 1 = *p filled (load_ctx;
      * the engine thread), 0 = this expert has no such reads (no copy of its files on a file system that
      * qualifies), and load fetches it as before. For experts held as the checkpoint's FP4 rows and ue8m0
-     * scales (VKT_SRC_MXFP4_E8M0), whose file bytes are the device's rows. */
+     * scales (VKT_SRC_MXFP4_E8M0), whose file bytes are the device's rows.
+     * raw_stripe, optional: the same expert's reads spread over every drive that holds a copy, so one expert
+     * arrives at the drives' summed rate (decode's raw slots, where one expert at a time is waited for). */
     size_t raw_slot;
     int (*raw_plan)(void *ctx, int layer, int eid, VktRawPlan *p);
+    int (*raw_stripe)(void *ctx, int layer, int eid, VktRawPlan *p);
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -346,6 +365,29 @@ double vkt_peak_ms(int reset);
 unsigned long long vkt_stream_bytes(void);
 /* Raw slots' totals so far; a forward's or a turn's share is the difference across it. */
 void vkt_raw_stats(VktRawStats *out);
+/* Decode's raw slots (COLI_VK_VRAMIO with COLI_VK_VRAMIO_DECODE=1; vk_tier.c, "decode's raw slots"): in a
+ * one-row step the routed experts the device does not hold are read from the drives into raw slots and
+ * computed there in a second batch, instead of on the CPU. The engine thread, in this order a layer:
+ *   vkt_rd_guess  optional, before the layer's attention: the experts a lookahead names. took[j] = 1 where
+ *                 the tier reads (or holds) eids[j] in a raw slot, so the engine reads it into RAM no more.
+ *   vkt_issue     as ever; experts a raw slot already holds join its batch.
+ *   vkt_rd_take   of the draws want[] the issue left: taken[i] = 1 for those whose experts go to raw slots.
+ *                 Their reads start; the CPU computes the others. Returns how many; x and w as vkt_issue_w's,
+ *                 read until the join.
+ *   vkt_rd_poll   1 when every read of the step has landed (or it has none).
+ *   vkt_rd_issue  the second batch: waits for the reads, then submits. Between two pieces of the CPU's share
+ *                 once vkt_rd_poll says 1 (last 0), and after the share in any case (last 1: also when
+ *                 vkt_rd_take took nothing, the CPU's time is measured from it). taken[i] goes back to 0 for
+ *                 a draw whose read failed: the CPU computes it. Returns the draws submitted by this call.
+ *   vkt_join      both batches' rows; 0 = the CPU recomputes every draw vkt_issue and vkt_rd_take took.
+ * Each returns 0 and takes nothing when the switch is off or the slots are not raw. */
+int  vkt_rd_on(void);
+void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took);
+int  vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
+                 uint8_t *taken);
+int  vkt_rd_poll(void);
+int  vkt_rd_issue(uint8_t *taken, int last);
+void vkt_rd_stats(VktRdStats *out);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -478,6 +520,12 @@ static inline size_t vkt_stream_room(void){return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline unsigned long long vkt_stream_bytes(void){return 0;}
 static inline void vkt_raw_stats(VktRawStats *o){o->experts=o->bytes=o->fallbacks=0;o->ms=0;}
+static inline int  vkt_rd_on(void){return 0;}
+static inline void vkt_rd_guess(int l,const int *e,int n,uint8_t *t){(void)l;(void)e;(void)n;(void)t;}
+static inline int  vkt_rd_take(int l,const float *x,int S,int K,const int *i,const float *w,const uint8_t *a,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)a;(void)t;return 0;}
+static inline int  vkt_rd_poll(void){return 1;}
+static inline int  vkt_rd_issue(uint8_t *t,int l){(void)t;(void)l;return 0;}
+static inline void vkt_rd_stats(VktRdStats *o){*o=(VktRdStats){0};}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

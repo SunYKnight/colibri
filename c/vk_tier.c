@@ -1107,8 +1107,26 @@ static int st_work(int rows) { return rows >= T.gemm_rows ? rows : 4 * rows; }
  * through the mapping, so the layout and the expansion run where the module is not loaded. */
 #ifdef VKT_RAW
 #define VR_PIECE ((uint64_t)32 << 20)   /* one ioctl's bytes: the size the module's probe measured */
-typedef struct { VktRawRead r; uint64_t base; int *err; } VrJob;
-typedef struct { pthread_t th; int on, n, head, cap; VrJob *q; uint8_t *bounce; size_t cbounce; } VrDrive;
+#define VR_BW0 5e6                      /* a drive's bytes a ms before its first read is timed */
+/* A decode raw slot's books ("decode's raw slots" below); left, err and t_done are the reader threads' (VR.mx). */
+enum { RDS_FREE = 0, RDS_READ, RDS_OK };
+typedef struct {
+    int layer, eid;           /* the expert it holds or takes */
+    int left, err;            /* reads still out; the first errno of one that failed */
+    uint8_t st;               /* RDS_* */
+    uint8_t pin;              /* a batch in flight reads it, or the step's second batch waits for it */
+    uint8_t guess;            /* read ahead of its route, not routed since */
+    uint8_t split;            /* the expert was in RAM when its read was queued */
+    uint32_t used;            /* the clock of its last route: the oldest gives way */
+    uint64_t bytes;           /* its reads' file bytes */
+    double t_q, t_done;       /* queued, landed (ms) */
+} RdSlot;
+/* rs: the decode slot whose count the read belongs to; NULL = a streamed group's (pending, err). */
+typedef struct { VktRawRead r; uint64_t base; int *err; RdSlot *rs; } VrJob;
+/* bw: bytes a ms its reads of a MiB or more gave (0 before the first); busy: when its queue is expected empty */
+typedef struct {
+    pthread_t th; int on, n, head, cap; VrJob *q; uint8_t *bounce; size_t cbounce; double bw, busy;
+} VrDrive;
 static struct {
     pthread_mutex_t mx;
     pthread_cond_t work, done;
@@ -1157,19 +1175,33 @@ static void *vr_main(void *arg) {
         if (d->head < d->n) {
             const VrJob j = d->q[d->head++];
             pthread_mutex_unlock(&VR.mx);
+            const double t0 = vkt_now_ms();
             const int err = vr_read(d, &j);
+            const double t1 = vkt_now_ms();
             pthread_mutex_lock(&VR.mx);
-            if (err && !*j.err) *j.err = err;
-            VR.t_last = vkt_now_ms();
-            if (--VR.pending == 0) pthread_cond_broadcast(&VR.done);
-        } else pthread_cond_wait(&VR.work, &VR.mx);
+            if (!err && j.r.len >= (1u << 20) && t1 > t0) {
+                const double bw = (double)j.r.len / (t1 - t0);
+                d->bw = d->bw > 0 ? 0.7 * d->bw + 0.3 * bw : bw;
+            }
+            if (j.rs) {
+                if (err && !j.rs->err) j.rs->err = err;
+                if (--j.rs->left == 0) { j.rs->t_done = t1; pthread_cond_broadcast(&VR.done); }
+            } else {
+                if (err && !*j.err) *j.err = err;
+                VR.t_last = t1;
+                if (--VR.pending == 0) pthread_cond_broadcast(&VR.done);
+            }
+        } else {
+            d->head = d->n = 0; d->busy = 0;
+            pthread_cond_wait(&VR.work, &VR.mx);
+        }
     }
     pthread_mutex_unlock(&VR.mx);
     return NULL;
 }
-/* A plan's reads to their drives' threads, each made at its drive's first read. 0 = no thread or no memory:
- * none of the plan is queued. */
-static int vr_queue(const VktRawPlan *p, uint64_t base, int *err) {
+/* A plan's reads to their drives' threads, each made at its drive's first read. rs: the decode slot that
+ * counts them, NULL for a streamed group's. 0 = no thread or no memory: none of the plan is queued. */
+static int vr_queue(const VktRawPlan *p, uint64_t base, int *err, RdSlot *rs) {
     int ok = 1;
     pthread_mutex_lock(&VR.mx);
     for (int i = 0; ok && i < p->nread; i++) {
@@ -1182,10 +1214,13 @@ static int vr_queue(const VktRawPlan *p, uint64_t base, int *err) {
         }
         ok = d->on && d->n + VKT_RAW_READS <= d->cap;
     }
+    const double now = vkt_now_ms();
     for (int i = 0; ok && i < p->nread; i++) {
         VrDrive *d = &VR.d[p->read[i].drive];
-        d->q[d->n++] = (VrJob){p->read[i], base, err};
-        VR.pending++;
+        d->q[d->n++] = (VrJob){p->read[i], base, err, rs};
+        d->busy = (d->busy > now ? d->busy : now) + (double)p->read[i].len / (d->bw > 0 ? d->bw : VR_BW0);
+        if (rs) rs->left++;
+        else VR.pending++;
     }
     pthread_cond_broadcast(&VR.work);
     pthread_mutex_unlock(&VR.mx);
@@ -1195,7 +1230,7 @@ static int vr_queue(const VktRawPlan *p, uint64_t base, int *err) {
 static double vr_wait(void) {
     pthread_mutex_lock(&VR.mx);
     while (VR.pending) pthread_cond_wait(&VR.done, &VR.mx);
-    for (int k = 0; k < VKT_RAW_DRIVES; k++) VR.d[k].n = VR.d[k].head = 0;
+    /* an idle thread empties its queue itself: a decode slot's reads may be queued behind a group's */
     const double t = VR.t_last;
     pthread_mutex_unlock(&VR.mx);
     return t;
@@ -1214,8 +1249,10 @@ static void vr_stop(void) {
     VR.stop = VR.pending = 0;
 }
 
+static void rd_reset(void);
 /* The slots' arena back and the module's hold on it; the reader threads stay for the next arena. */
 static void raw_close(void) {
+    rd_reset();                       /* a decode slot's read may still be writing into the arena */
     if (VR.dev >= 0) close(VR.dev);   /* closing detaches: the arena is no longer pinned */
     VR.dev = -1;
     if (T.raw) coli_vk_raw_close();
@@ -1358,6 +1395,7 @@ static void raw_fill_ram(int layer, const int *eids, const int *slots, const int
 static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uint8_t *ok) {
     VktRawPlan pl[64];
     int err[64], ram[64], nram = 0, nq = 0, done = 0;
+    rd_reset();                       /* the slots are a prompt's again: decode's reads land first */
     const double t0 = vkt_now_ms();
     for (int i = 0; i < n; i++) {
         int direct = 0;
@@ -1365,7 +1403,7 @@ static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uin
         if (!T.raw_bad) {
             if (!T.c.raw_plan(T.c.load_ctx, layer, eids[i], &pl[i])) T.raw_noplan++;
             else if (!raw_plan_fits(&pl[i])) T.raw_misfit++;
-            else if (!vr_queue(&pl[i], (uint64_t)slots[i] * T.raw_slot, &err[i])) T.raw_failed++;
+            else if (!vr_queue(&pl[i], (uint64_t)slots[i] * T.raw_slot, &err[i], NULL)) T.raw_failed++;
             else direct = 1;
         }
         if (direct) { ok[i] = 2; nq++; }
@@ -2662,6 +2700,481 @@ static int grow_hy(int n, int np) {
     }
     return 1;
 }
+
+/* ---- decode's raw slots: a one-row step's cold experts read from the drives into the device's memory ------
+ * COLI_VK_VRAMIO_DECODE=1 beside COLI_VK_VRAMIO (unset or 0: off). A decode step routes a handful of experts a
+ * layer. Those the device holds are one batch (issue); the others the CPU computed, each from RAM at the
+ * rate RAM gives it, a miss after a read into RAM that the engine waited for. With the switch the raw
+ * streaming slots stay through decode (not lent to the residents) and take such experts straight from the
+ * drives, the reads the raw slots' threads make for a prompt; the device computes them in a second batch of
+ * the step, by the kernels and with the bits a resident's batch gives the same expert:
+ *   a miss      (neither the device nor RAM holds it) always goes so: the CPU waits for no disk;
+ *   the split   of the experts RAM holds, as many as the drives deliver by the time the CPU has computed the
+ *               others: the measured CPU ms an expert against the drives' queues and rates, so RAM's
+ *               bandwidth and the drives' add up (COLI_VK_VRAMIO_SPLIT=auto; n: at most n a step; all; 0);
+ *   a guess     (vkt_rd_guess, the engine's lookahead before a layer's attention) starts such reads early: the
+ *               guessed experts RAM does not hold, and of those it holds what the split would take. A wrong
+ *               guess costs drive time and a slot's turn (COLI_VK_VRAMIO_GUESS=0: none).
+ * A slot keeps its expert until another takes it (the one routed longest ago goes first), so an expert routed
+ * again while it is there joins the first batch like a resident. The first batch is joined before the second
+ * is submitted (one batch in flight on the tier's queue): its rows are copied out of the scratch first.
+ * COLI_VK_VRAMIO_STRIPE=0: an expert's reads from one drive (VktConfig.raw_plan) instead of spread over all
+ * (raw_stripe). A read that fails sends its draw to the CPU and ends the raw fills for the run, as a prompt's
+ * does. Not with a second device or a host pool that holds every expert. */
+#ifdef VKT_RAW
+#define RD_MAX 16                       /* a one-row step's routed experts at most */
+static struct {
+    int env;                            /* COLI_VK_VRAMIO_DECODE, -1 unread */
+    int guess_on, stripe;               /* COLI_VK_VRAMIO_GUESS, COLI_VK_VRAMIO_STRIPE */
+    int split;                          /* COLI_VK_VRAMIO_SPLIT: -1 by the measured times, else at most that many */
+    int dead;                           /* the slots could not be raw: off for the run */
+    RdSlot *s; int n, live;             /* beside T.st; those not free */
+    uint32_t clock;
+    int step;                           /* a one-row step is open (rd_begin to rd_end) */
+    int layer, glayer;                  /* the step's; the layer whose guesses wait for their route, -1 */
+    uint8_t hold[256];                  /* slots the guess named: no victims until its layer is routed */
+    uint8_t dcls[RD_MAX];               /* per draw: 1 = the first batch reads a raw slot for it */
+    int na;                             /* the first batch's rows */
+    int nb, issued, inflight, failed;   /* the second batch: experts, submitted, in flight; a batch failed */
+    int bdraw[RD_MAX], bslot[RD_MAX], bmap[RD_MAX];
+    ColiVkExpert *bex[RD_MAX];
+    int brows[RD_MAX];
+    const float *bx[RD_MAX], *by[RD_MAX];
+    float bw[RD_MAX];
+    const float *x, *w;                 /* vkt_rd_take's, read at the submit */
+    int K;
+    float *ya; size_t cya;              /* the first batch's rows, kept past the second's submit */
+    int n_cpu, cpu_clean;               /* the CPU's experts of the step; none of them waits for a disk */
+    double t_take, t_guess, t_cpu_end, t_in_issue, t_sub;
+    /* measured: the CPU's ms an expert, the second batch's ms, a guess's lead, the CPU's experts a step */
+    double c_ms, b_ms, lead_ms, ncpu;
+    VktRdStats st, rep;
+    int said;
+} RD = {.env = -1, .glayer = -1};
+
+static int rd_env(void) {
+    if (RD.env < 0) {
+        const char *e = getenv("COLI_VK_VRAMIO_DECODE"), *g = getenv("COLI_VK_VRAMIO_GUESS");
+        const char *st = getenv("COLI_VK_VRAMIO_STRIPE"), *sp = getenv("COLI_VK_VRAMIO_SPLIT");
+        RD.env = e && *e && *e != '0';
+        RD.guess_on = !(g && *g == '0');
+        RD.stripe = !(st && *st == '0');
+        RD.split = !sp || !*sp || !strcmp(sp, "auto") ? -1 : !strcmp(sp, "all") ? RD_MAX : atoi(sp);
+        if (RD.split > RD_MAX) RD.split = RD_MAX;
+        if (RD.split < 0) RD.split = -1;
+    }
+    return RD.env;
+}
+/* The raw slots stay through decode: not lent to the residents. */
+static int rd_keeps(void) { return rd_env() && !RD.dead && T.raw != 0; }
+/* Every decode read landed and every slot's books empty: the slots are a prompt's again, or go. */
+static void rd_reset(void) {
+    if (RD.live) {
+        pthread_mutex_lock(&VR.mx);
+        for (int i = 0; i < RD.n; i++) while (RD.s[i].left > 0) pthread_cond_wait(&VR.done, &VR.mx);
+        pthread_mutex_unlock(&VR.mx);
+        for (int i = 0; i < RD.n; i++) RD.s[i] = (RdSlot){.layer = -1, .eid = -1};
+        RD.live = 0;
+    }
+    memset(RD.hold, 0, sizeof RD.hold);
+    RD.glayer = -1;
+}
+static int st_alloc(void);
+/* Nothing in flight: the slots raw and their books beside them. 0 = the step's experts go as before. */
+static int rd_prepare(void) {
+    int ok = rd_env() && !RD.dead && T.on && !T.raw_bad && !T.d2 && !T.full && T.st_ok && T.c.raw_plan &&
+             !T.inflight;
+    if (ok && !T.st) {
+        ok = st_alloc();
+        if (!T.raw) RD.dead = 1;        /* ordinary slots: the next prompt's, lent again after it */
+    }
+    ok = ok && T.raw && T.st_n >= 2 && T.st_n <= (int)sizeof RD.hold;
+    if (ok && RD.n != T.st_n) {
+        free(RD.s);
+        RD.s = malloc((size_t)T.st_n * sizeof *RD.s);
+        RD.n = RD.s ? T.st_n : 0; RD.live = 0;
+        for (int i = 0; i < RD.n; i++) RD.s[i] = (RdSlot){.layer = -1, .eid = -1};
+        ok = RD.n > 0;
+    }
+    if (ok && !RD.said++) {
+        char sp[48];
+        if (RD.split < 0) snprintf(sp, sizeof sp, "by the measured times");
+        else snprintf(sp, sizeof sp, "at most %d a step", RD.split);
+        fprintf(stderr, VKT_TAG " tier %s: decode's raw slots: the %d streaming slots stay through decode and take a "
+                "step's misses from the drives, and of the experts RAM holds %s (COLI_VK_VRAMIO_SPLIT); reads "
+                "ahead of a route %s (COLI_VK_VRAMIO_GUESS), an expert's reads %s (COLI_VK_VRAMIO_DECODE=1)\n",
+                T.engine, RD.n, sp, RD.guess_on ? "on" : "off",
+                RD.stripe && T.c.raw_stripe ? "spread over the drives" : "from one drive");
+    }
+    return ok;
+}
+/* The reads that landed since the last look: their slots hold their experts now, or are free again (a failed
+ * read: no raw fill from there on, a prompt's or decode's). */
+static void rd_sync(void) {
+    int bad = 0;
+    pthread_mutex_lock(&VR.mx);
+    for (int i = 0; i < RD.n; i++) {
+        RdSlot *s = &RD.s[i];
+        if (s->st == RDS_READ && s->left == 0 && s->err) {
+            bad = bad ? bad : s->err;
+            *s = (RdSlot){.layer = -1, .eid = -1, .pin = s->pin};
+            RD.live--; RD.st.failed++; T.raw_failed++;
+        } else if (s->st == RDS_READ && s->left == 0) {
+            s->st = RDS_OK; RD.st.reads++; RD.st.read_ms += s->t_done - s->t_q;
+        }
+    }
+    pthread_mutex_unlock(&VR.mx);
+    if (bad && !T.raw_bad++)
+        fprintf(stderr, VKT_TAG " tier %s: a read into the device's memory failed (%s): decode's experts go to the "
+                        "CPU again and the streamed ones through RAM from here on\n", T.engine, strerror(bad));
+}
+static int rd_find(int layer, int eid) {
+    int at = -1;
+    for (int i = 0; at < 0 && i < RD.n; i++) if (RD.s[i].layer == layer && RD.s[i].eid == eid) at = i;
+    return at;
+}
+/* The slot whose expert is whole, or -1. */
+static int rd_hit(int layer, int eid) {
+    const int sl = rd_find(layer, eid);
+    return sl >= 0 && RD.s[sl].st == RDS_OK ? sl : -1;
+}
+/* The slot the next expert takes: a free one, else the one routed longest ago; none that a batch or a read
+ * of the step uses or that the pending guess named. -1 = every slot is taken so. */
+static int rd_victim(void) {
+    int best = -1;
+    for (int i = 0; i < RD.n; i++) {
+        const RdSlot *s = &RD.s[i];
+        const int can = s->st != RDS_READ && !s->pin && !RD.hold[i] && T.st[i].state != SS_BUSY;
+        if (can && (best < 0 || (RD.s[best].st != RDS_FREE && (s->st == RDS_FREE || s->used < RD.s[best].used))))
+            best = i;
+    }
+    return best;
+}
+/* The expert's reads into a slot, its sets told where the bytes will be. guess: ahead of its route; split: RAM
+ * holds it. 1 = the reads are queued. */
+static int rd_read(int layer, int eid, int guess, int split) {
+    const int sl = rd_victim();
+    VktRawPlan p;
+    int ok = sl >= 0 && (RD.stripe && T.c.raw_stripe ? T.c.raw_stripe : T.c.raw_plan)(T.c.load_ctx, layer, eid, &p);
+    if (sl >= 0 && !ok) T.raw_noplan++;
+    else if (ok && !(ok = raw_plan_fits(&p))) T.raw_misfit++;
+    if (ok) {
+        RdSlot *s = &RD.s[sl];
+        const uint64_t base = (uint64_t)sl * T.raw_slot;
+        const uint64_t rows[3] = {base + p.rows[0], base + p.rows[1], base + p.rows[2]};
+        const uint64_t sc[3] = {base + p.scales[0], base + p.scales[1], base + p.scales[2]};
+        const int was = s->st != RDS_FREE;
+        *s = (RdSlot){.layer = layer, .eid = eid, .st = RDS_READ, .guess = (uint8_t)guess, .split = (uint8_t)split,
+                      .used = ++RD.clock, .t_q = vkt_now_ms()};
+        for (int r = 0; r < p.nread; r++) s->bytes += p.read[r].need;
+        T.st[sl].state = SS_FREE;
+        if (!(ok = coli_vk_raw_place(T.st[sl].ex, rows, sc))) T.raw_misfit++;
+        else if (!(ok = vr_queue(&p, base, NULL, s))) T.raw_failed++;
+        if (ok) {
+            if (guess) { RD.st.g_issued++; RD.st.b_guess += s->bytes; RD.hold[sl] = 1; }
+            else if (split) RD.st.b_split += s->bytes;
+            else RD.st.b_miss += s->bytes;
+        } else *s = (RdSlot){.layer = -1, .eid = -1};
+        RD.live += ok - was;
+    }
+    return ok;
+}
+/* When reads queued now would be whole, by the drives' queues and measured rates: the q-th more expert at
+ * start + ceil(q / par) * te, the reads in flight by fly (ms on vkt_now_ms's clock). */
+typedef struct { double now, start, fly, te; int par; } RdEta;
+static RdEta rd_eta(void) {
+    RdEta e = {.now = vkt_now_ms()};
+    const int striped = RD.stripe && T.c.raw_stripe;
+    double sum = 0, lo = 0, hi = 0;
+    int nd = 0;
+    pthread_mutex_lock(&VR.mx);
+    for (int k = 0; k < VKT_RAW_DRIVES; k++) {
+        const VrDrive *d = &VR.d[k];
+        if (d->on) {
+            sum += d->bw > 0 ? d->bw : VR_BW0;
+            if (!nd || d->busy < lo) lo = d->busy;
+            if (!nd || d->busy > hi) hi = d->busy;
+            nd++;
+        }
+    }
+    pthread_mutex_unlock(&VR.mx);
+    if (!nd) { sum = VR_BW0; nd = 1; }
+    e.par = striped ? 1 : nd;
+    e.te = (double)T.raw_slot / (striped ? sum : sum / nd);
+    e.fly = hi > e.now ? hi : e.now;
+    e.start = striped ? e.fly : lo > e.now ? lo : e.now;
+    return e;
+}
+/* How many of nc experts RAM holds go to the drives: the count that ends the step soonest, when the CPU
+ * computes the other n_cpu - q at c_ms each, the first nfly of them are being read already, reads the step
+ * waits for anyway end `held` ms from now, and the reads have `lead` ms before the CPU starts. */
+static int rd_split(int nc, int nfly, double n_cpu, double held, double lead, int batch) {
+    int k = RD.split >= 0 ? RD.split : 0;
+    if (RD.split < 0 && RD.c_ms > 0 && nc > 0) {
+        const RdEta e = rd_eta();
+        double best = RD.c_ms * n_cpu;
+        if (held > best) best = held;
+        if (batch) best += RD.b_ms;
+        for (int q = 1; q <= nc; q++) {
+            const int fresh = q > nfly ? q - nfly : 0;
+            double rd = (fresh ? e.start + (double)((fresh + e.par - 1) / e.par) * e.te : e.fly) - e.now - lead;
+            const double cpu = RD.c_ms * (n_cpu > q ? n_cpu - q : 0);
+            if (rd < held) rd = held;
+            const double cost = (cpu > rd ? cpu : rd) + RD.b_ms;
+            if (cost < best - 0.02) { best = cost; k = q; }
+        }
+    }
+    return k < nc ? k : nc;
+}
+/* A one-row step opens (issue, nothing in flight): the landed reads counted. 0 = no raw slots in this step. */
+static int rd_begin(int layer, int n) {
+    RD.step = 0; RD.nb = RD.issued = RD.inflight = RD.failed = RD.na = 0;
+    const int ok = n <= RD_MAX && layer < T.main_layers && rd_prepare();
+    if (ok) {
+        memset(RD.dcls, 0, sizeof RD.dcls);
+        for (int i = 0; i < RD_MAX; i++) RD.bmap[i] = -1;
+        rd_sync();
+        RD.step = 1; RD.layer = layer; RD.x = RD.w = NULL; RD.n_cpu = 0;
+        RD.t_take = RD.t_cpu_end = RD.t_in_issue = RD.t_sub = 0;
+        RD.st.steps++;
+        if (layer == T.first_layer) RD.st.tokens++;
+    }
+    return ok;
+}
+/* Draw i's expert is in the step's batch from slot sl: no other expert takes the slot until the join. */
+static void rd_use(int sl) {
+    RdSlot *s = &RD.s[sl];
+    s->pin = 1; s->used = ++RD.clock;
+    if (s->guess) { RD.st.g_used++; s->guess = 0; }
+}
+/* The first batch is submitted: its draws by route, its raw slots held. rows: the batch's. */
+static void rd_issued(int layer, int n, const int *idx, const uint8_t *taken, int rows) {
+    if (RD.step) {
+        RD.na = rows;
+        for (int i = 0; i < n; i++) {
+            if (taken[i] && RD.dcls[i]) { rd_use(rd_find(layer, idx[i])); RD.st.r_slot++; }
+            else if (taken[i]) RD.st.r_res++;
+        }
+    }
+}
+/* The step closes: the CPU's ms an expert from a step whose share waited for no disk, the slots released. */
+static void rd_end(void) {
+    if (RD.step) {
+        if (RD.n_cpu > 0 && RD.cpu_clean && RD.t_take > 0 && RD.t_cpu_end > RD.t_take) {
+            const double c = (RD.t_cpu_end - RD.t_take - RD.t_in_issue) / RD.n_cpu;
+            if (c > 0) RD.c_ms = RD.c_ms > 0 ? 0.9 * RD.c_ms + 0.1 * c : c;
+        }
+        for (int i = 0; i < RD.n; i++) RD.s[i].pin = 0;
+        RD.step = 0; RD.nb = RD.inflight = 0;
+    }
+}
+/* vkt_join's part: the CPU's share is done at the latest now; the second batch's rows. 0 = a batch failed. */
+static int rd_join(double t0) {
+    int ok = !RD.failed;
+    if (RD.step && !RD.t_cpu_end) RD.t_cpu_end = t0;
+    if (RD.step && RD.inflight) {
+        double dms = 0;
+        ok = coli_vk_xb_join(RD.by, &dms) && ok;
+        RD.inflight = 0;
+        const double waited = vkt_now_ms() - t0, b = RD.t_sub + waited;
+        RD.st.batch_ms += waited;
+        RD.b_ms = RD.b_ms > 0 ? 0.9 * RD.b_ms + 0.1 * b : b;
+        T.dev_ms += dms; note_ms(dms);
+    }
+    return ok;
+}
+static const float *rd_row(int i) {
+    return RD.step && i < RD_MAX && RD.bmap[i] >= 0 ? RD.by[RD.bmap[i]] : NULL;
+}
+/* The second batch: its reads waited for, the first batch joined and its rows kept, then the submit. */
+static int rd_submit(uint8_t *taken, double t0, int last) {
+    const int H = T.c.hidden;
+    int left, nb = 0, ok = 1;
+    RD.issued = 1;
+    pthread_mutex_lock(&VR.mx);
+    do {
+        left = 0;
+        for (int b = 0; b < RD.nb; b++) left += RD.s[RD.bslot[b]].left;
+        if (left) pthread_cond_wait(&VR.done, &VR.mx);
+    } while (left);
+    pthread_mutex_unlock(&VR.mx);
+    const double t1 = vkt_now_ms();
+    RD.st.wait_ms += t1 - t0;
+    rd_sync();
+    if (T.d0_inflight && (size_t)RD.na * H > RD.cya) {
+        float *ny = realloc(RD.ya, (size_t)RD.na * H * sizeof(float));
+        if (ny) { RD.ya = ny; RD.cya = (size_t)RD.na * H; }
+        else ok = 0;                    /* no room to keep the first batch's rows: the CPU's */
+    }
+    for (int b = 0; b < RD.nb; b++) {   /* a draw whose read failed goes back to the CPU */
+        const int i = RD.bdraw[b], sl = RD.bslot[b];
+        RD.bmap[i] = -1;
+        if (ok && RD.s[sl].st == RDS_OK) { RD.bdraw[nb] = i; RD.bslot[nb] = sl; RD.bmap[i] = nb++; }
+        else { taken[i] = 0; RD.s[sl].pin = 0; T.served--; }
+    }
+    RD.nb = nb;
+    if (nb && T.d0_inflight) {          /* the scratch is the second batch's from its submit on */
+        double dms = 0;
+        ok = coli_vk_xb_join(T.by, &dms);
+        T.d0_inflight = 0;
+        T.dev_ms += dms; note_ms(dms);
+        for (int j = 0; ok && j < RD.na; j++) {
+            memcpy(RD.ya + (size_t)j * H, T.by[j], (size_t)H * sizeof(float));
+            T.by[j] = RD.ya + (size_t)j * H;
+        }
+        if (!ok) RD.failed = 1;         /* vkt_join says so: the CPU recomputes both batches' draws */
+    }
+    if (nb && ok) {
+        for (int b = 0; b < nb; b++) {
+            const int i = RD.bdraw[b];
+            RD.bex[b] = T.st[RD.bslot[b]].ex; RD.brows[b] = 1;
+            RD.bx[b] = RD.x + (size_t)(i / RD.K) * H; RD.bw[b] = RD.w ? RD.w[i] : 1.0f;
+        }
+        RD.inflight = coli_vk_xb_issue_w(RD.bex, RD.brows, nb, RD.bx, RD.w ? RD.bw : NULL);
+        if (!RD.inflight) {             /* not submitted: the CPU's */
+            for (int b = 0; b < nb; b++) {
+                taken[RD.bdraw[b]] = 0; RD.bmap[RD.bdraw[b]] = -1; RD.s[RD.bslot[b]].pin = 0;
+            }
+            T.served -= (unsigned long long)nb;
+            RD.nb = 0;
+        }
+    }
+    const double t2 = vkt_now_ms();
+    RD.t_sub = t2 - t1;
+    if (!last) RD.t_in_issue = t2 - t0;
+    return RD.inflight ? nb : 0;
+}
+
+int vkt_rd_on(void) { return rd_env() && !RD.dead && T.on && T.st_ok && T.c.raw_plan != NULL && !T.raw_bad; }
+void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took) {
+    int ram[RD_MAX], nram = 0, nmiss = 0;
+    if (n > 0) memset(took, 0, (size_t)n);
+    if (rd_env() && RD.guess_on && layer >= 0 && layer < T.main_layers && rd_prepare()) {
+        rd_sync();
+        memset(RD.hold, 0, sizeof RD.hold);
+        for (int i = 0; i < RD.n; i++) if (RD.s[i].layer != layer) RD.s[i].guess = 0;
+        RD.glayer = layer; RD.t_guess = vkt_now_ms();
+        for (int j = 0; j < n && j < RD_MAX; j++) {
+            const int e = eids[j], known = e >= 0 && e < T.c.experts && slot(layer, e)->state == VS_NONE;
+            const int sl = known ? rd_find(layer, e) : -1;
+            if (sl >= 0) { RD.hold[sl] = 1; took[j] = 1; }
+            else if (known && T.c.in_ram && T.c.in_ram(T.c.ram_ctx, layer, e)) ram[nram++] = j;
+            else if (known) { took[j] = (uint8_t)rd_read(layer, e, 1, 0); nmiss += took[j]; }
+        }
+        const int k = rd_split(nram, 0, RD.ncpu, 0, RD.lead_ms, nmiss > 0);
+        for (int q = 0; q < k; q++) took[ram[q]] = (uint8_t)rd_read(layer, eids[ram[q]], 1, 1);
+    }
+}
+/* Draw i's expert goes to the step's second batch from slot sl; inram: RAM holds it too. */
+static void rd_member(int i, int sl, int inram) {
+    if (RD.s[sl].st == RDS_OK) RD.st.r_slot++;
+    else if (inram) RD.st.r_split++;
+    else RD.st.r_miss++;
+    rd_use(sl);
+    RD.bdraw[RD.nb] = i; RD.bslot[RD.nb] = sl; RD.bmap[i] = RD.nb++;
+}
+int vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
+                uint8_t *taken) {
+    const int n = S * K;
+    int cand[RD_MAX], fly[RD_MAX], ncand = 0, nfly = 0, disk = 0;
+    if (n > 0) memset(taken, 0, (size_t)n);
+    if (RD.step && S == 1 && layer == RD.layer && !T.big && !RD.x && grow_map(n)) {
+        const double now = vkt_now_ms();
+        if (RD.glayer == layer) RD.lead_ms = RD.lead_ms > 0 ? 0.8 * RD.lead_ms + 0.2 * (now - RD.t_guess) : now - RD.t_guess;
+        rd_sync();
+        RD.x = x; RD.w = w; RD.K = K; RD.t_take = now;
+        for (int i = 0; i < n; i++) {
+            const int e = idx[i], ours = want[i] && e >= 0 && e < T.c.experts;
+            const int sl = ours ? rd_find(layer, e) : -1;
+            const int inram = ours && T.c.in_ram && T.c.in_ram(T.c.ram_ctx, layer, e);
+            if (sl >= 0 && (RD.s[sl].st == RDS_OK || !inram)) rd_member(i, sl, inram);
+            else if (sl >= 0) fly[nfly++] = i;
+            else if (inram) cand[ncand++] = i;
+            else if (ours && rd_read(layer, e, 0, 0)) rd_member(i, rd_find(layer, e), 0);
+            else if (ours) disk++;
+        }
+        /* of the experts RAM holds: those being read already first, then the last routed */
+        const int nc = nfly + ncand, held = RD.nb > 0;
+        const RdEta eta = rd_eta();
+        const int k = rd_split(nc, nfly, nc + disk, held ? eta.fly - eta.now : 0, 0, held);
+        for (int q = 0; q < k; q++) {
+            const int i = q < nfly ? fly[q] : cand[ncand - 1 - (q - nfly)];
+            if (q < nfly || rd_read(layer, idx[i], 0, 1)) rd_member(i, rd_find(layer, idx[i]), 1);
+        }
+        for (int b = 0; b < RD.nb; b++) taken[RD.bdraw[b]] = 1;
+        RD.n_cpu = 0;
+        for (int i = 0; i < n; i++) RD.n_cpu += want[i] && !taken[i];
+        RD.cpu_clean = !disk;
+        RD.st.r_disk += (unsigned long long)disk; RD.st.r_ram += (unsigned long long)(RD.n_cpu - disk);
+        RD.ncpu = RD.ncpu > 0 ? 0.9 * RD.ncpu + 0.1 * (nc + disk) : nc + disk;
+        /* the guess is settled: what it named and the route did not is an ordinary slot's expert again */
+        memset(RD.hold, 0, sizeof RD.hold);
+        for (int i = 0; i < RD.n; i++) RD.s[i].guess = 0;
+        RD.glayer = -1;
+        if (RD.nb) {
+            T.can_balance = 0;
+            if (!T.inflight) {          /* no first batch: the step is the second one's */
+                for (int i = 0; i < n; i++) T.map[i] = -1;
+                T.inflight = 1; T.S = S; T.K = K; T.steps++; T.hy_n = 0;
+                T.d0_inflight = T.d2_inflight = 0; T.t_issued = now;
+            }
+            T.served += (unsigned long long)RD.nb;
+        }
+    }
+    return RD.step ? RD.nb : 0;
+}
+int vkt_rd_poll(void) {
+    int left = 0;
+    if (RD.step && RD.nb && !RD.issued) {
+        pthread_mutex_lock(&VR.mx);
+        for (int b = 0; b < RD.nb; b++) left += RD.s[RD.bslot[b]].left;
+        pthread_mutex_unlock(&VR.mx);
+    }
+    return !left;
+}
+int vkt_rd_issue(uint8_t *taken, int last) {
+    const double t0 = vkt_now_ms();
+    int sent = 0;
+    if (RD.step) {
+        if (last && !RD.t_cpu_end) RD.t_cpu_end = t0;
+        if (RD.nb && !RD.issued) sent = rd_submit(taken, t0, last);
+        if (last && !T.inflight) rd_end();   /* neither batch: nothing joins, the step closes here */
+        else if (last && !RD.inflight && !T.d0_inflight && !T.d2_inflight && !T.hy_n && !RD.failed && !RD.nb) {
+            T.inflight = 0;             /* the second batch was the step's only one and went to the CPU */
+            rd_end();
+        }
+    }
+    return sent;
+}
+void vkt_rd_stats(VktRdStats *out) { *out = RD.st; out->cpu_ms_expert = RD.c_ms; }
+#else
+static void rd_reset(void) {}
+static int rd_keeps(void) { return 0; }
+static int rd_begin(int layer, int n) { (void)layer; (void)n; return 0; }
+static int rd_hit(int layer, int eid) { (void)layer; (void)eid; return -1; }
+static void rd_issued(int layer, int n, const int *idx, const uint8_t *taken, int rows) {
+    (void)layer; (void)n; (void)idx; (void)taken; (void)rows;
+}
+static int rd_join(double t0) { (void)t0; return 1; }
+static const float *rd_row(int i) { (void)i; return NULL; }
+static void rd_end(void) {}
+#ifndef VKT_NO_RAW
+int vkt_rd_on(void) { return 0; }
+void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took) {
+    (void)layer; (void)eids;
+    if (n > 0) memset(took, 0, (size_t)n);
+}
+int vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
+                uint8_t *taken) {
+    (void)layer; (void)x; (void)idx; (void)w; (void)want;
+    if (S > 0 && K > 0) memset(taken, 0, (size_t)S * K);
+    return 0;
+}
+int vkt_rd_poll(void) { return 1; }
+int vkt_rd_issue(uint8_t *taken, int last) { (void)taken; (void)last; return 0; }
+void vkt_rd_stats(VktRdStats *out) { memset(out, 0, sizeof *out); }
+#endif
+#endif
 
 /* a hybrid pair's input row, copied once a step (grow_hyx has made room for the step's rows) */
 static const float *hy_keep_x(const float *src) {
