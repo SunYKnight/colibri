@@ -2168,7 +2168,8 @@ static void reader_pool_start(Model *m) {
  * landing when their expert was routed. A deeper guess is wrong more often and a wrong one costs a read and a slot,
  * so: a layer's guesses never evict one another before its route, a deeper one leaves the nearest guess its slots
  * (expert_prefetch), and a routed expert's read goes ahead of every guess still queued. The routers decide as
- * before: reads move, no value does. The turn's stats give each depth's hits and waits. */
+ * before: reads move, no value does. The turn's stats give each depth's hits and waits.
+ * Measured slower, see CHANGELOG (V4.1 Flash, depth 2: decode +19% ms a token): stays off. */
 #define V41_LOOK_DEEP 4
 static int v41_lookahead_depth(void) {
     static int d = -1;
@@ -2593,7 +2594,8 @@ static void *expert_window(size_t bytes) {
  * were resident at 56 slots. With n above --cap the slots past --cap are made at load (untouched windows are no
  * memory), fill during decode as far as the free RAM goes (v41_cap_grow) and give their pages back before a prompt
  * forward that needs them (v41_cap_give). Which experts RAM holds moves reads, never a value. The pages go back by
- * madvise, so Linux only. */
+ * madvise, so Linux only.
+ * Measured slower, see CHANGELOG (V4.1 Flash, 68 slots: decode +26% ms a token): stays off. */
 static int v41_cap_decode(int ecap) {
     static int top = -1;
     if (top < 0) {

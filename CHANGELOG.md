@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the switches below measured one at a time on V4.1 Flash
+  (Radeon RX 6900 XT, temperature 0). `V41_IDLE_REPLY=1`: a follow-up's first
+  token after 3 to 4 s instead of 12 to 14. `V41_FP4_KERNEL=1`: a follow-up
+  prompt 15% faster. `COLI_VK_MQATTN=1`: a cold prompt 6% faster.
+  `COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1
+  V41_CHAIN_MERGE=1 COLI_VK_CHAIN_FP8_LOADS=4` together: decode 259 -> 224 ms
+  a token, the same text. `COLI_VK_TIER_DECODE_GB=3.5`: decode -5%. All stay
+  off by default; not measured together yet.
 - deepseek_v41: `COLI_VK_DSV41_ATTN_DEC=1` (off by default) runs the sparse
   attention of a step of fewer than `COLI_VK_DSV41_ATTN_HG_ROWS` rows (a decode
   step, a speculative verify) over a list of up to 1024 entries on
@@ -75,8 +83,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   device, ms of frames on the device (their timestamps) and the weights the
   GEMVs read over that time in GB/s; with `COLI_VK_CHAIN_PROF=1` a second line
   gives a step's device time by kind of op and the GEMVs' own rate.
-- deepseek_v41: three switches for decode, each off by default and not measured
-  yet. `V41_LOOKAHEAD_DEPTH=d` guesses the experts of the d layers after a
+- deepseek_v41: three switches for decode, each off by default.
+  `V41_LOOKAHEAD_DEPTH=d` guesses the experts of the d layers after a
   layer's own from the same pre-attention stream and starts their reads then
   (66% of the nearest guess's prefetches were still landing when routed); the
   turn's stats get a `[v41] lookahead depth j:` line a depth.
@@ -85,7 +93,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   prompt forward the free host RAM does not hold. `COLI_VK_TIER_DECODE_GB=g`
   lets the Vulkan tier grow into the free device memory during decode, up to g
   in all, and has the growth back before a prompt or a growing KV mirror plans
-  its memory. Tokens of the tiny fixtures unchanged with each.
+  its memory. Tokens of the tiny fixtures unchanged with each. V4.1 Flash,
+  Radeon RX 6900 XT, a cold 2.4k-token prompt and 150 tokens:
+  `COLI_VK_TIER_DECODE_GB=3.5` decode -5% ms a token; `V41_LOOKAHEAD_DEPTH=2`
+  **slower**, +19%; `V41_CAP_DECODE=68` **slower**, +26%. The two slower ones
+  stay in the code, off, and are not to be set.
 - deepseek_v41: a served prompt's STOP or CANCEL, and the request that stops
   an idle prefill (`V41_IDLE_REPLY`), is read between two layers of a chain
   chunk too. The chain looked between chunks only, so a prompt of one chunk

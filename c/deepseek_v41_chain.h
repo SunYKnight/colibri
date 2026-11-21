@@ -1759,6 +1759,7 @@ static int v41c_merged(V41Chain *ch, Model *m, const V41Fwd *f, int c0, int top,
     }
     return ok;
 }
+
 /* ---- the tier's room in decode (COLI_VK_TIER_DECODE_GB; vk_tier.c, vkt_decode_grow) -------
  * The engine's part, which knows what else the device memory is for. The tier may grow once a prompt's scratch is
  * back and the head's copy is up: from the fifth decode step after a prompt, tried every eighth step until it
