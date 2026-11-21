@@ -2224,6 +2224,92 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
 
+/* COLI_VK_DSV41_ATTN_DEC: chain_dsattd.comp for a step of fewer than 8 rows over up to 1024
+ * entries, against the scalar kernel within 2e-5 as chain_dsattn.comp is, its distance from
+ * chain_dsattn.comp's; the bits the same for a row alone, for rows cut into frames and at
+ * other entries a scores workgroup; a row with no entry exactly zero; 8 rows, a longer list
+ * and the switch unset keep chain_dsattn.comp's bits */
+static void test_ds_attn_dec(int S, int H, int hd, int nwin, int ncmp, int cnt) {
+    int qrow = H * hd + 4, lrow = cnt + 2, orow = H * hd + 4;
+    size_t no = (size_t)S * orow;
+    float *q = fvec((size_t)S * qrow, 1.f), *win = fvec((size_t)(nwin * hd + 8), 1.f), *cmp = fvec((size_t)(ncmp * hd + 12), 1.f);
+    float *sink = fvec((size_t)H + 2, 2.f), *ref = calloc(no, 4), *sc = malloc((size_t)cnt * 4);
+    int *list = malloc((size_t)S * lrow * 4);
+    float *kvall = malloc((size_t)(nwin + ncmp) * hd * 4);
+    memcpy(kvall, win + 8, (size_t)nwin * hd * 4); memcpy(kvall + (size_t)nwin * hd, cmp + 12, (size_t)ncmp * hd * 4);
+    for (int s = 0; s < S; s++)
+        for (int j = 0; j < lrow; j++) {
+            int r = (int)(rnd() % 5);
+            list[s * lrow + j] = s == S - 1 && S > 1 ? -1
+                               : r == 0 ? -1 : r < 3 ? (int)(rnd() % (unsigned)nwin) : nwin + (int)(rnd() % (unsigned)ncmp);
+        }
+    float scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++)
+        for (int h = 0; h < H; h++)
+            coli_sparse_attend_scalar(ref + (size_t)s * orow + 4 + h * hd, q + (size_t)s * qrow + 4 + h * hd, kvall,
+                                      list + s * lrow + 1, cnt, hd, sink[1 + h], scale, sc);
+    VkcBuf *qb = up(q, (size_t)S * qrow), *wb = up(win, (size_t)nwin * hd + 8), *cb = up(cmp, (size_t)ncmp * hd + 12);
+    VkcBuf *sb = up(sink, (size_t)H + 2), *ob = vkc_buf(no * 4, VKC_DEV), *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, list, (size_t)S * lrow * 4); vkc_submit(1);
+    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 8, 12, 4, qrow, 4, orow, 1, 0, scale};
+    unsigned long long coal;
+    VkcStats s0, s1;
+    float *old = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    int want = S < 8 && cnt <= 1024;
+    setenv("COLI_VK_DSV41_ATTN_DEC", "1", 1);
+    vkc_stats(&s0);
+    float *got = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    vkc_stats(&s1);
+    int took = s1.ds_attn_dec > s0.ds_attn_dec;
+    double e = 0, ev = 0;
+    for (int s = 0; s < S; s++) {
+        double r = relerr(got + (size_t)s * orow + 4, ref + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > e) e = r;
+        r = relerr(got + (size_t)s * orow + 4, old + (size_t)s * orow + 4, (size_t)H * hd, 1e-3); if (r > ev) ev = r;
+    }
+    CHECK(took == want && coal == 1 && e < 2e-5 && !bad(got, no), "dsattd S %d H %d hd %d cnt %d: rel err %.2e (taken %d, wanted %d)",
+          S, H, hd, cnt, e, took, want);
+    if (!want) CHECK(!memcmp(got, old, no * 4), "dsattd S %d cnt %d: not taken, yet not chain_dsattn's bits", S, cnt);
+    if (want) {
+        if (S > 1) {   /* the empty row is exactly zero */
+            int z = 1; for (int i = 0; i < H * hd; i++) z &= got[(size_t)(S - 1) * orow + 4 + i] == 0.f;
+            CHECK(z, "dsattd: a row with no entry is not zero");
+        }
+        /* every row its own frame (vkc_slice), every row a call of its own, other entries a workgroup */
+        long long was = vkc_slice(1);
+        float *cut = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+        vkc_slice(was);
+        CHECK(!memcmp(cut, got, no * 4) && coal == (unsigned long long)S, "dsattd S %d: one-row frames changed the bits (%llu)", S, coal);
+        free(cut);
+        int ok = vkc_begin() && vkc_zero(ob, 0, no);
+        for (int s = 0; s < S && ok; s++) {
+            VkcDsAttn p1 = p; p1.S = 1; p1.l_off += s * lrow; p1.q_off += s * qrow; p1.o_off += s * orow;
+            ok = vkc_dsv4_attn(qb, wb, cb, lb, sb, ob, &p1);
+        }
+        ok = ok && vkc_submit(1);
+        float *one = down(ob, 0, no);
+        int same = ok;
+        for (int s = 0; s < S; s++) same = same && !memcmp(one + (size_t)s * orow + 4, got + (size_t)s * orow + 4, (size_t)H * hd * 4);
+        CHECK(same, "dsattd S %d H %d hd %d: a row's bits depend on the rows beside it", S, H, hd);
+        free(one);
+        const char *es[] = {"1", "5", "64", "1024"};
+        for (int k = 0; k < 4; k++) {
+            setenv("COLI_VK_DSV41_ATTN_DEC_E", es[k], 1);
+            float *ge = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+            CHECK(!memcmp(ge, got, no * 4), "dsattd S %d: %s entries a scores workgroup changed the bits", S, es[k]);
+            free(ge);
+        }
+        unsetenv("COLI_VK_DSV41_ATTN_DEC_E");
+    }
+    unsetenv("COLI_VK_DSV41_ATTN_DEC");
+    float *off = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+    CHECK(!memcmp(off, old, no * 4), "dsattd S %d: the switch unset does not give chain_dsattn's bits again", S);
+    free(off);
+    printf("  dsattd S %d H %d hd %d cnt %d: %s, rel err %.2e against the scalar kernel, %.2e against chain_dsattn's; bits %08x\n",
+           S, H, hd, cnt, took ? "chain_dsattd" : "chain_dsattn (not a decode step's shape)", e, ev, fnv(got, no * 4));
+    vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
+    free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(old); free(got);
+}
+
 /* deepseek_v41.c's rope_apply: interleaved pairs, forward and inverse, segments at a stride */
 static void test_ds_rope(int flags) {
     int rows = 3, per = 4, seg = 40, rd = 16, xrow = per * seg + 2, csrow = rd + 1;
@@ -5207,6 +5293,24 @@ int main(int argc, char **argv) {
         test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
         test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
         test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        /* chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC): V4.1 Flash's decode step, the tiny model's heads, a verify's
+         * rows, heads past a subgroup's eight, head dims of 96 and 256, a full list; not taken from 8 rows or
+         * past 1024 entries; then the split cache's rows (staged cold rows, slots, a row at a time of 9) */
+        test_ds_attn_dec(1, 64, 512, 128, 600, 640); test_ds_attn_dec(1, 4, 64, 8, 5, 13); test_ds_attn_dec(4, 4, 64, 8, 30, 33);
+        test_ds_attn_dec(3, 11, 128, 6, 9, 20); test_ds_attn_dec(2, 3, 96, 8, 50, 1024); test_ds_attn_dec(7, 2, 256, 16, 40, 300);
+        test_ds_attn_dec(9, 4, 64, 8, 30, 33); test_ds_attn_dec(2, 2, 64, 8, 12, 1100);
+        {
+            VkcStats k0, k1; vkc_stats(&k0);
+            setenv("COLI_VK_DSV41_ATTN_DEC", "1", 1); setenv("COLI_VK_KV_PIN", "1", 1);
+            test_kvs_ds(1, 4, 64, 8, 40, 30, 0, 4, 12, 1); test_kvs_ds(3, 64, 512, 16, 200, 300, 0, 16, 64, 1);
+            vkc_stats(&k1);
+            CHECK(k1.ds_attn_dec - k0.ds_attn_dec >= 6, "dsattd: the split cache's rows took chain_dsattd %llu times",
+                  k1.ds_attn_dec - k0.ds_attn_dec);
+            test_kvs_ds(9, 4, 64, 8, 40, 30, 0, 4, 12, 1);
+            vkc_stats(&k0);
+            CHECK(k0.ds_attn_dec == k1.ds_attn_dec, "dsattd: a step of 9 rows staged a row at a time took chain_dsattd");
+            unsetenv("COLI_VK_DSV41_ATTN_DEC"); unsetenv("COLI_VK_KV_PIN");
+        }
         /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks); V4.1 Flash's indexer
          * at decode; a long row past its candidate blocks' list (many ranges, many passes) */
         test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);

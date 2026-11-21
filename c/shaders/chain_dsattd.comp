@@ -1,0 +1,174 @@
+#version 450
+// DeepSeek V4.1 Flash's sparse attention with a sink for a decode step's few rows
+// (vk_chain.c: COLI_VK_DSV41_ATTN_DEC; vkc_dsv4_attn and vkc_kvs_ds as chain_dsattn.comp
+// takes them, the same fields). chain_dsattn.comp gives a row's heads to workgroups of
+// 256 that pass every listed kv row through shared memory, a tile of 16 at a time with
+// three barriers: a decode step's 64 heads of 512 over 640 rows fill 32 workgroups for
+// 40 tiles each. Here the step is two dispatches, the two halves of this file:
+//
+// The scores (chain_dsattd.spv), a workgroup a subgroup of 64 that shares nothing:
+//   workgroup (g, b, s) takes heads 8g .. 8g+7 of row s and the list entries
+//   [b*E, b*E + E). A cluster of 8 lanes is a head, lane l owning the head's dims
+//   4*(l + 8k) .. +3, k < hd/32, of the query (chain_dsattn.comp's lanes); per entry the
+//   lanes' parts of the dot, a clustered add, and score = dot * scale to
+//   sc[sc_off + (s*H + h)*cnt + j]. The eight clusters load the same 128 bytes of the row.
+// The values (chain_dsattd_v.spv, VALUES), a workgroup (h, s) of 1024 for head h of row s:
+//   m = the largest score (-1e30 without one), w[j] = exp(score[j] - m) (0 for an entry
+//   that reads no row), den = exp(sink - m) + the sum of w (lane j's, pairwise). The
+//   lanes are P = 1024 / (hd/4) parts of hd/4, lane c of a part owning the head's dims
+//   4c .. 4c+3; part i adds w[j] * row[j] over its share of the entries in the list's
+//   order (U rows' loads in flight), the parts are added in order and out = sum / den.
+//   A row with no entry gives 0.
+// The softmax takes the maximum first, as the CPU's kernel does (sparse_attn.h), where
+// chain_dsattn.comp's runs online in tiles: the two differ by rounding, as a step of few
+// rows there differs from the same rows inside a prompt chunk. The order depends on hd
+// and cnt only, never on S.
+//
+// Entries as chain_dsattn.comp's: mode bit 1 clear (vkc_dsv4_attn): e < 0 skipped,
+// e < nwin the window ring's row e, else compressed row e - nwin; set (vkc_kvs_ds,
+// VKC_KVS_DSFIN): compressed row c = e - nwin in its block's slot (skipped without one),
+// flags 16: e < -1 is staged cold row -2 - e.
+// Offsets and strides in floats, multiples of 4; hd a multiple of 32, at most 512; cnt
+// at most CMAX.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef VALUES
+layout(local_size_x = 1024) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };    // the scores' queries
+layout(std430, binding = 0) readonly buffer S0 { float scr[]; };  // the values' scores
+layout(std430, binding = 1) readonly buffer W4 { vec4 win4[]; };
+layout(std430, binding = 2) readonly buffer C4 { vec4 cmp4[]; };
+layout(std430, binding = 3) readonly buffer L3 { int l3[]; };
+layout(std430, binding = 4) readonly buffer P4 { float prm[]; };
+layout(std430, binding = 5) writeonly buffer O5 { vec4 out4[]; }; // the values' output
+layout(std430, binding = 5) writeonly buffer S5 { float scw[]; }; // the scores, written
+layout(std430, binding = 6) readonly buffer D6 { vec4 cold4[]; };
+layout(std430, binding = 7) readonly buffer T7 { int tab[]; };
+
+layout(push_constant) uniform P { int v[32]; } p;
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+// where entry e reads its row: the buffer (1 window, 2 compressed, 3 cold; 0: none) and
+// the row's first vec4 there
+int row_of(int e, out int off4) {
+    int kvs = p.v[0] & 2, hd = p.v[3], nwin = p.v[7], w_off = p.v[8], c_off = p.v[9];
+    int flags = p.v[18], B = p.v[19], bt_off = p.v[20], nblk = p.v[21];
+    int src = 0, off = 0;
+    if (kvs != 0 && (flags & 16) != 0 && e < -1) { src = 3; off = (-2 - e) * hd; }
+    else if (e >= 0 && e < nwin) { src = 1; off = w_off + e * hd; }
+    else if (e >= nwin && e >= 0) {
+        int c = e - nwin;
+        if (kvs == 0) { src = 2; off = c_off + c * hd; }
+        else {
+            int b = c / B;
+            int sl = b < nblk ? tab[bt_off + b] : -1;
+            if (sl >= 0) { src = 2; off = c_off + ((sl & 0x3fffffff) * B + c % B) * hd; }
+        }
+    }
+    off4 = off >> 2;
+    return src;
+}
+
+#ifndef VALUES
+const int KMAX = 16;   // vec4s per lane at most: hd <= 512
+
+void main() {
+    int H = p.v[2], hd = p.v[3], cnt = p.v[4], l_off = p.v[5], l_row = p.v[6];
+    int q_off = p.v[10], q_row = p.v[11], sc_off = p.v[22], E = p.v[23];
+    float scale = intBitsToFloat(p.v[15]);
+    int s = int(gl_WorkGroupID.z), tid = int(gl_LocalInvocationID.x), cl = tid >> 3, ln = tid & 7;
+    int h = int(gl_WorkGroupID.x) * 8 + cl, KV = hd >> 5;
+    bool live = h < H;
+    vec4 q[KMAX];
+    int qb = (q_off + s * q_row + h * hd) >> 2;
+    [[unroll]] for (int k = 0; k < KMAX; k++) q[k] = live && k < KV ? q4[qb + ln + 8 * k] : vec4(0.0);
+    int j0 = int(gl_WorkGroupID.y) * E, j1 = min(j0 + E, cnt);
+    int lb = l_off + s * l_row, sb = sc_off + (s * H + h) * cnt;
+    for (int j = j0; j < j1; j++) {
+        int off4, src = row_of(l3[lb + j], off4);
+        float sc = NEG_INF;
+        if (src != 0) {
+            vec4 r[KMAX];
+            int rb = off4 + ln;
+            if (src == 1) { [[unroll]] for (int k = 0; k < KMAX; k++) { if (k < KV) r[k] = win4[rb + 8 * k]; } }
+            else if (src == 2) { [[unroll]] for (int k = 0; k < KMAX; k++) { if (k < KV) r[k] = cmp4[rb + 8 * k]; } }
+            else { [[unroll]] for (int k = 0; k < KMAX; k++) { if (k < KV) r[k] = cold4[rb + 8 * k]; } }
+            float d = 0.0;
+            [[unroll]] for (int k = 0; k < KMAX; k++) { if (k < KV) d += dot(q[k], r[k]); }
+            sc = subgroupClusteredAdd(d, 8u) * scale;
+        }
+        if (ln == 0 && live) scw[sb + j] = sc;
+    }
+}
+#else
+const int LX = 1024;   // the workgroup: a compute unit's 16 subgroups of 64
+const int CMAX = 1024; // list entries at most (the host's gate): one a lane
+const int U = 8;       // rows whose loads are in flight together
+
+// 28 KiB of shared memory: a compute unit holds two such workgroups at a time, which is
+// why the scores are a shader of their own
+shared float red[LX];
+shared int roff[CMAX];
+shared float wsh[CMAX];
+shared vec4 osh[LX];
+
+void main() {
+    int H = p.v[2], hd = p.v[3], cnt = p.v[4], l_off = p.v[5], l_row = p.v[6];
+    int o_off = p.v[12], o_row = p.v[13], sink_off = p.v[14], sc_off = p.v[22];
+    int s = int(gl_WorkGroupID.y), h = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int hd4 = hd >> 2, P = LX / hd4, part = tid / hd4, c = tid - part * hd4;
+    int lb = l_off + s * l_row, sb = sc_off + (s * H + h) * cnt;
+    // lane j: entry j's row and score into shared memory
+    float sc = NEG_INF;
+    if (tid < cnt) {
+        int off4, src = row_of(l3[lb + tid], off4);
+        if (src != 0) sc = scr[sb + tid];
+        roff[tid] = src == 0 ? -1 : (off4 | (src << 28));
+    }
+    red[tid] = max(sc, -1.0e30);
+    barrier();
+    for (int off = LX / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+        barrier();
+    }
+    float m = red[0];
+    barrier();
+    float w = exp(sc - m);
+    if (tid < cnt) wsh[tid] = w;
+    red[tid] = w;
+    barrier();
+    for (int off = LX / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        barrier();
+    }
+    float den = exp(prm[sink_off + h] - m) + red[0];
+    // the part's entries, U rows' loads issued before the first is used
+    int nb = (cnt + P - 1) / P, j0 = part * nb, j1 = min(j0 + nb, cnt);
+    vec4 o = vec4(0.0);
+    for (int j = j0; j < j1; j += U) {
+        vec4 r[U];
+        [[unroll]] for (int k = 0; k < U; k++) {
+            r[k] = vec4(0.0);
+            if (j + k < j1) {
+                int ro = roff[j + k];
+                if (ro >= 0) {
+                    int src = ro >> 28, i = (ro & 0xfffffff) + c;
+                    r[k] = src == 1 ? win4[i] : src == 2 ? cmp4[i] : cold4[i];
+                }
+            }
+        }
+        [[unroll]] for (int k = 0; k < U; k++) { if (j + k < j1) o += wsh[j + k] * r[k]; }
+    }
+    osh[tid] = o;
+    barrier();
+    if (part != 0) return;
+    for (int pp = 1; pp < P; pp++) o += osh[pp * hd4 + c];
+    out4[((o_off + s * o_row + h * hd) >> 2) + c] = o / den;
+}
+#endif

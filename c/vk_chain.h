@@ -984,6 +984,7 @@ typedef struct {
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
     unsigned long long fp8_gemvs;      /* fp8 GEMVs through chain_gemv.comp and chain_hgemv.comp mode 2 */
     unsigned long long ds_attn;        /* DeepSeek attentions through chain_dsattn.comp (coalesced) */
+    unsigned long long ds_attn_dec;    /* of them, a step's few rows through chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long mhc_dec;        /* hyper-connection ops through chain_mhcd.comp (COLI_VK_MHC_DEC) */

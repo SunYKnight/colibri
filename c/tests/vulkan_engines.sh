@@ -3580,6 +3580,23 @@ family_deepseek_chain() {
   # wo_a's fp8 rows at other rows a workgroup (COLI_VK_HGEMV_RPW): the same bits
   v41_switch_gate "chain deepseek_v41 wo_a at 128 rows a workgroup" "COLI_VK_HGEMV_RPW=128" \
     SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  # a decode step's attention on chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC), the softmax's maximum first:
+  # within 2e-6 of the largest logit; the 3000-token context, a verify's rows; then the decode step's three
+  # switches together with a frame a layer, with every frame cut, and through a loss
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 a step's attention on chain_dsattd" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_long -- 8 dsv41_long/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 chain_dsattd, 3000-token context" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_ctx -- 8 dsv41_ctx/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 chain_dsattd, DSpark spec=5" \
+    "COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 the decode step's three switches, a frame a layer" \
+    "COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_long V41_CHAIN_MERGE=1 \
+    -- 8 dsv41_long/ref.json
+  COUNT="attentions of a step's few rows" REL=2e-6 v41_switch_gate "chain deepseek_v41 the three switches, every frame cut" \
+    "COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1" SNAP=dsv41_tiny COLI_VK_CHAIN_SLICE=1 \
+    -- 8 dsv41_tiny/ref.json
+  FAULT_BACK=5 v41_gate "chain deepseek_v41 the three switches, device lost mid-decode" SNAP=dsv41_long \
+    COLI_VK_MHC_DEC=7 COLI_VK_HGEMV_RPW=128 COLI_VK_DSV41_ATTN_DEC=1 -- 8 dsv41_long/ref.json
   # a 200-row prompt past the tail (v41_prefill_tail): the chain's chunks before it stop at the
   # source layer, and every forward's logits are the bytes of the run with every row
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||

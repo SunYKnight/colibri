@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `COLI_VK_DSV41_ATTN_DEC=1` (off by default) runs the sparse
+  attention of a step of fewer than `COLI_VK_DSV41_ATTN_HG_ROWS` rows (a decode
+  step, a speculative verify) over a list of up to 1024 entries on
+  `chain_dsattd.comp` instead of `chain_dsattn.comp` at 2 heads a workgroup:
+  the scores of 8 heads a subgroup with the queries in registers, then each
+  head's values in one workgroup of 1024 with the softmax's maximum taken
+  first, as the CPU's kernel does. `chain_dsattn.comp` passes every listed row
+  through shared memory in tiles of 16 with three barriers, 40 tiles for V4.1
+  Flash's 640 rows in 32 workgroups. The sums run in another order: within
+  2e-5 of the scalar kernel as before, 3e-7 from `chain_dsattn.comp`'s on the
+  model's step, the tiny models' logits within 7e-7 of the largest
+  (`tests/vulkan_engines.sh deepseek-chain` holds them to 2e-6; RADV and
+  Lavapipe). Decided by the step's rows and its list, so cut frames, the split
+  cache's rows and a verify keep a decode step's bits. A Radeon RX 6900 XT, 64
+  heads of 512 over 640 rows, every layer its own rows: 195 us a layer -> 40 to
+  50, a layer's 128 window rows alone 66 -> 21. Not measured on the model yet.
 - vulkan: `COLI_VK_HGEMV_RPW=<rows>` (off by default) sets the rows a
   workgroup of `chain_hgemv.comp`'s fp8 rows (mode 2). The rule gives DeepSeek
   V4.1 Flash's `wo_a` (8 groups of 1024 rows of 4096) 16 rows: each of 512

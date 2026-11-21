@@ -2172,10 +2172,11 @@ static void v41c_report(void) {
                         "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
                         "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm), "
                         "%llu indexer scores spread over the keys (chain_dsv4 mode 10), %llu fp8 GEMVs (chain_gemv, "
-                        "chain_hgemv mode 2); %llu mHC ops on chain_mhcd (COLI_VK_MHC_DEC)\n",
+                        "chain_hgemv mode 2); %llu attentions of a step's few rows (chain_dsattd, "
+                        "COLI_VK_DSV41_ATTN_DEC), %llu mHC ops on chain_mhcd (COLI_VK_MHC_DEC)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
                 st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs,
-                st.mhc_dec);
+                st.ds_attn_dec, st.mhc_dec);
         if (!d && (g_v41c_heads || g_v41c_head_parks))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
                             "for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch), g_v41c_heads,

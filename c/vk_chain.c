@@ -3914,7 +3914,7 @@ void vkc_shutdown(void) {
  * Its own optional pipeline: without the shader only these ops decline. With it, two
  * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
  * memory) and chain_hgemm.comp (vkc_mla_hgemv's tiled form). */
-static struct { VkShaderModule mod, amod, hmod; VkPipeline pipe, apipe, hpipe; int ksz; } g_d4[2];
+static struct { VkShaderModule mod, amod, hmod, dmod, dvmod; VkPipeline pipe, apipe, hpipe, dpipe, dvpipe; int ksz; } g_d4[2];
 #define D4 (g_d4[g_kd])
 /* a shader next to qmatmul.spv, or none without a message: the optional ones */
 static VkShaderModule opt_module(const char *file) {
@@ -3942,13 +3942,20 @@ static void dsv4_init(void) {
         VkSpecializationMapEntry me = {0, 0, 4};
         VkSpecializationInfo si = {1, &me, 4, &v};
         if ((D4.apipe = make_pipe(D4.amod, &si))) D4.ksz = ksz;
+        /* chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC): the same clusters, whole ones in its scores'
+         * workgroup of 64; its values' workgroup of 1024 with 28 KiB of shared memory */
+        if (D4.apipe && p2.properties.limits.maxComputeSharedMemorySize >= 28672 &&
+            p2.properties.limits.maxComputeWorkGroupInvocations >= 1024 && p2.properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+            (D4.dmod = opt_module("chain_dsattd.spv")) && (D4.dvmod = opt_module("chain_dsattd_v.spv")) &&
+            (D4.dpipe = make_pipe(D4.dmod, NULL)))
+            D4.dvpipe = make_pipe(D4.dvmod, NULL);
     }
     if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[3] = {D4.pipe, D4.apipe, D4.hpipe};
-    VkShaderModule mm[3] = {D4.mod, D4.amod, D4.hmod};
-    for (int i = 0; i < 3; i++) {
+    VkPipeline pp[5] = {D4.pipe, D4.apipe, D4.hpipe, D4.dpipe, D4.dvpipe};
+    VkShaderModule mm[5] = {D4.mod, D4.amod, D4.hmod, D4.dmod, D4.dvmod};
+    for (int i = 0; i < 5; i++) {
         if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
         if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     }
@@ -4000,12 +4007,50 @@ static int dsattn_rec(int mode, const VkcDsAttn *a, int hg, int T, int flags, in
     KC.st.ds_attn += ok;
     return ok;
 }
+/* COLI_VK_DSV41_ATTN_DEC=1 (off unless set): a step of fewer than COLI_VK_DSV41_ATTN_HG_ROWS
+ * rows (a decode step, a speculative verify) over a list of up to 1024 entries takes
+ * chain_dsattd.comp where it would take chain_dsattn.comp at 2 heads a workgroup: the
+ * scores of 8 heads a subgroup that holds the queries in registers, then each head's
+ * values in a workgroup of 1024, the softmax with the maximum first as the CPU's. Two
+ * dispatches; the scores go through the decode scratch. Decided by the step's rows and
+ * its list as the heads per workgroup are by the rows, so slices, the split cache's rows
+ * and a verify's keep a decode step's bits. Those differ from chain_dsattn.comp's by
+ * rounding (the softmax's order; tests/test_vk_chain holds both within 2e-5 of the scalar
+ * kernel and prints their distance). A Radeon RX 6900 XT, V4.1 Flash's decode step (64
+ * heads of 512 over 640 rows, every layer its own rows; COLI_VK_CHAIN_BENCH=dsdec, the
+ * card shared with another process): 195 us a layer -> 40 to 50. Returns the list entries a
+ * scores workgroup takes (8; COLI_VK_DSV41_ATTN_DEC_E sets them: the same bits), 0: not
+ * taken. */
+static int dsattd_pick(int S, int cnt) {
+    const char *e = getenv("COLI_VK_DSV41_ATTN_DEC"), *r = getenv("COLI_VK_DSV41_ATTN_HG_ROWS");
+    const char *g = getenv("COLI_VK_DSV41_ATTN_HG"), *n = getenv("COLI_VK_DSV41_ATTN_DEC_E");
+    if (!e || atoi(e) != 1 || !D4.dvpipe || (g && *g) || cnt > 1024 || S >= (r && *r ? atoi(r) : 8)) return 0;
+    int E = n && *n ? atoi(n) : 8;
+    return E >= 1 && E <= 1024 ? E : 0;
+}
+/* Its two dispatches for S rows; bd as chain_dsattn's (q, win, cmp, list, prm, out, cold,
+ * tab). kvs: the split cache's entries; blk its block's rows. */
+static int dsattd_rec(int kvs, const VkcDsAttn *a, int E, int flags, int blk, int bt_off, int nblk, const VkcBind *bd) {
+    VkcBuf *sc = adec_scratch((size_t)a->S * a->H * a->cnt * sizeof(float));
+    if (!sc) return 0;
+    int v[24] = {kvs ? 2 : 0, a->S, a->H, a->hd, a->cnt, a->l_off, a->l_row, a->nwin, a->w_off, a->c_off, a->q_off,
+                 a->q_row, a->o_off, a->o_row, a->sink_off, 0, 0, 0, flags, blk, bt_off, nblk, 0, E};
+    memcpy(&v[15], &a->scale, sizeof(float));
+    KC.kind = PK_ATTN;
+    VkcBind b0[8] = {bd[0], bd[1], bd[2], bd[3], B(NULL, 0), B(sc, 1), bd[6], bd[7]};
+    VkcBind b1[8] = {B(sc, 0), bd[1], bd[2], bd[3], bd[4], bd[5], bd[6], bd[7]};
+    int ok = record(D4.dpipe, b0, 8, v, sizeof v, (uint32_t)((a->H + 7) / 8), (uint32_t)((a->cnt + E - 1) / E), (uint32_t)a->S) &&
+             record(D4.dvpipe, b1, 8, v, sizeof v, (uint32_t)a->H, (uint32_t)a->S, 1);
+    KC.st.ds_attn += ok; KC.st.ds_attn_dec += ok;
+    return ok;
+}
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->cnt > 3072)
         return 0;
     if (p->cnt == 0) return 0;
     int T = 0, hg = !(p->flags & 1) && al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
                     ? dsattn_pick(p->S, p->H, p->hd, &T) : 0;
+    int E = hg ? dsattd_pick(p->S, p->cnt) : 0;
     /* the scores and the value sum; chain_dsattn reads the listed rows whole, as a GEMM */
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
@@ -4016,7 +4061,7 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
         if (hg) {
             VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1), B(NULL, 0),
                              B(NULL, 0)};
-            if (!dsattn_rec(0, &a, hg, T, 0, 1, 0, 0, bd)) return 0;
+            if (!(E ? dsattd_rec(0, &a, E, 0, 1, 0, 0, bd) : dsattn_rec(0, &a, hg, T, 0, 1, 0, 0, bd))) return 0;
         } else {
             VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
             if (!dsv4_rec(PK_ATTN, 0, &a, sizeof a, bd, 6, (uint32_t)p->H, (uint32_t)n)) return 0;
@@ -4292,6 +4337,7 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
     int T = 0, hg = (p->flags & VKC_KVS_DSFIN) && !(p->flags & VKC_KVS_V4) &&
                     al4(p->q_off, p->q_row, p->o_off, p->o_row, p->w_off, p->c_off)
                     ? dsattn_pick(p->rows > 0 ? p->rows : p->S, p->H, p->hd, &T) : 0;
+    int E = hg ? dsattd_pick(p->rows > 0 ? p->rows : p->S, p->cnt) : 0;
     double per = 2.0 * p->H * p->cnt * p->hd * (hg ? VKC_W_GEMM : VKC_W_LIST);
     for (int r0 = 0; r0 < p->S; ) {
         int n = slice_rows(per, p->S - r0);
@@ -4301,7 +4347,8 @@ int vkc_kvs_ds_cold(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *cold, VkcBuf *o
                            p->q_off + r0 * p->q_row, p->q_row, p->o_off + r0 * p->o_row, p->o_row, p->sink_off, 0, p->scale};
             VkcBind bd[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1),
                              B(p->flags & VKC_KVS_DSCOLD ? cold : NULL, 0), B(tab, 0)};
-            if (!dsattn_rec(1, &a, hg, T, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd)) return 0;
+            if (!(E ? dsattd_rec(1, &a, E, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd)
+                    : dsattn_rec(1, &a, hg, T, p->flags & VKC_KVS_DSCOLD, p->B, p->bt_off, p->nblk, bd))) return 0;
         } else {
             struct { int mode; VkcKvsDs b; } pc = {4, *p};
             pc.b.S = n; pc.b.l_off += r0 * p->l_row; pc.b.q_off += r0 * p->q_row; pc.b.o_off += r0 * p->o_row;
