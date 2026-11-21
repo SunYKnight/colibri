@@ -8013,6 +8013,206 @@ static size_t v41_state_later(const Model *m) {
     }
     return b * (size_t)(g_v41_mux_slots > 1 ? g_v41_mux_slots - 1 : 0);
 }
+
+/* ---- experts read from a drive into the device's memory (COLI_VK_VRAMIO=1; vk_tier.c, "raw slots") -------
+ * The tier's streaming slots can take an expert as its files hold it, read by a kernel module with direct
+ * I/O, peer to peer, so a streamed expert never enters RAM. The engine's part is to say where an expert's six
+ * tensors are (v41_raw_layout) and which copy of the checkpoint to read them from (v41_raw_plan).
+ * A copy qualifies shard by shard, by its file system: ext4, and btrfs for a file without copy-on-write
+ * (chattr +C, which also means without checksums). btrfs reads a file with checksums through the page cache
+ * to verify them, direct I/O or not: 0.07 GB/s into the device's memory, against 6.3 to 7.3 from each of the
+ * other two (three NVMe drives, a Radeon RX 6900 XT). Other file systems were not measured and stay out.
+ * The replica the routing picks is read when it qualifies (expert_route: the drives keep their shares); else
+ * another replica that holds the shard and qualifies, by the same hash over those replicas' shares; else the
+ * expert has no plan and the tier fetches it through RAM as before. */
+#if defined(COLI_VULKAN) && defined(__linux__)
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#define V41_RAW 1
+static struct {
+    uint8_t ok[V41_MIR_REPS][512];   /* replica, shard: a direct read of it goes to the drive */
+    int drive[V41_MIR_REPS];         /* replica: its drive, for the tier's reader threads */
+    size_t slot;                     /* the bytes the largest expert's reads take in a slot */
+} g_raw;
+
+/* An expert's tensors in the tier's order: gate, up and down, each its rows then its scales. */
+static const char *const V41_RAW_PART[V41_EXPERT_TENSORS] = {"w1.weight", "w1.scale", "w3.weight", "w3.scale",
+                                                             "w2.weight", "w2.scale"};
+/* Where an expert's six tensors are, as reads: the tensors in file order, one whose block-aligned range
+ * touches the read before it joining that read, so an expert in one piece is one read and one in six is
+ * six. The reads name the primary's files (v41_raw_plan picks the replica). t[]: the tensors, for the audit.
+ * 0 = a tensor is missing, not the config's size, or its rows not at a word: no reads for this expert. */
+static int v41_raw_layout(Model *m, int layer, int eid, VktRawPlan *p, const st_tensor **t) {
+    int order[V41_EXPERT_TENSORS], ok = 1;
+    char name[160];
+    for (int k = 0; ok && k < V41_EXPERT_TENSORS; k++) {
+        int at = k;
+        snprintf(name, sizeof name, "layers.%d.ffn.experts.%d.%s", layer, eid, V41_RAW_PART[k]);
+        t[k] = st_find(&m->S, name);
+        ok = t[k] && t[k]->nbytes == expert_part_bytes(&m->c, k) && (k % 2 || t[k]->off % 4 == 0);
+        while (ok && at > 0 && (t[order[at - 1]]->fd > t[k]->fd ||
+                                (t[order[at - 1]]->fd == t[k]->fd && t[order[at - 1]]->off > t[k]->off))) {
+            order[at] = order[at - 1];
+            at--;
+        }
+        order[at] = k;
+    }
+    memset(p, 0, sizeof *p);
+    for (int i = 0; ok && i < V41_EXPERT_TENSORS; i++) {
+        const st_tensor *x = t[order[i]];
+        const uint64_t lo = (uint64_t)x->off & ~(uint64_t)4095;
+        const uint64_t hi = ((uint64_t)x->off + (uint64_t)x->nbytes + 4095) & ~(uint64_t)4095;
+        const uint64_t size = (uint64_t)m->S.sizes[st_fidx(&m->S, x->fd)];
+        VktRawRead *r = p->nread ? &p->read[p->nread - 1] : NULL;
+        if (r && r->fd == x->fd && lo <= r->file_off + r->len) {
+            if (hi > r->file_off + r->len) r->len = hi - r->file_off;
+        } else {
+            const uint64_t at = r ? r->at + r->len : 0;
+            r = &p->read[p->nread++];
+            *r = (VktRawRead){.fd = x->fd, .file_off = lo, .len = hi - lo, .at = at};
+        }
+        r->need = r->file_off + r->len > size ? size - r->file_off : r->len;   /* the last tensor ends the file */
+        if (order[i] % 2) p->scales[order[i] / 2] = r->at + ((uint64_t)x->off - r->file_off);
+        else p->rows[order[i] / 2] = r->at + ((uint64_t)x->off - r->file_off);
+    }
+    return ok;
+}
+static int v41_raw_cmp(const void *a, const void *b) {
+    const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+/* The start-up audit of the experts' layout, from the index alone (no read): how many experts are one span
+ * of one shard, how far apart their tensors are otherwise, and the reads v41_raw_layout makes of them. Sets
+ * the slot's size; returns how many experts have reads. */
+static int v41_raw_audit(Model *m) {
+    const Cfg *c = &m->c;
+    const int all = c->n_layers * c->n_routed;
+    int64_t *span = xmalloc((size_t)all * 3 * sizeof(int64_t), "layout audit"), *gap = span + all, *rd = gap + all;
+    int one_shard = 0, one_span = 0, laid = 0, n = 0, reads[V41_EXPERT_TENSORS + 1] = {0};
+    int64_t payload = 0;
+    for (int k = 0; k < V41_EXPERT_TENSORS; k++) payload += expert_part_bytes(c, k);
+    g_raw.slot = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        for (int e = 0; e < c->n_routed; e++) {
+            const st_tensor *t[V41_EXPERT_TENSORS];
+            VktRawPlan p;
+            if (v41_raw_layout(m, l, e, &p, t)) {
+                int64_t lo = t[0]->off, hi = t[0]->off + t[0]->nbytes, bytes = 0;
+                int same = 1;
+                for (int k = 1; k < V41_EXPERT_TENSORS; k++) {
+                    same = same && t[k]->fd == t[0]->fd;
+                    if (t[k]->off < lo) lo = t[k]->off;
+                    if (t[k]->off + t[k]->nbytes > hi) hi = t[k]->off + t[k]->nbytes;
+                }
+                for (int i = 0; i < p.nread; i++) bytes += (int64_t)p.read[i].len;
+                if ((size_t)bytes > g_raw.slot) g_raw.slot = (size_t)bytes;
+                laid++; reads[p.nread]++;
+                one_shard += same; one_span += same && hi - lo == payload;
+                if (same) { span[n] = hi - lo; gap[n] = hi - lo - payload; rd[n] = bytes; n++; }
+            }
+        }
+    }
+    qsort(span, (size_t)n, sizeof(int64_t), v41_raw_cmp);
+    qsort(gap, (size_t)n, sizeof(int64_t), v41_raw_cmp);
+    qsort(rd, (size_t)n, sizeof(int64_t), v41_raw_cmp);
+    fprintf(stderr, "[v41] vramio: layout of %d routed experts of %.2f MB: %d have their six tensors at the config's "
+                    "sizes with rows at a word, %d in one shard, %d as one contiguous span", all, payload / 1e6, laid,
+            one_shard, one_span);
+    if (n) fprintf(stderr, "; in one shard the span is %.2f MB at the median (%.2f to %.2f) with %.2f MB of other "
+                           "tensors inside (%.2f to %.2f)", span[n / 2] / 1e6, span[0] / 1e6, span[n - 1] / 1e6,
+                   gap[n / 2] / 1e6, gap[0] / 1e6, gap[n - 1] / 1e6);
+    fprintf(stderr, "; block-aligned reads an expert:");
+    for (int k = 1; k <= V41_EXPERT_TENSORS; k++) if (reads[k]) fprintf(stderr, " %d experts with %d", reads[k], k);
+    if (n) fprintf(stderr, ", %.2f MB read at the median", rd[n / 2] / 1e6);
+    fprintf(stderr, "; a slot takes %.2f MB\n", g_raw.slot / 1e6);
+    free(span);
+    return laid;
+}
+/* Which replicas' shards qualify, and the drive each replica is on; returns how many shards do. */
+static int v41_raw_replicas(Model *m) {
+    shards *S = &m->S;
+    dev_t seen[V41_MIR_REPS];
+    int nseen = 0, total = 0;
+    for (int rep = 0; rep < g_mir_nrep; rep++) {
+        const char *fs = "no shard";
+        int have = 0, good = 0;
+        g_raw.drive[rep] = 0;
+        for (int i = 0; i < S->nfd; i++) {
+            const int fd = st_fd_rep(S, S->fds[i], rep);
+            struct statfs sf;
+            struct stat sb;
+            g_raw.ok[rep][i] = 0;
+            if (fd >= 0 && fstatfs(fd, &sf) == 0 && fstat(fd, &sb) == 0) {
+                int flags = 0, d = 0;
+                const int ext4 = sf.f_type == EXT4_SUPER_MAGIC, btrfs = sf.f_type == BTRFS_SUPER_MAGIC;
+                const int nocow = btrfs && ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_NOCOW_FL);
+                if (!have++) {   /* the replica's drive: the device of its first shard */
+                    while (d < nseen && seen[d] != sb.st_dev) d++;
+                    if (d == nseen) seen[nseen++] = sb.st_dev;
+                    g_raw.drive[rep] = d % VKT_RAW_DRIVES;
+                }
+                fs = ext4 ? "ext4" : nocow ? "btrfs, no copy-on-write" : btrfs ? "btrfs with checksums"
+                                                                               : "a file system not measured";
+                g_raw.ok[rep][i] = (uint8_t)((ext4 || nocow) && st_direct_fd_rep(S, S->fds[i], rep) >= 0);
+                good += g_raw.ok[rep][i];
+            }
+        }
+        fprintf(stderr, "[v41] vramio: %s%.0d (%s): %d of its %d shards qualify for reads into the device's memory%s\n",
+                rep ? "mirror " : "the primary", rep, fs, good, have,
+                good ? "" : ": its experts are read from a replica that does, or go through RAM");
+        total += good;
+    }
+    return total;
+}
+/* The switch at start-up: the audit, the replicas, and whether the tier gets the plans. */
+static int v41_raw_start(Model *m) {
+    const char *e = getenv("COLI_VK_VRAMIO");
+    int on = e && *e && *e != '0' && m->S.nfd <= 512;
+    if (on) {
+        const int laid = v41_raw_audit(m), good = v41_raw_replicas(m);
+        on = laid > 0 && good > 0;
+        if (!on) fprintf(stderr, "[v41] vramio: %s: every streamed expert goes through RAM as before\n",
+                         laid ? "no replica qualifies" : "no expert's tensors are laid out for it");
+    }
+    return on;
+}
+/* A qualifying replica that holds `shard`, by the routing's hash over those replicas' shares; -1 = none. */
+static int v41_raw_other(int layer, int eid, int shard) {
+    const uint32_t h = (uint32_t)(layer * g_mir_epl + eid) * 2654435761u;
+    int total = 0, pick = -1;
+    for (int r = 0; r < g_mir_nrep; r++) if (g_raw.ok[r][shard]) total += g_mir_cut[r] - (r ? g_mir_cut[r - 1] : 0);
+    int hv = total > 0 ? (int)((h >> 8) % (uint32_t)total) : 0;
+    for (int r = 0; pick < 0 && r < g_mir_nrep; r++) {
+        const int share = g_raw.ok[r][shard] ? g_mir_cut[r] - (r ? g_mir_cut[r - 1] : 0) : 0;
+        if (hv < share) pick = r;
+        hv -= share;
+    }
+    return pick;
+}
+/* VktConfig.raw_plan: the expert's reads, each from a replica that qualifies. The per-drive counts take them
+ * here: a plan the tier accepts is read. */
+static int v41_raw_plan(void *ctx, int layer, int eid, VktRawPlan *p) {
+    Model *m = ctx;
+    const st_tensor *t[V41_EXPERT_TENSORS];
+    const int want = expert_route(layer, eid);
+    int rep[VKT_RAW_READS];
+    int ok = layer >= 0 && layer < m->c.n_layers && v41_raw_layout(m, layer, eid, p, t);
+    for (int i = 0; ok && i < p->nread; i++) {
+        VktRawRead *r = &p->read[i];
+        const int shard = st_fidx(&m->S, r->fd);
+        rep[i] = g_raw.ok[want][shard] ? want : v41_raw_other(layer, eid, shard);
+        ok = rep[i] >= 0;
+        if (ok) { r->fd = st_direct_fd_rep(&m->S, m->S.fds[shard], rep[i]); r->drive = g_raw.drive[rep[i]]; }
+    }
+    for (int i = 0; ok && i < p->nread; i++) {
+        __atomic_fetch_add(&g_mir_bytes[rep[i]], p->read[i].need, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_mir_nread[rep[i]], 1, __ATOMIC_RELAXED);
+    }
+    return ok;
+}
+#endif
 static void vk_tier_start(Model *m, const char *snap, int cap) {
     Cfg *c = &m->c;
     if (!v41_tier_dev() || c->n_routed < 1 || !XT(wanted)()) return;
@@ -8040,6 +8240,9 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .ram_later = v41_state_later(m),
                     .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
+#ifdef V41_RAW
+    if (!xt_cuda() && !m->gx && v41_raw_start(m)) { vc.raw_slot = g_raw.slot; vc.raw_plan = v41_raw_plan; }
+#endif
     rt_init("deepseek_v41", c->n_layers, c->n_routed);
     rt_drop_row(c->n_layers);   /* no MTP row: the history is the backbone's */
     const char *up = getenv("COLI_USAGE");

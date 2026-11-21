@@ -1967,6 +1967,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
     unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
+    VktRawStats rs0;
+    vkt_raw_stats(&rs0);
     if (lw) {
         V41Seg sg = {&f, rows, cand_out, list_out, list_w, all, need, pc, pw, cs_, er, outs, pres, wl};
         int r = v41c_lw(m, ch, h, pre_mix, n, start, &sg);
@@ -2129,12 +2131,21 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         /* the experts this forward fetched: read from the files into the expert cache (the
          * expert I/O line's count), and the tier's uploads of streamed ones */
         unsigned long long eb = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED) - eb0, sb = vkt_stream_bytes() - sb0;
+        VktRawStats rs;
+        vkt_raw_stats(&rs);
         fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d%s: %llu submissions "
                         "(%llu cut by COLI_VK_CHAIN_SLICE=%lld), the longest %.1f ms on the device; the tier's longest "
-                        "batch %.1f ms; %.2f s%s; experts fetched %.1f MB (%.2f MB a row), streamed to the device %.1f MB\n",
+                        "batch %.1f ms; %.2f s%s; experts fetched %.1f MB (%.2f MB a row), streamed to the device %.1f MB",
                 nmc, n, start, E - 1, rows, lw ? ", layer by layer" : "", st1.frames - st0.frames,
                 st1.slices - st0.slices, v41c_slice(), vkc_frame_peak(1), vkt_peak_ms(1), now_s() - fwd0,
                 head_kept ? "; the head's copy kept beside it" : "", eb / 1e6, eb / 1e6 / n, sb / 1e6);
+        /* COLI_VK_VRAMIO: the streamed experts no fetch counted, read from the drives into the device's memory */
+        if (rs.experts > rs0.experts || rs.fallbacks > rs0.fallbacks)
+            fprintf(stderr, ", vramio %.1f MB in %llu experts at %.2f GB/s (%llu more through RAM)",
+                    (rs.bytes - rs0.bytes) / 1e6, rs.experts - rs0.experts,
+                    rs.ms > rs0.ms ? (double)(rs.bytes - rs0.bytes) / (rs.ms - rs0.ms) / 1e6 : 0.0,
+                    rs.fallbacks - rs0.fallbacks);
+        fprintf(stderr, "\n");
         v41c_mem_report(ch, m, E);
     } else if (!prompt) {   /* a decode step (or a verify): toward its turn's line */
         if (f.merge) vkc_finish();   /* its frames were waited for by their marks: their spans read now */

@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `COLI_VK_VRAMIO=1` (off by default; Linux, an AMD card, the
+  user's `vramio` kernel module loaded) reads a prompt's streamed experts from
+  their drive into the device's memory with direct I/O, peer to peer, instead
+  of into the RAM expert cache and from there, converted, into the tier's
+  staging slots. The slots are made in one allocation the driver exports as a
+  dma-buf (`coli_vk_raw_*`) and hold an expert as its file does: the FP4 rows
+  are the device's rows byte for byte, bound at the offset the file gives
+  them, and the ue8m0 scales are expanded to f32 on the device
+  (`shaders/e8m0_expand.comp`, bits in and bits out) ahead of the first batch
+  that reads a slot. The engine names the reads at start-up from the
+  safetensors index alone: an expert's tensors in file order, joined where
+  their block-aligned ranges touch (the released checkpoint: two reads an
+  expert, 1.1 MB of scales and 17.7 MB of rows), from the replica the routing
+  picks when its file system qualifies (ext4, or btrfs files without
+  copy-on-write), else from another that does, else through RAM as before. A
+  reader thread a drive. The tier's line counts the experts and MB read so,
+  their GB/s and the fallbacks by cause; a prompt's chain line its share.
+  Without `/dev/vramio`, or when the driver or the module refuses the slots'
+  memory, a line says so and the slots are the ordinary ones. Logits bit for
+  bit with the switch off (`tests/test_vk_raw.c`: the tier on synthetic
+  experts, also at the released size, with the module's reads and with
+  `COLI_VK_VRAMIO=copy`, the same slots filled by a copy;
+  `tests/dsv41_vramio.sh`: the tiny model chunk by chunk, layer by layer and
+  from a mirror; RADV on a Radeon RX 6900 XT). Twelve experts of the released
+  size from one ext4 NVMe drive: 6.3 GB/s into the device's memory. Not
+  measured on the model yet.
 - deepseek_v41: the switches below measured one at a time on V4.1 Flash
   (Radeon RX 6900 XT, temperature 0). `V41_IDLE_REPLY=1`: a follow-up's first
   token after 3 to 4 s instead of 12 to 14. `V41_FP4_KERNEL=1`: a follow-up
