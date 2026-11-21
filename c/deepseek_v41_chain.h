@@ -1189,6 +1189,21 @@ typedef struct {
     size_t *praw;         /* per layer: where a speculative step's raw compressor rows go in ch->pull */
 } V41Fwd;
 
+/* COLI_VK_MQATTN=1: a prompt chunk's sparse attention (8 rows or more, not a verify's) on
+ * chain_mqattn.comp (vkc_mqa_attn) instead of chain_dsattn.comp. chain_dsattn spends one
+ * multiply-add per float a lane reads from shared memory (2.4 TFLOPS on an RX 6900 XT);
+ * the tiled form took Hy4-flash's prompt attention from 17.9 to 6.5 s at 10.6k tokens. Off
+ * unless set: not measured on this engine yet, and its sums run in another order, so a
+ * prompt's low bits differ from chain_dsattn's (the same model). Steps below 8 rows keep
+ * chain_dsattn: a decode step's 64 heads would fill 2 workgroups instead of 32, and its bits
+ * stay as they are. The split KV mirror keeps chain_dsattn too (its block slots and staged
+ * cold rows are that shader's mode 1). */
+static int v41c_mqattn_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_MQATTN"); on = e && *e == '1'; }
+    return on;
+}
+
 /* attention_run for nr rows on the device: the projections, the window ring, the
  * compressor, the indexer, the sparse attention and the output projection, into ch->br */
 static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
@@ -1294,7 +1309,12 @@ static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
                      ch->Wd, 0, 0, qrow, (int)ch->o_sink[i], 0, 0, qrow, (pb + nr) / r, a.scale, m->L[own].ckv};
         /* the blocks pinned since the chunk began, and the table, before this read */
         ok = vkc_kv_push(&ch->ks, li, &pt, 1, ch->ks.t[li].valid) && vkc_kv_ds(&d);
-    } else ok = vkc_dsv4_attn(ch->q, ch->win[i], r > 0 ? ch->ckv[c->index_owner[i]] : NULL, ch->list, ch->prm, ch->heads, &a);
+    } else {
+        VkcBuf *cmp = r > 0 ? ch->ckv[c->index_owner[i]] : NULL;
+        ok = (v41c_mqattn_on() && nr >= 8 && !f->spec &&
+              vkc_mqa_attn(ch->q, ch->win[i], cmp, ch->list, ch->prm, ch->heads, &a)) ||
+             vkc_dsv4_attn(ch->q, ch->win[i], cmp, ch->list, ch->prm, ch->heads, &a);
+    }
     return ok &&
            v41c_rope(ch, m, ch->heads, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 1) &&
            vkc_mla_hgemm(v41c_w8h(&l->wo_a), ch->heads, ch->grp, NULL, &g) &&
@@ -2031,9 +2051,10 @@ static void v41c_report(void) {
                         "%llu frames cut by COLI_VK_CHAIN_SLICE, the longest frame %.1f ms; "
                         "%llu coalesced attentions (chain_dsattn), %llu tiled wo_a (chain_hgemm), "
                         "%llu indexer scores spread over the keys (chain_dsv4 mode 10), %llu fp8 GEMVs (chain_gemv, "
-                        "chain_hgemv mode 2)\n",
+                        "chain_hgemv mode 2), %llu tiled prompt attentions (chain_mqattn)\n",
                 v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs);
+                st.dev_bytes / 1048576.0, st.slices, st.frame_max_ms, st.ds_attn, st.hgemms, st.ds_score, st.fp8_gemvs,
+                st.mq_attn);
         if (!d && (g_v41c_heads || g_v41c_head_parks))
             fprintf(stderr, "[VK] %s chain: the head on the device for %llu forwards (%llu uploads; given up %llu times "
                             "for a prompt's scratch; %llu copies outside VRAM made again)\n", v41c_name(ch), g_v41c_heads,

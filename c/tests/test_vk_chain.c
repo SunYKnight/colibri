@@ -2169,6 +2169,90 @@ static void test_ds_attn_tiled(int S, int H, int hd, int nwin, int ncmp, int cnt
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(upr);
 }
 
+/* vkc_mqa_attn (chain_mqattn.comp): V4.1 Flash's prompt attention against the scalar kernel
+ * and chain_dsattn's result: window rows, compressed rows and -1 among the entries, rows of
+ * no entry (exactly 0), rows with the window's entries alone (an early position: the tiles
+ * after hold nothing) and rows with an empty tile between two others; the entries past cnt
+ * are live rows the kernel must not read and the floats between two output rows stay. One-row
+ * frames give the same bits, and so does the list with a tile of -1 put in at entry 128. */
+static void test_mqa_attn(int S, int H, int hd, int nwin, int ncmp, int cnt) {
+    int qrow = H * hd + 4, lrow = cnt + 3, grow = cnt + 131, orow = H * hd + 8;
+    size_t no = (size_t)S * orow + 8;
+    float *q = fvec((size_t)S * qrow, 1.f), *win = fvec((size_t)(nwin * hd + 8), 1.f);
+    float *cmp = fvec((size_t)(ncmp * hd + 12), 1.f);
+    float *sink = fvec((size_t)H + 2, 2.f), *ref = malloc(no * 4), *pre = malloc(no * 4), *sc = malloc((size_t)cnt * 4);
+    int *list = malloc((size_t)S * lrow * 4), *gap = malloc((size_t)S * grow * 4);
+    float *kvall = malloc((size_t)(nwin + ncmp) * hd * 4);
+    memcpy(kvall, win + 8, (size_t)nwin * hd * 4); memcpy(kvall + (size_t)nwin * hd, cmp + 12, (size_t)ncmp * hd * 4);
+    for (size_t i = 0; i < no; i++) ref[i] = pre[i] = 7.f;
+    float scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++) {
+        int *row = list + s * lrow, *gr = gap + s * grow, kind = s % 7;
+        for (int j = 0; j < lrow; j++) {
+            int r = (int)(rnd() % 5);
+            int e = r == 0 ? -1 : r < 3 ? (int)(rnd() % (unsigned)nwin) : nwin + (int)(rnd() % (unsigned)ncmp);
+            int in = j >= 1 && j <= cnt, k = j - 1;
+            row[j] = in && (kind == 3 || (kind == 5 && k >= 100) || (kind == 1 && k >= 128 && k < 256)) ? -1 : e;
+        }
+        int head = cnt < 128 ? cnt : 128;
+        memcpy(gr, row, (size_t)(1 + head) * 4);
+        for (int j = 0; j < 128; j++) gr[1 + head + j] = -1;
+        memcpy(gr + 1 + head + 128, row + 1 + head, (size_t)(lrow - 1 - head) * 4);
+        for (int h = 0; h < H; h++)
+            coli_sparse_attend_scalar(ref + 8 + (size_t)s * orow + h * hd, q + 4 + (size_t)s * qrow + h * hd, kvall,
+                                      row + 1, cnt, hd, sink[1 + h], scale, sc);
+    }
+    VkcBuf *qb = up(q, (size_t)S * qrow), *wb = up(win, (size_t)nwin * hd + 8), *cb = up(cmp, (size_t)ncmp * hd + 12);
+    VkcBuf *sb = up(sink, (size_t)H + 2), *ob = up(pre, no), *lb = vkc_buf((size_t)S * lrow * 4, VKC_DEV);
+    VkcBuf *gb = vkc_buf((size_t)S * grow * 4, VKC_DEV);
+    vkc_begin(); vkc_write(lb, 0, list, (size_t)S * lrow * 4); vkc_write(gb, 0, gap, (size_t)S * grow * 4);
+    vkc_submit(1);
+    VkcDsAttn p = {S, H, hd, cnt, 1, lrow, nwin, 8, 12, 4, qrow, 8, orow, 1, 0, scale};
+    VkcStats s0, s1; vkc_stats(&s0);
+    int ok = vkc_begin() && vkc_mqa_attn(qb, wb, cb, lb, sb, ob, &p);
+    ok = vkc_submit(1) && ok;
+    vkc_stats(&s1);
+    if (!ok && s1.mq_attn == s0.mq_attn) {   /* a device without the shader or its subgroups: the op declines */
+        printf("  mqa attn S %d H %d hd %d cnt %d: no chain_mqattn on this device\n", S, H, hd, cnt);
+    } else {
+        float *got = down(ob, 0, no);
+        unsigned long long coal;
+        float *ds = ds_attn_run(qb, wb, cb, lb, sb, ob, &p, no, &coal);
+        double e = 0, ed = 0;
+        int z = 1, kept = 1;
+        for (int s = 0; s < S; s++) {
+            const float *g = got + 8 + (size_t)s * orow;
+            double x = relerr(g, ref + 8 + (size_t)s * orow, (size_t)H * hd, 1e-3); if (x > e) e = x;
+            x = relerr(g, ds + 8 + (size_t)s * orow, (size_t)H * hd, 1e-3); if (x > ed) ed = x;
+            for (int i = 0; i < 8; i++) kept &= g[i - 8] == 7.f && g[H * hd + i] == 7.f;
+            if (s % 7 == 3) for (int i = 0; i < H * hd; i++) z &= g[i] == 0.f;
+        }
+        CHECK(ok && e < 2e-5 && !bad(got, no), "mqa attn S %d H %d hd %d cnt %d: rel err %.2e", S, H, hd, cnt, e);
+        CHECK(ed < 2e-5, "mqa attn S %d H %d hd %d cnt %d: rel err %.2e against vkc_dsv4_attn", S, H, hd, cnt, ed);
+        CHECK(z && kept, "mqa attn S %d: a row with no entry is not zero (%d) or floats between the rows were written "
+              "(%d)", S, !z, !kept);
+        long long was = vkc_slice(1);
+        vkc_stats(&s0);
+        ok = vkc_begin() && vkc_write(ob, 0, pre, no * 4) && vkc_mqa_attn(qb, wb, cb, lb, sb, ob, &p) && vkc_submit(1);
+        vkc_stats(&s1);
+        vkc_slice(was);
+        float *cut = down(ob, 0, no);
+        CHECK(ok && !memcmp(cut, got, no * 4) && s1.mq_attn - s0.mq_attn == (unsigned long long)S,
+              "mqa attn S %d: one-row frames changed the bits (%llu dispatches)", S, s1.mq_attn - s0.mq_attn);
+        VkcDsAttn pg = p;
+        pg.cnt = cnt + 128; pg.l_row = grow;
+        ok = vkc_begin() && vkc_write(ob, 0, pre, no * 4) && vkc_mqa_attn(qb, wb, cb, gb, sb, ob, &pg) && vkc_submit(1);
+        float *gg = down(ob, 0, no);
+        CHECK(ok && !memcmp(gg, got, no * 4), "mqa attn S %d cnt %d: an empty tile in the list changed the bits", S,
+              cnt);
+        printf("  mqa attn S %d H %d hd %d cnt %d: rel err %.2e against the scalar kernel, %.2e against %s\n", S, H, hd,
+               cnt, e, ed, coal ? "chain_dsattn's" : "chain_dsv4's");
+        free(got); free(cut); free(gg); free(ds);
+    }
+    vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb); vkc_free(gb);
+    free(q); free(win); free(cmp); free(sink); free(ref); free(pre); free(sc); free(list); free(gap); free(kvall);
+}
+
 /* deepseek_v41.c's rope_apply: interleaved pairs, forward and inverse, segments at a stride */
 static void test_ds_rope(int flags) {
     int rows = 3, per = 4, seg = 40, rd = 16, xrow = per * seg + 2, csrow = rd + 1;
@@ -3719,6 +3803,48 @@ static void bench_mla(void) {
     free(qa); free(qr); free(lat); free(rope);
 }
 
+/* COLI_VK_CHAIN_BENCH=mqa: V4.1 Flash's prompt attention for a chunk of 256 rows (64 heads of
+ * 512), a sliding layer's (the window's 128 ring rows) and a compressed layer's (the window
+ * and 512 picks among 4096 rows), chain_dsattn (vkc_dsv4_attn) against chain_mqattn
+ * (vkc_mqa_attn) */
+static void bench_mqa(void) {
+    const int S = 256, H = 64, hd = 512, W = 128, Wd = W + S, T = 4096, L = 4;
+    float *q = fvec((size_t)S * H * hd, 1.f), *win = fvec((size_t)Wd * hd, 1.f), *cmp = fvec((size_t)T * hd, 1.f);
+    float *sink = fvec((size_t)H, 2.f);
+    VkcBuf *qb = up(q, (size_t)S * H * hd), *wb = up(win, (size_t)Wd * hd), *cb = up(cmp, (size_t)T * hd);
+    VkcBuf *sb = up(sink, (size_t)H);
+    VkcBuf *ob = vkc_buf((size_t)S * H * hd * 4, VKC_DEV);
+    for (int k = 0; k < 2; k++) {
+        int cnt = k ? W + 512 : W;
+        int *list = malloc((size_t)S * cnt * 4);
+        for (int s = 0; s < S; s++)
+            for (int j = 0; j < cnt; j++)
+                list[s * cnt + j] = j < W ? (5000 + s - j) % Wd : Wd + (int)(rnd() % (unsigned)T);
+        VkcBuf *lb = vkc_buf((size_t)S * cnt * 4, VKC_DEV);
+        vkc_begin(); vkc_write(lb, 0, list, (size_t)S * cnt * 4); vkc_submit(1);
+        double flop = 4.0 * S * H * cnt * hd;
+        for (int w = 0; w < 2; w++) {
+            double best = 1e9; int ok = 1;
+            for (int r = 0; r < 4 && ok; r++) {
+                ok = vkc_begin();
+                for (int l = 0; l < L && ok; l++) {
+                    VkcDsAttn a = {S, H, hd, cnt, 0, cnt, Wd, 0, 0, 0, H * hd, 0, H * hd, 0, 0, 0.04f};
+                    ok = w ? vkc_mqa_attn(qb, wb, cb, lb, sb, ob, &a) : vkc_dsv4_attn(qb, wb, cb, lb, sb, ob, &a);
+                }
+                double t0 = bnow(); ok = vkc_submit(1) && ok; double dt = bnow() - t0;
+                if (r && dt < best) best = dt;
+            }
+            const char *layer = k ? "compressed" : "sliding", *kernel = w ? "chain_mqattn" : "chain_dsattn";
+            if (ok) printf("bench mqa %s cnt %d, %d rows x %d heads of %d: %s %.0f us a layer, %.2f TFLOPS\n", layer, cnt,
+                           S, H, hd, kernel, best * 1e6 / L, flop * L / best * 1e-12);
+            else printf("bench mqa %s cnt %d: %s declined\n", layer, cnt, kernel);
+        }
+        vkc_free(lb); free(list);
+    }
+    vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob);
+    free(q); free(win); free(cmp); free(sink);
+}
+
 /* COLI_VK_CHAIN_BENCH=dsa: a DSA indexer's selection (vkc_dsa_select: GLM-5.2's) for a decode
  * row: IH index heads (COLI_VK_BENCH_VH, 32) of ID 128 over T positions (COLI_VK_BENCH_ROWS,
  * 8000), top 2048 */
@@ -4495,6 +4621,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dn")) bench_dn();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsa")) bench_dsa();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "mla")) bench_mla();
+        else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "mqa")) bench_mqa();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "rows")) bench_rows();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "kda")) bench_kda();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "route")) bench_route();
@@ -4923,6 +5050,15 @@ int main(int argc, char **argv) {
         test_ds_attn_tiled(9, 4, 64, 8, 30, 33);         /* from 8 rows: the default is 8 heads' (4 here) */
         test_ds_attn_tiled(1, 64, 512, 128, 600, 640);   /* V4.1 Flash's decode step: 2 heads a workgroup (64 KiB) */
         test_ds_attn_tiled(1, 64, 256, 128, 600, 640);   /* 2 heads where 32 KiB of shared memory holds the tile */
+        {   /* V4.1 Flash's prompt attention (chain_mqattn): a compressed layer's window and 512 picks, a sliding
+             * layer's one tile, shorter heads with a partial last tile and a partial only tile; the random stream
+             * kept for the tests after these */
+            unsigned was = rng;
+            test_mqa_attn(40, 64, 512, 168, 700, 640); test_mqa_attn(9, 64, 512, 137, 5, 128);
+            test_mqa_attn(8, 32, 128, 50, 90, 300); test_mqa_attn(6, 32, 256, 20, 30, 40);
+            test_mqa_attn(15, 64, 384, 30, 300, 1500);   /* three of a lane's four value quads, 12 tiles */
+            rng = was;
+        }
         /* the candidates when every block above -inf is kept (row 0 here; row 4 still picks); V4.1 Flash's indexer
          * at decode; a long row past its candidate blocks' list (many ranges, many passes) */
         test_ds_index(5, 40, 1, 4, 32, 8, 1, 43, 0); test_ds_index(1, 600, 1, 32, 128, 64, 8, 2048, 0);
