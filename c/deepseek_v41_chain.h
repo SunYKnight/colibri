@@ -1601,8 +1601,17 @@ typedef struct {
  * to the host after each chunk's frame and going up again before the chunk's next one: 250 KB a row and a
  * layer over PCIe, 41 GB for a cold 4k prompt, whose uploads each made a staging buffer of the chunk's size.
  * A chunk's frame copies its rows in and out on the device; the frame's ops and their order are the same, so
- * the same bits. Taken when the driver's budget holds both beside the tier's slots still to make and
- * v41c_spare (a 16384-row forward: 1.7 GiB); else, and for the chain's first layer, the host's rows as before. */
+ * the same bits. Taken when the two buffers are at most half of what the driver's budget has free beside the
+ * tier's slots still to make and v41c_spare, as a chunk's scratch takes half of the free memory at most (a
+ * 16384-row forward's 1.6 GiB never is on a 16 GiB card beside a 2 GiB tier: with only the spare left, a 120k
+ * prompt's forwards took them and the machine ended 1.5 GiB of host RAM lower than without the switch); else,
+ * and for the chain's first layer, the host's rows as before. One line a forward says which.
+ * The two buffers are allocations of their own (vkc_buf_addr), not the chain's pool: a pool block made for
+ * one of them is its size and an alignment more, the best fit put the next tiny buffer into that rest, and
+ * the block then stayed with the driver after the forward (a 120k prompt lost 1.5 GiB so at its third forward:
+ * chunks of 1 row from there, and no room for decode's tier growth). Freed whole when the forward ends, so
+ * the next forward plans its chunks, and decode its tier, on the memory they have without the switch. Every
+ * row is written by a frame before one reads it, so they need no zeroing. */
 static int v41c_keep_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("V41_CHAIN_LW_KEEP"); on = e && atoi(e) > 0; }
@@ -1610,10 +1619,17 @@ static int v41c_keep_on(void) {
 }
 static int v41c_keep(V41Chain *ch, size_t rows, size_t HD, size_t D) {
     double used = 0, bud = 0;
-    const double need = (double)rows * (double)(HD + D) * sizeof(float);
-    int ok = v41c_keep_on() && coli_vk_mem_budget(&used, &bud) &&
-             (bud - used) * 1e9 - need >= (double)v41c_spare() + (double)vkt_stream_room();
-    ok = ok && v41c_res(&ch->xall, rows * HD, VKC_DEV) && v41c_res(&ch->dsall, rows * D, VKC_DEV);
+    const double need = (double)rows * (double)(HD + D) * sizeof(float), G = 1073741824.0;
+    int ok = v41c_keep_on() && coli_vk_mem_budget(&used, &bud);
+    if (ok) {
+        const double room = (bud - used) * 1e9 - (double)v41c_spare() - (double)vkt_stream_room();
+        uint64_t at = 0;
+        ok = room >= 2 * need && (ch->xall = vkc_buf_addr(rows * HD * sizeof(float), &at)) != NULL &&
+             (ch->dsall = vkc_buf_addr(rows * D * sizeof(float), &at)) != NULL;
+        fprintf(stderr, "[VK] %s chain: V41_CHAIN_LW_KEEP: the streams of %zu rows (%.2f GiB) %s; %.2f GiB free on "
+                        "the device beside the spare and the tier's slots, half of it at most\n", v41c_name(ch), rows,
+                need / G, ok ? "stay on the device between layers" : "go through the host as without it", room / G);
+    }
     if (!ok) { vkc_free(ch->xall); vkc_free(ch->dsall); ch->xall = ch->dsall = NULL; }
     return ok;
 }

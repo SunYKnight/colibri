@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_CHAIN_LW_KEEP=1` no longer keeps device memory past a
+  forward, and takes less of it. Its two buffers came from the dense chain's
+  pool, where a block made for one of them is its size and an alignment
+  more; the best fit put the next tiny buffers into that rest, so the blocks
+  (1.5 GiB for a 16384-row forward) stayed with the driver after the forward.
+  A 119,942-token prompt planned chunks of 1 row from its third forward on
+  (2461 s against 814 s without the switches) and decode's tier found no room
+  to grow (64 residents, not 168). They are allocations of their own now
+  (`vkc_buf_addr`), freed whole when the forward ends; a device without
+  buffer addresses keeps the host's rows. And they are taken only when they
+  are at most half of what the driver's budget has free beside the tier's
+  slots and the chain's spare (a line a forward says which): with only the
+  spare left, the 120k prompt's later forwards took them and the machine
+  ended 1.5 GiB of host RAM lower than without the switch (1.5 GiB available
+  in the third turn, 3.0 without). A 4029-token prompt still takes them (34.7
+  s as before), a 16384-row forward on this card never. V4.1 Flash on a
+  Radeon RX 6900 XT with the four prompt switches, forwards of 16384 rows,
+  the tiny model's logits bit for bit: a cold 49,942-token prompt in 251.1 s
+  (198.9 tok/s); 119,942 tokens in 651.6 s (184.1 tok/s) against 807.9 s
+  without the switches the same day, chunks of 1513 to 2048 rows (1243 to
+  2048), KV mirrors whole, 168 residents in decode, 4.3 GiB of host RAM
+  available at the least (3.0), the three notes answered.
 - deepseek_v41: the four prompt switches below together
   (`V41_ENGRAM_BATCH=1 V41_MOE_SUM_PAR=1 V41_STREAM_AHEAD=1
   V41_CHAIN_LW_KEEP=1`, beside the kept speed switches) on V4.1 Flash, Radeon
