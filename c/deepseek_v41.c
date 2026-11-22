@@ -4095,6 +4095,10 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    if (rd) {   /* the second batch beside the shared expert when its reads are whole already */
+        vkt_rd_cpu_done();
+        if (vkt_rd_poll()) vkt_rd_issue(taken, 0);
+    }
     { double ps = prof_t(rows); if (with_shared) shared_ffn_down(m, l, xc, rows, shared); prof_add(P_SHARED, ps); }
     if (rd) {
         int keep[MOE_TOPK_MAX], nkeep = 0, back = 0;

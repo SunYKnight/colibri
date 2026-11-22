@@ -2921,8 +2921,10 @@ static int rd_split(int nc, int nfly, double n_cpu, double held, double lead, in
             const int fresh = q > nfly ? q - nfly : 0;
             double rd = (fresh ? e.start + (double)((fresh + e.par - 1) / e.par) * e.te : e.fly) - e.now - lead;
             const double cpu = RD.c_ms * (n_cpu > q ? n_cpu - q : 0);
+            /* whole before the route (a guess with lead to spare): the first batch's, no second one for them */
+            const double b = lead > 0 && rd <= 0 && !batch ? 0 : RD.b_ms;
             if (rd < held) rd = held;
-            const double cost = (cpu > rd ? cpu : rd) + RD.b_ms;
+            const double cost = (cpu > rd ? cpu : rd) + b;
             if (cost < best - 0.02) { best = cost; k = q; }
         }
     }
@@ -3045,7 +3047,7 @@ static int rd_submit(uint8_t *taken, double t0, int last) {
     }
     const double t2 = vkt_now_ms();
     RD.t_sub = t2 - t1;
-    if (!last) RD.t_in_issue = t2 - t0;
+    if (!last && !RD.t_cpu_end) RD.t_in_issue = t2 - t0;
     return RD.inflight ? nb : 0;
 }
 
@@ -3137,6 +3139,7 @@ int vkt_rd_poll(void) {
     }
     return !left;
 }
+void vkt_rd_cpu_done(void) { if (RD.step && !RD.t_cpu_end) RD.t_cpu_end = vkt_now_ms(); }
 int vkt_rd_issue(uint8_t *taken, int last) {
     const double t0 = vkt_now_ms();
     int sent = 0;
@@ -3207,6 +3210,7 @@ int vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const f
     return 0;
 }
 int vkt_rd_poll(void) { return 1; }
+void vkt_rd_cpu_done(void) {}
 int vkt_rd_issue(uint8_t *taken, int last) { (void)taken; (void)last; return 0; }
 void vkt_rd_stats(VktRdStats *out) { memset(out, 0, sizeof *out); }
 #endif

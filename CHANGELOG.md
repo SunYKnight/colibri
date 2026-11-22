@@ -5,6 +5,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `COLI_VK_VRAMIO_DECODE=1` (off by default, beside
+  `COLI_VK_VRAMIO`) takes decode's cold experts from the drives into the
+  device's memory. The raw streaming slots stay through decode; a one-row
+  step's routed experts that neither the device nor the RAM cache holds are
+  read into them by the raw slots' reader threads and computed in a second
+  batch of the step, so the CPU waits for no read into RAM; an expert still in
+  a slot joins the residents' batch. The lookahead's guess starts the reads
+  before the attention (`COLI_VK_VRAMIO_GUESS`), an expert's large read is cut
+  over every replica that qualifies (`COLI_VK_VRAMIO_STRIPE`: three drives
+  deliver one 18.8 MB expert together), the RAM cache still gets its copy
+  behind the step (`COLI_VK_VRAMIO_KEEP`), and of the experts RAM holds as many
+  go the same way as the measured times say end the step sooner
+  (`COLI_VK_VRAMIO_SPLIT=auto`; `0`: misses only). The rows are the device's
+  for the same expert as a resident: `tests/dsv41_vramio_decode.sh`, the tiny
+  model's logits bit for bit against a run with every expert resident, by
+  each route, also under ASan and UBSan. The turn's `[VK] tier` line counts a
+  token's experts by route and the ms it waited for reads. Not measured on
+  the model yet.
 - deepseek_v41: `COLI_VK_VRAMIO=1` (off by default; Linux, an AMD card, the
   user's `vramio` kernel module loaded) reads a prompt's streamed experts from
   their drive into the device's memory with direct I/O, peer to peer, instead

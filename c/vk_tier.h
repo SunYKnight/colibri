@@ -374,11 +374,13 @@ void vkt_raw_stats(VktRawStats *out);
  *   vkt_rd_take   of the draws want[] the issue left: taken[i] = 1 for those whose experts go to raw slots.
  *                 Their reads start; the CPU computes the others. Returns how many; x and w as vkt_issue_w's,
  *                 read until the join.
+ *   vkt_rd_cpu_done the CPU's routed experts are computed: its ms an expert is measured to here (else to the
+ *                 last vkt_rd_issue).
  *   vkt_rd_poll   1 when every read of the step has landed (or it has none).
- *   vkt_rd_issue  the second batch: waits for the reads, then submits. Between two pieces of the CPU's share
- *                 once vkt_rd_poll says 1 (last 0), and after the share in any case (last 1: also when
- *                 vkt_rd_take took nothing, the CPU's time is measured from it). taken[i] goes back to 0 for
- *                 a draw whose read failed: the CPU computes it. Returns the draws submitted by this call.
+ *   vkt_rd_issue  the second batch: waits for the reads, then submits. While the CPU still has work of the step
+ *                 once vkt_rd_poll says 1 (last 0), and after it in any case (last 1: also when vkt_rd_take
+ *                 took nothing, the CPU's time is measured from it). taken[i] goes back to 0 for a draw whose
+ *                 read failed: the CPU computes it. Returns the draws submitted by this call.
  *   vkt_join      both batches' rows; 0 = the CPU recomputes every draw vkt_issue and vkt_rd_take took.
  * Each returns 0 and takes nothing when the switch is off or the slots are not raw. */
 int  vkt_rd_on(void);
@@ -386,6 +388,7 @@ void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took);
 int  vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
                  uint8_t *taken);
 int  vkt_rd_poll(void);
+void vkt_rd_cpu_done(void);
 int  vkt_rd_issue(uint8_t *taken, int last);
 void vkt_rd_stats(VktRdStats *out);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
@@ -524,6 +527,7 @@ static inline int  vkt_rd_on(void){return 0;}
 static inline void vkt_rd_guess(int l,const int *e,int n,uint8_t *t){(void)l;(void)e;(void)n;(void)t;}
 static inline int  vkt_rd_take(int l,const float *x,int S,int K,const int *i,const float *w,const uint8_t *a,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)a;(void)t;return 0;}
 static inline int  vkt_rd_poll(void){return 1;}
+static inline void vkt_rd_cpu_done(void){}
 static inline int  vkt_rd_issue(uint8_t *t,int l){(void)t;(void)l;return 0;}
 static inline void vkt_rd_stats(VktRdStats *o){*o=(VktRdStats){0};}
 static inline int  vkt_devices(void){return 0;}
