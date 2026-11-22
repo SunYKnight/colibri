@@ -211,6 +211,8 @@ typedef struct {
     unsigned long long r_res, r_slot, r_miss, r_split, r_ram, r_disk;
     unsigned long long b_miss, b_split, b_guess;
     unsigned long long g_issued, g_used, failed;
+    unsigned long long cancelled;        /* reads ahead dropped at the route, their expert not routed */
+    unsigned long long issued, depth_sum; /* experts' reads queued; the experts' reads out at each, summed */
     double wait_ms, batch_ms, read_ms;
     unsigned long long reads;
     double cpu_ms_expert;
@@ -245,6 +247,10 @@ typedef struct {
      * CPU also holds in RAM go back to the CPU (never ones it would read from disk),
      * and return to the device when it finishes early. Called on the engine thread. */
     int (*in_ram)(void *ctx, int layer, int eid);
+    /* Optional, with in_ram and decode's raw slots: 1 = the engine's RAM cache reads this expert itself now
+     * (it would keep it), so the tier reads it into no raw slot: a guess is the engine's to read ahead, a
+     * routed miss the CPU's after its read into RAM. Called on the engine thread. */
+    int (*ram_takes)(void *ctx, int layer, int eid);
     void *ram_ctx;
     /* Optional: at most this many experts resident whatever the budget holds (0 = no
      * cap); for an engine whose users already size its device tier in experts. */
@@ -391,7 +397,8 @@ void vkt_step_times(VktStepTimes *out);
  * one-row step the routed experts the device does not hold are read from the drives into raw slots and
  * computed there in a second batch, instead of on the CPU. The engine thread, in this order a layer:
  *   vkt_rd_guess  optional, before the layer's attention: the experts a lookahead names. took[j] = 1 where
- *                 the tier reads (or holds) eids[j] in a raw slot, so the engine reads it into RAM no more.
+ *                 the tier reads (or holds) eids[j] in a raw slot, so the engine reads it into RAM no more;
+ *                 not one VktConfig.ram_takes says the RAM cache reads.
  *   vkt_issue     as ever; experts a raw slot already holds join its batch.
  *   vkt_rd_take   of the draws want[] the issue left: taken[i] = 1 for those whose experts go to raw slots.
  *                 Their reads start; the CPU computes the others. Returns how many; x and w as vkt_issue_w's,
@@ -406,6 +413,9 @@ void vkt_step_times(VktStepTimes *out);
  *   vkt_join      both batches' rows; 0 = the CPU recomputes every draw vkt_issue and vkt_rd_take took.
  * Each returns 0 and takes nothing when the switch is off or the slots are not raw. */
 int  vkt_rd_on(void);
+/* 1 while a read into a raw slot for decode is queued or being made (any thread): the engine's own reads that
+ * nothing waits for stay off the drives meanwhile. */
+int  vkt_rd_busy(void);
 void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took);
 int  vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
                  uint8_t *taken);
@@ -549,6 +559,7 @@ static inline unsigned long long vkt_stream_bytes(void){return 0;}
 static inline void vkt_raw_stats(VktRawStats *o){o->experts=o->bytes=o->fallbacks=0;o->ms=0;}
 static inline void vkt_step_times(VktStepTimes *o){*o=(VktStepTimes){0,0,0,0,0,0,0,0};}
 static inline int  vkt_rd_on(void){return 0;}
+static inline int  vkt_rd_busy(void){return 0;}
 static inline void vkt_rd_guess(int l,const int *e,int n,uint8_t *t){(void)l;(void)e;(void)n;(void)t;}
 static inline int  vkt_rd_take(int l,const float *x,int S,int K,const int *i,const float *w,const uint8_t *a,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)a;(void)t;return 0;}
 static inline int  vkt_rd_poll(void){return 1;}

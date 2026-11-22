@@ -12,12 +12,16 @@
 #   split    a RAM cache of 8 a layer, some residents, COLI_VK_VRAMIO_SPLIT=all: the experts RAM holds are read
 #            for the step all the same, in the step's second batch beside the residents' first;
 #   guess    the same with reads ahead of the route (the lookahead): most land before their step;
+#   heatg    guess with COLI_VK_VRAMIO_KEEP=3: the RAM cache's copies only of experts it would keep;
 #   stripe   split, the model also at a second place as COLI_MODEL_MIRROR and COLI_VK_VRAMIO_STRIPE=1: an
 #            expert's rows read in pieces from both copies at once.
 # The cases where the CPU keeps a share (its rows differ from the device's, so no cmp against the reference)
 # must decode the reference's tokens and take both routes:
-#   mixed    COLI_VK_VRAMIO_SPLIT=0: misses to the slots, the experts RAM holds on the CPU;
-#   auto     the split by the measured times.
+#   mixed    the default (COLI_VK_VRAMIO_SPLIT=0): misses to the slots, the experts RAM holds on the CPU;
+#   auto     COLI_VK_VRAMIO_SPLIT=auto: the split by the measured times;
+#   heat     mixed with a RAM cache of 4 a layer and COLI_VK_VRAMIO_KEEP=3;
+#   once     the same with COLI_VK_VRAMIO_KEEP=4: an expert the cache would keep is read into RAM alone and the
+#            CPU's (some after their read at the route), the others into a raw slot alone.
 # Each case runs with the fill by copy (COLI_VK_VRAMIO=copy) and, where the module is loaded, by /dev/vramio
 # (COLI_VK_VRAMIO=1): the lines say which ran. BIN=<engine> runs another build (ASan/UBSan: any sanitizer
 # line fails the case).
@@ -135,5 +139,15 @@ for m in $MODES; do
     "COLI_VK_VRAMIO_STRIPE=0"
 done
 both mixed 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=0
-both auto 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8
+both auto 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=auto
+same heatg 8 "1 2" COLI_VK_TIER_GB=0.0005 COLI_VK_TIER_FILL=1 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=all \
+  COLI_VK_VRAMIO_KEEP=3
+both heat 4 COLI_VK_TIER_GB=0.00004 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=4 COLI_VK_VRAMIO_SPLIT=0 \
+  COLI_VK_VRAMIO_KEEP=3
+both once 4 COLI_VK_TIER_GB=0.00004 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=4 COLI_VK_VRAMIO_SPLIT=0 \
+  COLI_VK_VRAMIO_KEEP=4
+for m in $MODES; do
+  n="once-$([ "$m" = 1 ] && echo vramio || echo copy)"
+  pos "$(rd "$W/$n.log" 6)" || fail "$n: no expert read into RAM at its route"
+done
 echo "PASS"

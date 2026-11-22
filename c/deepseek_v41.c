@@ -1534,6 +1534,7 @@ typedef struct {
     int pf_fresh;               /* holds a prefetched expert nobody has routed to yet */
     int pf_depth;               /* layers ahead of its route the prefetch was issued (V41_LOOKAHEAD_DEPTH) */
     int sa;                     /* V41_STREAM_AHEAD: a prompt step's plan holds it (1 reserved, 2 with its user) */
+    int pf_lazy;                /* its read waits behind the tier's reads into the device's memory (reader_main) */
 } Slot;
 
 /* The six buffers of a slot, in the order expert_read_list emits them. */
@@ -2323,21 +2324,105 @@ static int v41_async_on(void) {
     return on != 0;
 }
 
+/* Lazy reads (COLI_VK_VRAMIO_DECODE's copies into the RAM cache of experts the tier reads into the device's
+ * memory for their step): a queue of its own that the readers take from only while no read into the device's
+ * memory and none of the other queue is out (lazy_hold), at most V41_LAZY_READERS (10) of them at once, so the
+ * read a step waits for has the drives. One reader looks every 250 us while such reads are out. A waiter for a
+ * lazy read (prefetch_wait, prefetch_drain) lifts both bounds until it has it.
+ * Measured on V4.1 Flash, three NVMe drives, 100 tokens after a 2.4k prompt: 3 readers and whole tensors left
+ * 90 of a token's 126 copies unread (the cache lost its experts: 103 misses a token, 254.7 ms); 10 readers and
+ * 1 MiB pieces 9 of 77 (72 misses, 239.4 ms); 4 MiB pieces 259.5 ms (a read into VRAM 4.2 ms instead of 3.2). */
+static RJob *g_lq;
+static uint64_t g_lq_head, g_lq_tail;
+static int g_lq_run, g_lq_poll, g_lq_urgent;
+static int g_rq_run;   /* reads of the other queue being made (atomic): a lazy piece waits for those too */
+/* The drives have a read something waits for or will: one into the device's memory, or one of the readers'. */
+static int lazy_hold(void) {
+    return (vkt_rd_busy() || __atomic_load_n(&g_rq_run, __ATOMIC_RELAXED) > 0) &&
+           !__atomic_load_n(&g_lq_urgent, __ATOMIC_RELAXED);
+}
+static uint64_t g_lz_issued, g_lz_skipped, g_lz_urged;
+static int v41_lazy_readers(void) {
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("V41_LAZY_READERS"); n = e && atoi(e) > 0 ? atoi(e) : 10; }
+    return n;
+}
+/* A lazy read's tensor, V41_LAZY_PIECE KiB (1024) at a time: a piece starts only while no read into the
+ * device's memory is out, so such a read finds a drive busy with a lazy one for the time of a piece at most.
+ * The pieces end on the direct reads' block grid, as the whole tensor's read does. */
+static uint64_t expert_read_lazy(Model *m, const ExpertRead *r) {
+    static int64_t piece;
+    uint64_t bytes = 0;
+    if (!piece) {
+        const char *e = getenv("V41_LAZY_PIECE");
+        const int64_t kib = e && atoi(e) > 0 ? atoi(e) : 1024;
+        piece = ((kib << 10) + ST_DIRECT_ALIGN - 1) / ST_DIRECT_ALIGN * ST_DIRECT_ALIGN;
+    }
+    if (r->gx_layer >= 0) {
+        bytes = expert_read_one(m, r);   /* a GGUF's matrix: whole */
+    } else {
+        const int64_t pad = r->t->off % ST_DIRECT_ALIGN;
+        const struct timespec nap = {0, 100000};
+        for (int64_t at = 0; at < r->t->nbytes; ) {
+            const int64_t room = at ? piece : piece - pad;
+            const int64_t len = r->t->nbytes - at < room ? r->t->nbytes - at : room;
+            while (lazy_hold()) nanosleep(&nap, NULL);
+            st_read_range_rep(&m->S, r->t->fd, r->rep, r->t->off + at, len, r->slot->base[r->part] + pad + at, len, 1,
+                              expert_direct(), "pread expert");
+            at += len;
+        }
+        const int rep = st_fd_rep(&m->S, r->t->fd, r->rep) < 0 ? 0 : r->rep;
+        __atomic_fetch_add(&g_mir_bytes[rep], (uint64_t)r->t->nbytes, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_mir_nread[rep], 1, __ATOMIC_RELAXED);
+        bytes = (uint64_t)r->t->nbytes;
+    }
+    return bytes;
+}
+/* The queue's lock held: 1 = a job is in *job (*lazy: from the lazy queue, counted in g_lq_run). */
+static int reader_take(RJob *job, int *lazy) {
+    int have = 0;
+    *lazy = 0;
+    if (g_rq_head != g_rq_tail) {
+        *job = g_rq[g_rq_head++ % (uint64_t)g_rq_cap];
+        __atomic_add_fetch(&g_rq_run, 1, __ATOMIC_RELAXED);
+        have = 1;
+    } else if (g_lq_head != g_lq_tail && (g_lq_urgent || (g_lq_run < v41_lazy_readers() && !lazy_hold()))) {
+        *job = g_lq[g_lq_head++ % (uint64_t)g_rq_cap];
+        g_lq_run++;
+        *lazy = have = 1;
+        if (g_lq_head != g_lq_tail) pthread_cond_signal(&g_rq_work);   /* the next reader looks for itself */
+    }
+    return have;
+}
 static void *reader_main(void *arg) {
     (void)arg;
     for (;;) {
+        RJob job;
+        int lazy;
         pthread_mutex_lock(&g_rq_mx);
-        while (g_rq_head == g_rq_tail) pthread_cond_wait(&g_rq_work, &g_rq_mx);
-        RJob job = g_rq[g_rq_head % (uint64_t)g_rq_cap];
-        g_rq_head++;
+        while (!reader_take(&job, &lazy)) {
+            if (g_lq_head != g_lq_tail && !g_lq_poll) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 250000;
+                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                g_lq_poll = 1;
+                pthread_cond_timedwait(&g_rq_work, &g_rq_mx, &ts);
+                g_lq_poll = 0;
+            } else {
+                pthread_cond_wait(&g_rq_work, &g_rq_mx);
+            }
+        }
         pthread_mutex_unlock(&g_rq_mx);
 
-        uint64_t bytes = expert_read_one(g_rq_model, &job.rd);
+        uint64_t bytes = lazy ? expert_read_lazy(g_rq_model, &job.rd) : expert_read_one(g_rq_model, &job.rd);
         __atomic_fetch_add(&g_rq_model->expert_bytes, bytes, __ATOMIC_RELAXED);
         /* Safe to publish per tensor: the consumer reads a slot only once pend reaches zero; until then it has no eid. */
         expert_publish(g_rq_model, &job.rd);
 
         pthread_mutex_lock(&g_rq_mx);
+        if (lazy) g_lq_run--;
+        else __atomic_sub_fetch(&g_rq_run, 1, __ATOMIC_RELAXED);
         if (--*job.pend == 0) job.slot->eid = job.eid;   /* only now is it resident */
         pthread_cond_broadcast(&g_rq_done);
         pthread_mutex_unlock(&g_rq_mx);
@@ -2350,6 +2435,7 @@ static void reader_pool_start(Model *m) {
     g_rq_model = m;
     g_rq_cap = 4096;
     g_rq = xmalloc(sizeof(RJob) * (size_t)g_rq_cap, "expert read queue");
+    g_lq = xmalloc(sizeof(RJob) * (size_t)g_rq_cap, "lazy expert read queue");
     int n = expert_read_depth();
     for (int i = 0; i < n; i++) {
         pthread_t th;
@@ -2378,7 +2464,8 @@ static int v41_lookahead_depth(void) {
 }
 
 /* Reader stamps slot[i]->eid when *pendp[i] hits 0; pointers because prefetch counts live in slots, not by rank.
- * front: ahead of the reads queued already and in this order (a routed expert's, before the guesses'). */
+ * front 1: ahead of the reads queued already and in this order (a routed expert's, before the guesses');
+ * front 2: lazy reads, behind the reads into the device's memory (reader_main). */
 static void expert_fetch_async_ptr(Model *m, const char *kind, int layer,
                                    Slot *const *slot, const int *eid, int n, int *const *pendp, int front) {
     if (n <= 0) return;
@@ -2401,15 +2488,16 @@ static void expert_fetch_async_ptr(Model *m, const char *kind, int layer,
         int k = front ? total - 1 - q : q, i = 0;
         while (k >= at[i + 1]) i++;
         /* The ring never fills in practice, but overwriting an unread job is a wrong answer, not a stall. */
-        while (g_rq_tail - g_rq_head >= (uint64_t)g_rq_cap)
+        while ((front == 2 ? g_lq_tail - g_lq_head : g_rq_tail - g_rq_head) >= (uint64_t)g_rq_cap)
             pthread_cond_wait(&g_rq_done, &g_rq_mx);
         /* the ring's size divides 2^64, so a head that steps back below zero keeps its place */
-        RJob *j = &g_rq[(front ? g_rq_head - 1 : g_rq_tail) % (uint64_t)g_rq_cap];
+        RJob *j = front == 2 ? &g_lq[g_lq_tail % (uint64_t)g_rq_cap]
+                             : &g_rq[(front ? g_rq_head - 1 : g_rq_tail) % (uint64_t)g_rq_cap];
         j->rd = list[k];
         j->pend = pendp[i];
         j->slot = slot[i];
         j->eid = eid[i];
-        if (front) g_rq_head--; else g_rq_tail++;
+        if (front == 2) g_lq_tail++; else if (front) g_rq_head--; else g_rq_tail++;
     }
     pthread_cond_broadcast(&g_rq_work);
     pthread_mutex_unlock(&g_rq_mx);
@@ -2609,7 +2697,12 @@ static void prefetch_wait(Model *m, Slot *s) {
     double t0 = now_s();
     const int pw = pp_in_disk();
     pthread_mutex_lock(&g_rq_mx);
-    while (s->pf_pend > 0) pthread_cond_wait(&g_rq_done, &g_rq_mx);
+    if (s->pf_pend > 0) {   /* it may be a lazy read: the readers take those at once while this waits */
+        g_lq_urgent++; g_lz_urged++;
+        pthread_cond_broadcast(&g_rq_work);
+        while (s->pf_pend > 0) pthread_cond_wait(&g_rq_done, &g_rq_mx);
+        g_lq_urgent--;
+    }
     pthread_mutex_unlock(&g_rq_mx);
     m->t_disk += now_s() - t0;
     pp_out(pw);
@@ -2692,8 +2785,11 @@ static int prefetch_room(const LCache *cache, uint64_t step0) {
 
 /* Stream the pre-attention guess while attention runs; it names 81% of routed experts (chance 1.6%).
  * It only fills slots and the real router still decides, so a wrong guess costs a slot and bandwidth, not output.
- * depth: the layers between the guess and its route (0: the layer's own, before its attention). */
-static void expert_prefetch(Model *m, int layer, const int *guess, int k, int depth) {
+ * depth: the layers between the guess and its route (0: the layer's own, before its attention).
+ * lazy: the tier reads these experts into the device's memory for their step (COLI_VK_VRAMIO_DECODE); the RAM
+ * cache's copies are read behind those reads (reader_main), while the layer keeps slots free for a step and a
+ * guess and fewer than V41_LAZY_BACKLOG (128) experts wait so. */
+static void expert_prefetch(Model *m, int layer, const int *guess, int k, int depth, int lazy) {
     LCache *cache = &m->cache[layer];
     /* The cache must hold k in-flight prefetches plus a step's n_activated pins, or pick_victim hits its fallback. */
     int need = k + m->c.n_activated;
@@ -2715,6 +2811,16 @@ static void expert_prefetch(Model *m, int layer, const int *guess, int k, int de
     int deep = v41_lookahead_depth() > 0;
     uint64_t step0 = deep ? cache->routed : m->clock;
     int left = deep ? prefetch_room(cache, step0) - m->c.n_activated - (depth ? k : 0) : k;
+    if (lazy) {
+        static int cap = -1;
+        if (cap < 0) { const char *e = getenv("V41_LAZY_BACKLOG"); cap = e && atoi(e) > 0 ? atoi(e) : 128; }
+        pthread_mutex_lock(&g_rq_mx);
+        const int waiting = (int)((g_lq_tail - g_lq_head) / V41_EXPERT_TENSORS);
+        pthread_mutex_unlock(&g_rq_mx);
+        const int room = prefetch_room(cache, step0) - 2 * m->c.n_activated;
+        if (left > room) left = room;
+        if (left > cap - waiting) left = cap - waiting;
+    }
     Slot *slot[64];
     int eid[64], n = 0;
     for (int j = 0; j < k; j++) {
@@ -2724,21 +2830,43 @@ static void expert_prefetch(Model *m, int layer, const int *guess, int k, int de
             have = s->eid == e || (s->pf_pend > 0 && s->pf_eid == e);
         }
         if (have || tier_holds(m, "layers", layer, e)) continue;
-        if (left < 1) { g_pf_depth[depth][PF_NOSLOT]++; continue; }
+        if (left < 1) { g_pf_depth[depth][PF_NOSLOT]++; g_lz_skipped += (uint64_t)(lazy != 0); continue; }
         left--;
         Slot *s = take_slot(m, cache, "layers", layer, step0);
         s->pf_eid = e;
         s->pf_fresh = 1;
         s->pf_depth = depth;
+        s->pf_lazy = lazy;
         slot[n] = s; eid[n] = e; n++;
     }
     if (!n) return;
     /* A prefetch's pend lives in its slot: the demand path finds it by pf_eid, not by rank. */
     int *pend[64];
     for (int i = 0; i < n; i++) pend[i] = &slot[i]->pf_pend;
-    expert_fetch_async_ptr(m, "layers", layer, slot, eid, n, pend, 0);
+    expert_fetch_async_ptr(m, "layers", layer, slot, eid, n, pend, lazy ? 2 : 0);
+    if (lazy) g_lz_issued += (uint64_t)n;
     g_pf_issued += (uint64_t)n;
     g_pf_depth[depth][PF_ISSUED] += (uint64_t)n;
+}
+
+/* Would the layer's RAM cache keep this expert past its next eviction (COLI_VK_VRAMIO_KEEP=3 and 4)? It has a
+ * slot free, one the tier wants out of RAM, or one whose expert is colder than this one is once routed
+ * (pick_victim's order: the coldest goes, of two as cold the older). routed: the heat has its route already.
+ * Routing is Zipfian: most of a step's misses are colder than every expert the cache holds, and a copy of one
+ * is the cache's next victim before it is routed again, so its second read buys nothing. Without the LFU every
+ * expert is kept (the oldest goes). */
+static uint64_t g_keep_asked, g_keep_kept;
+static int v41_ram_keeps(Model *m, int layer, int eid, int routed) {
+    const LCache *cache = &m->cache[layer];
+    const uint32_t h = heat_of(m, layer, eid) + (routed ? 0u : 1u);
+    int keeps = !v41_cache_lfu() || !g_heat || cache->n < cache->cap;
+    for (int i = 0; !keeps && i < cache->n; i++) {
+        const Slot *s = &cache->slot[i];
+        keeps = s->eid >= 0 && s->pf_pend == 0 && (heat_of(m, layer, s->eid) < h || XT(ram_first)(layer, s->eid));
+    }
+    g_keep_asked++;
+    g_keep_kept += (uint64_t)keeps;
+    return keeps;
 }
 
 /* ------------------------------------------------------------- loading ----- */
@@ -4190,6 +4318,23 @@ static void experts_cpu(Model *m, LCache *cache, const char *kind, int layer, co
     free(down); free(gathered);
 }
 
+/* COLI_VK_VRAMIO_KEEP (default 1), with COLI_VK_VRAMIO_DECODE: an expert the tier reads into a raw slot (a
+ * guess, a miss) is read into the RAM cache as well, so the cache holds what it holds after today's miss and
+ * the expert's next route finds it in RAM; lazily, behind the reads into the device's memory (reader_main), so
+ * the read the step waits for has the drives. 2: at once, beside them. 0: no such read: the expert's bytes go
+ * to the device only and it is a miss again once its raw slot is another's.
+ * 3: lazily as 1, but only an expert the cache would keep (v41_ram_keeps); the others as 0.
+ * 4: one read an expert: one the cache would keep is the cache's alone (read into RAM at its guess or its
+ * route as without decode's raw slots, and the CPU computes it); the others go to the device alone, as 0. */
+static int v41_rd_keep(void) {
+    static int k = -1;
+    if (k < 0) {
+        const char *e = getenv("COLI_VK_VRAMIO_KEEP");
+        k = !e || !*e ? 1 : *e >= '0' && *e <= '4' ? *e - '0' : 1;
+    }
+    return k;
+}
+
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the Vulkan routed-expert tier (vk_tier.c) ---------------------------------
  * One block of positions of a backbone layer with the tier on. The block's resident
@@ -4503,15 +4648,6 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
 /* A decode step's routed experts (a one-row block of the backbone) and those the tier took:
  * the turn line's share is the prompt's; decode is where the tier's size shows. */
 static uint64_t g_vkt_dec_routes, g_vkt_dec_dev;
-/* COLI_VK_VRAMIO_KEEP (default 1), with COLI_VK_VRAMIO_DECODE: a miss the device computed from a raw slot is
- * read into the RAM cache as well, behind the step (the reader pool, nothing waits for it), so the cache
- * holds what it holds after today's miss and the expert's next route finds it in RAM. 0: its bytes go to the
- * device only, and it is a miss again once its raw slot is another's. */
-static int v41_rd_keep(void) {
-    static int k = -1;
-    if (k < 0) { const char *e = getenv("COLI_VK_VRAMIO_KEEP"); k = !(e && *e == '0'); }
-    return k;
-}
 /* V41_MOE_SUM_PAR=1 (off unless set): a block's routed sum, each row its draws in rank order, over the rows in
  * parallel. A prompt layer's step sums 6 x 5120 floats a row on one thread (495 MB read for 4029 rows); a
  * row's own order of additions stays, so no bit moves. Blocks of fewer than 64 rows (decode) stay serial. */
@@ -4542,7 +4678,8 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     }
     if (rd && vkt_rd_take(tl, xc, rows, topk, chosen, NULL, want, raw)) {
         for (int d = 0; d < draws; d++) {
-            if (raw[d]) { want[d] = 0; taken[d] = 1; ehit_mark(m, layer, chosen[d]); }
+            /* the cache's heat as after the CPU's route: its copy is not the coldest slot at the next eviction */
+            if (raw[d]) { want[d] = 0; taken[d] = 1; ehit_mark(m, layer, chosen[d]); heat_note(m, layer, chosen[d]); }
         }
     }
     if (backbone && rows == 1) {
@@ -4559,16 +4696,18 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     { double ps = prof_t(rows); if (with_shared) shared_ffn_down(m, l, xc, rows, shared); prof_add(P_SHARED, ps); }
     if (rd) {
         int keep[MOE_TOPK_MAX], nkeep = 0, back = 0;
+        const int how = v41_rd_keep();
         vkt_rd_issue(taken, 1);
         ndev = 0;
         for (int d = 0; d < draws; d++) {
-            if (raw[d] && taken[d]) keep[nkeep++] = chosen[d];
+            if (raw[d] && taken[d] && (how == 1 || how == 2 || (how == 3 && v41_ram_keeps(m, layer, chosen[d], 1))))
+                keep[nkeep++] = chosen[d];
             raw[d] = raw[d] && !taken[d];   /* its read failed: the CPU's */
             back += raw[d];
             ndev += taken[d];
         }
         if (back) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, raw, contrib);
-        if (nkeep && v41_rd_keep()) expert_prefetch(m, layer, keep, nkeep, 0);
+        if (nkeep) expert_prefetch(m, layer, keep, nkeep, 0, how != 2);
     }
     pt = pp_in(PP_JOIN);
     const int joined = !ndev || XT(join)(dev);
@@ -4912,15 +5051,22 @@ static float *lookahead_scratch(int dim) {
     if (have < dim) { free(buf); buf = xmalloc((size_t)dim * sizeof(float), "lookahead"); have = dim; }
     return buf;
 }
-/* The layer's guessed experts read ahead of its route: into the RAM cache, and with COLI_VK_VRAMIO_DECODE those
- * RAM does not hold into the tier's raw slots as well (asked first: the cache's own read counts as held). */
+/* The layer's guessed experts read ahead of its route into the RAM cache. With COLI_VK_VRAMIO_DECODE the tier is
+ * asked first: what it reads into a raw slot (or holds there) the device computes at the route, and the cache's
+ * copy is a lazy read, or none (COLI_VK_VRAMIO_KEEP). */
 static void lookahead_read(Model *m, int layer) {
-    const int k = v41_lookahead_k(m->c.n_activated);
+    const int k = v41_lookahead_k(m->c.n_activated), keep = v41_rd_keep(), *g = g_lookahead[layer];
+    int now[MOE_TOPK_MAX] = {0}, later[MOE_TOPK_MAX] = {0}, nn = 0, nl = 0;
+    uint8_t took[MOE_TOPK_MAX] = {0};
 #if defined(COLI_VULKAN)
-    uint8_t took[MOE_TOPK_MAX];
-    if (!xt_cuda() && vkt_rd_on()) vkt_rd_guess(layer, g_lookahead[layer], k, took);
+    if (!xt_cuda() && vkt_rd_on()) vkt_rd_guess(layer, g, k, took);
 #endif
-    expert_prefetch(m, layer, g_lookahead[layer], k, 0);
+    for (int j = 0; j < k; j++) {
+        if (!took[j] || keep == 2) now[nn++] = g[j];
+        else if (keep == 1 || (keep == 3 && v41_ram_keeps(m, layer, g[j], 0))) later[nl++] = g[j];
+    }
+    expert_prefetch(m, layer, now, nn, 0, 0);
+    if (nl) expert_prefetch(m, layer, later, nl, 0, 1);
 }
 
 /* V41_LOOKAHEAD_DEPTH's guesses: [j - 1][layer] is the one made j layers before the layer routes, with its hit
@@ -4936,7 +5082,7 @@ static void lookahead_deep(Model *m, int layer, int depth, float *scores) {
     moe_gate(m, &m->L[layer], c->n_routed, c->n_activated, scores, g_look_deep[depth - 1][layer], w);
     g_look_deep_valid[depth - 1][layer] = 1;
     if (v41_lookahead())
-        expert_prefetch(m, layer, g_look_deep[depth - 1][layer], v41_lookahead_k(c->n_activated), depth);
+        expert_prefetch(m, layer, g_look_deep[depth - 1][layer], v41_lookahead_k(c->n_activated), depth, 0);
 }
 
 /* A decode step routed `layer`: how many of its experts each deeper guess had named. */
@@ -6045,12 +6191,15 @@ static double v41_cap_room(Model *m, size_t slot) {
 static void prefetch_drain(Model *m) {
     if (!g_rq_live) return;
     pthread_mutex_lock(&g_rq_mx);
+    g_lq_urgent++;   /* the lazy reads too, at once */
+    pthread_cond_broadcast(&g_rq_work);
     for (int busy = 1; busy; ) {
         busy = 0;
         for (int i = 0; i < m->c.n_layers && !busy; i++)
             for (int k = 0; k < m->cache[i].n && !busy; k++) busy = m->cache[i].slot[k].pf_pend > 0;
         if (busy) pthread_cond_wait(&g_rq_done, &g_rq_mx);
     }
+    g_lq_urgent--;
     pthread_mutex_unlock(&g_rq_mx);
 }
 /* A slot's whole pages back to the kernel; the windows stay, and read as zeros until an expert lands again. */
@@ -8266,7 +8415,19 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                         (unsigned long long)g_pf_issued, (unsigned long long)g_pf_used,
                         100.0 * (double)g_pf_used / (double)g_pf_issued,
                         (unsigned long long)g_pf_waited);
+            if (g_lz_issued || g_lz_skipped)
+                fprintf(stderr, "[v41] lazy reads into RAM (COLI_VK_VRAMIO_KEEP): %llu experts behind the reads into "
+                                "VRAM, %llu not read (no slot free, or too many waiting), %llu tensors waiting now, "
+                                "%llu waits lifted the bound\n",
+                        (unsigned long long)g_lz_issued, (unsigned long long)g_lz_skipped,
+                        (unsigned long long)(g_lq_tail - g_lq_head), (unsigned long long)g_lz_urged);
+            if (g_keep_asked)
+                fprintf(stderr, "[v41] RAM copies by heat (COLI_VK_VRAMIO_KEEP=%d): the cache would keep %llu of %llu "
+                                "experts it did not hold; the others' bytes went to the device only\n", v41_rd_keep(),
+                        (unsigned long long)g_keep_kept, (unsigned long long)g_keep_asked);
             g_pf_issued = g_pf_used = g_pf_waited = 0;
+            g_lz_issued = g_lz_skipped = g_lz_urged = 0;
+            g_keep_asked = g_keep_kept = 0;
         }
         if (stats && m->spec.active && m->spec.written > written0) {
             fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn (%llu written)\n",
@@ -8428,13 +8589,25 @@ static int v41_tier_shares_ram(void) {
 #endif
     return 0;
 }
-/* Is the expert in this layer's slots now (the tier's balance asks)? */
+/* Is the expert in this layer's slots now (the tier's balance asks)? With decode's raw slots also one the cache
+ * is reading at once (a guess's read, not a lazy one): it stays the CPU's as before, and is not read twice. */
 static int vk_in_ram(void *ctx, int layer, int e) {
     Model *m = ctx;
     if (layer < 0 || layer >= m->c.n_layers + (m->spec.active ? m->c.n_mtp : 0)) return 0;
     LCache *cache = layer < m->c.n_layers ? &m->cache[layer] : &m->spec.cache[layer - m->c.n_layers];   /* a DSpark stage's */
-    for (int i = 0; i < cache->n; i++) if (cache->slot[i].eid == e) return 1;
-    return 0;
+    const int rd = !xt_cuda() && vkt_rd_on();
+    int in = 0;
+    for (int i = 0; !in && i < cache->n; i++) {
+        const Slot *s = &cache->slot[i];
+        in = s->eid == e || (rd && s->pf_pend > 0 && s->pf_eid == e && !s->pf_lazy);
+    }
+    return in;
+}
+/* VktConfig.ram_takes (COLI_VK_VRAMIO_KEEP=4): the cache would keep this backbone expert, so its one read is
+ * the cache's (the lookahead's prefetch, or the route's read) and the tier reads it into no raw slot. */
+static int vk_ram_takes(void *ctx, int layer, int e) {
+    Model *m = ctx;
+    return v41_rd_keep() == 4 && layer >= 0 && layer < m->c.n_layers && v41_ram_keeps(m, layer, e, 0);
 }
 /* The tier's host pool took `bytes` of the RAM the expert cache was sized from (vk_tier.h,
  * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
@@ -8839,7 +9012,8 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .ram_reserve = expert * (size_t)cap * (size_t)c->n_layers,
                     .ram_floor = expert * (size_t)c->n_activated * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = v41_state_later(m),
-                    .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
+                    .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_takes = vk_ram_takes,
+                    .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
 #ifdef V41_RAW
     if (!xt_cuda() && !m->gx && v41_raw_start(m)) {
