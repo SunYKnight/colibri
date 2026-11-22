@@ -217,6 +217,7 @@ static struct {
     uint32_t *pred; uint8_t *pred_ok;     /* per layer: the last big step's rows per expert */
     unsigned long long st_steps, st_experts, st_rows, st_bytes, st_subs, st_sums, st_kept, st_kept_rows, pf_n, pf_used;
     double st_up_ms;
+    VktStepTimes tm;                      /* where the streaming's host time went (vkt_step_times) */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1439,6 +1440,7 @@ static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uin
     }
     const double ms = vkt_now_ms() - t0;
     T.st_up_ms += ms; T.st_bytes += (unsigned long long)done * T.exp_bytes;
+    T.tm.raw_ms += ms;
     if (done && ms > 0) {
         const double bw = (double)done * T.exp_bytes / ms;
         T.bw_up = T.bw_up > 0 ? 0.8 * T.bw_up + 0.2 * bw : bw;
@@ -1459,6 +1461,7 @@ static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uin
 #endif
 #ifndef VKT_NO_RAW
 void vkt_raw_stats(VktRawStats *out) { *out = T.rs; }
+void vkt_step_times(VktStepTimes *out) { *out = T.tm; out->wait_ms = T.wait_ms; out->dev_ms = T.dev_ms; }
 #endif
 
 /* The primary device's coldest residents out until its count holds them again (a count that came down). */
@@ -1638,8 +1641,10 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
      * A partial batch is capacity, not a reason to serialize all remaining reads. */
     for (int base = 0; base < n;) {
         int left = n - base;
+        double tl = vkt_now_ms();
         int got = T.c.load_batch && left >= 2
                 ? T.c.load_batch(T.c.load_ctx, layer, eids + base, left, srcs, hs) : 0;
+        T.tm.load_ms += vkt_now_ms() - tl;
         if (got < 0 || got > left) got = 0;
         if (got) {
             double t0 = vkt_now_ms();
@@ -1655,7 +1660,10 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
          * still convert in parallel (COLI_VK_TIER_STREAM_PAR=0 keeps one thread). */
         void *h = NULL; VktExpertSrc src;
         ok[base] = 0;
-        if (T.c.load(T.c.load_ctx, layer, eids[base], &src, &h)) {
+        tl = vkt_now_ms();
+        const int one = T.c.load(T.c.load_ctx, layer, eids[base], &src, &h);
+        T.tm.load_ms += vkt_now_ms() - tl;
+        if (one) {
             double t0 = vkt_now_ms();
             ok[base] = (uint8_t)st_put(layer, eids[base], &T.st[slots[base]], &src, T.st_par);
             ms += vkt_now_ms() - t0;
@@ -1663,6 +1671,7 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
         }
         base++;
     }
+    T.tm.conv_ms += ms;
     double t0 = vkt_now_ms();
     /* Fill the uploader's bounded staging window across the complete group.
      * Committing each expert separately drains that window and waits for a
@@ -1679,6 +1688,7 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
         v->layer = layer; v->eid = eids[i]; v->state = SS_FILLED; v->pending = 0; v->pref = 0;
         done++;
     }
+    T.tm.commit_ms += vkt_now_ms() - t0;
     ms += vkt_now_ms() - t0;
     T.st_up_ms += ms; T.st_bytes += (unsigned long long)done * T.exp_bytes;
     if (done && ms > 0) { double bw = (double)done * T.exp_bytes / ms; T.bw_up = T.bw_up > 0 ? 0.8 * T.bw_up + 0.2 * bw : bw; }
@@ -1875,7 +1885,9 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     for (int e = 0; e < E; e++) T.big_valid += cnt[e];
     /* the step's token rows once and its output rows in place, where the backend can
      * (not beside the second device: its rows come back as before) */
+    const double tx = vkt_now_ms();
     T.sy_step = !nd2 && (ndev || nst) ? coli_vk_xb_step_begin(S, K, x) : NULL;
+    T.tm.x_ms += vkt_now_ms() - tx;
     float *SY = T.sy_step ? T.sy_step : T.sy;
     T.can_balance = 0;
     /* the order: resident experts, then the streamed ones already in a slot, then the rest */
@@ -1911,8 +1923,10 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     int curh = 0;
 #define SUBMIT_CURRENT() do { \
         if (cnt_b) { \
+            const double ts_ = vkt_now_ms(); \
             int okk = !T.big_fail && (T.sy_step ? coli_vk_xb_sub_issue_step(curh, bex, brows, cnt_b, bidx, bw) \
                                                 : coli_vk_xb_sub_issue(curh, bex, brows, cnt_b, bx, bw)); \
+            T.tm.submit_ms += vkt_now_ms() - ts_; \
             if (okk) { \
                 for (int q = 0; q < rows_b; q++) { taken[bidx[q]] = 1; T.map[bidx[q]] = bidx[q]; } \
                 total += rows_b; T.st_subs++; T.sk++; \

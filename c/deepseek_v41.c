@@ -401,6 +401,145 @@ static int v41_prof(void) {
 static inline double prof_t(int n) { return n == 1 && v41_prof() ? now_s() : 0.0; }
 static inline void prof_add(int region, double t0) { if (t0 > 0.0) g_prof[region] += now_s() - t0; }
 
+/* V41_PROMPT_PROF=1 (off unless set): where a served prompt's wall time goes on the engine's thread, as named
+ * parts that sum to it. Every moment belongs to the part entered last (pp_in .. pp_out; a part inside another
+ * takes its time out of the one around it), so nothing counts twice and what no part names shows as its own
+ * row. The tier's steps are split further by its own clocks (vkt_step_times). One table a prompt on stderr
+ * once its forwards are through, "[v41] prompt profile"; 2 adds a line a layer. Its cost is two clock reads a
+ * part, a few hundred a layer. Only the engine's thread enters parts: never from a parallel region. */
+enum { PP_REST, PP_TOK, PP_PREFIX, PP_CKPT, PP_EMBED, PP_PLAN, PP_TABS, PP_UP, PP_REC, PP_ENGRAM, PP_PF,
+       PP_PF_DISK, PP_DEV, PP_DOWN, PP_ROUTE, PP_MOE, PP_TIER, PP_ST_DISK, PP_CPU_BOOK, PP_CPU_DISK,
+       PP_CPU_GATHER, PP_CPU_ROWS, PP_JOIN, PP_SUM, PP_STATE, PP_HEAD, PP_N };
+static const char *const g_pp_name[PP_N] = {
+    "not named (between the parts)", "tokenizer", "prefix reuse, reset, checkpoint plan", "checkpoint store",
+    "forward setup: RAM for it, embeddings", "chain setup: mirrors, scratch, key schedule",
+    "chunk tables: RoPE rows, window lists", "uploads: streams, mixes, routed sum, shared rows",
+    "recording a chunk's frame", "engram lookups", "tier prefetch under the frame", "tier prefetch: waiting on disk",
+    "waiting on the device: a chunk's frame", "readbacks: streams, mixes, FFN input, scores",
+    "router: top-k of the scores", "expert step: buffers, marks", "tier step (split below)",
+    "streamed experts: waiting on disk", "CPU experts: union, slots, notes", "CPU experts: waiting on disk",
+    "CPU experts: row gather", "CPU experts: rows", "waiting on the device: the tier's batches",
+    "routed sum: scatter and add", "host state back, the forward's end", "final norm and head" };
+/* the tier's own split of PP_TIER [0] and PP_PF [1] */
+enum { PT_CONV, PT_COMMIT, PT_RAW, PT_X, PT_SUBMIT, PT_WAIT, PT_N };
+static const char *const g_pt_name[PT_N] = {
+    "converting experts into the slots", "committing the slots' uploads", "raw slots: reads into VRAM",
+    "the step's token rows up", "recording sub-batches", "waiting on the device for a slot" };
+static int g_pp_live, g_pp_cur, g_pp_layer = -1;
+static double g_pp_t, g_pp_t0, g_pp_s[PP_N], g_pp_mb[PP_N], g_pp_pt[2][PT_N], g_pp_dev0[2];
+static double g_pp_ls[V41_MAX_LAYERS + 1][PP_N];
+static unsigned long long g_pp_n[PP_N];
+static VktStepTimes g_pp_tm;
+static int v41_prompt_prof(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_PROMPT_PROF"); on = e ? atoi(e) : 0; }
+    return on;
+}
+static inline int pp_in(int part) {
+    int was = -1;
+    if (g_pp_live) {
+        const double t = now_s();
+        g_pp_s[g_pp_cur] += t - g_pp_t;
+        g_pp_ls[g_pp_layer + 1][g_pp_cur] += t - g_pp_t;
+        g_pp_t = t;
+        was = g_pp_cur; g_pp_cur = part; g_pp_n[part]++;
+    }
+    return was;
+}
+static inline void pp_out(int was) {
+    if (was >= 0 && g_pp_live) {
+        const double t = now_s();
+        g_pp_s[g_pp_cur] += t - g_pp_t;
+        g_pp_ls[g_pp_layer + 1][g_pp_cur] += t - g_pp_t;
+        g_pp_t = t; g_pp_cur = was;
+    }
+}
+static inline void pp_bytes(int part, size_t bytes) { if (g_pp_live) g_pp_mb[part] += (double)bytes / 1e6; }
+static inline void pp_layer(int layer) {
+    if (g_pp_live) { pp_out(pp_in(g_pp_cur)); g_pp_layer = layer >= 0 && layer < V41_MAX_LAYERS ? layer : -1; }
+}
+/* around a call into the tier: its clocks' share of the part (which: 0 a step's issue, 1 a prefetch) */
+static inline void pp_tier_in(void) { if (g_pp_live) vkt_step_times(&g_pp_tm); }
+static inline void pp_tier_out(int which) {
+    if (g_pp_live) {
+        VktStepTimes t;
+        double *o = g_pp_pt[which];
+        vkt_step_times(&t);
+        o[PT_CONV] += t.conv_ms - g_pp_tm.conv_ms; o[PT_COMMIT] += t.commit_ms - g_pp_tm.commit_ms;
+        o[PT_RAW] += t.raw_ms - g_pp_tm.raw_ms; o[PT_X] += t.x_ms - g_pp_tm.x_ms;
+        o[PT_SUBMIT] += t.submit_ms - g_pp_tm.submit_ms; o[PT_WAIT] += t.wait_ms - g_pp_tm.wait_ms;
+    }
+}
+/* the device's own time so far, in ms: the chain's frames [0] and the tier's batches [1] */
+static void pp_dev_times(double *out) {
+    out[0] = out[1] = 0;
+#ifdef COLI_VULKAN
+    VkcStats st;
+    VktStepTimes tm;
+    vkc_stats(&st); vkt_step_times(&tm);
+    out[0] = st.frame_ms; out[1] = tm.dev_ms;
+#endif
+}
+/* a wait on the disk: the tier's load when it is inside one, else the CPU experts' */
+static inline int pp_in_disk(void) {
+    return pp_in(g_pp_cur == PP_ST_DISK || g_pp_cur == PP_PF_DISK ? g_pp_cur : PP_CPU_DISK);
+}
+static void pp_start(void) {
+    if (v41_prompt_prof()) {
+        memset(g_pp_s, 0, sizeof g_pp_s); memset(g_pp_mb, 0, sizeof g_pp_mb); memset(g_pp_n, 0, sizeof g_pp_n);
+        memset(g_pp_pt, 0, sizeof g_pp_pt); memset(g_pp_ls, 0, sizeof g_pp_ls);
+        pp_dev_times(g_pp_dev0);
+        g_pp_live = 1; g_pp_cur = PP_REST; g_pp_layer = -1;
+        g_pp_t = g_pp_t0 = now_s();
+    }
+}
+/* The table, and the profile off until the next prompt. */
+static void pp_report(int n_prompt, int rows, int n_layers) {
+    if (g_pp_live) {
+        pp_out(pp_in(g_pp_cur));
+        g_pp_live = 0;
+        const double wall = g_pp_t - g_pp_t0;
+        double sum = 0, dev[2];
+        pp_dev_times(dev);
+        for (int p = 0; p < PP_N; p++) sum += g_pp_s[p];
+        fprintf(stderr, "[v41] prompt profile (V41_PROMPT_PROF): %d prompt tokens, %d rows read in %.2f s on the "
+                        "engine's thread (%.1f rows a second); the parts sum to %.2f s\n", n_prompt, rows, wall,
+                wall > 0 ? rows / wall : 0.0, sum);
+        fprintf(stderr, "[v41] pp %-48s %8s %6s %8s %10s\n", "part", "s", "%", "entered", "MB");
+        for (int p = 0; p < PP_N; p++) {
+            if (!g_pp_n[p] && g_pp_s[p] < 0.005) continue;
+            fprintf(stderr, "[v41] pp %-48s %8.2f %6.1f %8llu", g_pp_name[p], g_pp_s[p], 100.0 * g_pp_s[p] / wall,
+                    g_pp_n[p]);
+            if (g_pp_mb[p] > 0) fprintf(stderr, " %10.1f", g_pp_mb[p]);
+            fprintf(stderr, "\n");
+            const int which = p == PP_TIER ? 0 : p == PP_PF ? 1 : -1;
+            const char *of = which ? "  prefetch:" : "  step:";
+            double rest = g_pp_s[p];
+            for (int k = 0; which >= 0 && k < PT_N; k++) {
+                rest -= g_pp_pt[which][k] / 1e3;
+                if (g_pp_pt[which][k] >= 5.0)
+                    fprintf(stderr, "[v41] pp %-11s %-36s %8.2f %6.1f\n", of, g_pt_name[k], g_pp_pt[which][k] / 1e3,
+                            100.0 * g_pp_pt[which][k] / 1e3 / wall);
+            }
+            if (which >= 0) fprintf(stderr, "[v41] pp %-11s %-36s %8.2f %6.1f\n", of, "its own bookkeeping", rest,
+                                    100.0 * rest / wall);
+        }
+        fprintf(stderr, "[v41] pp the device meanwhile: %.2f s in the chain's frames, %.2f s in the tier's batches\n",
+                (dev[0] - g_pp_dev0[0]) / 1e3, (dev[1] - g_pp_dev0[1]) / 1e3);
+        for (int l = 0; v41_prompt_prof() > 1 && l < n_layers && l < V41_MAX_LAYERS; l++) {
+            const double *s = g_pp_ls[l + 1];
+            double all = 0;
+            for (int p = 0; p < PP_N; p++) all += s[p];
+            fprintf(stderr, "[v41] pp layer %2d: %6.2f s | frame: up %.2f rec %.2f engram %.2f prefetch %.2f wait "
+                            "%.2f down %.2f | route %.2f | tier %.2f, its disk %.2f | CPU experts: disk %.2f rows "
+                            "%.2f other %.2f | join %.2f | sum %.2f | rest %.2f\n", l, all, s[PP_UP] + s[PP_TABS],
+                    s[PP_REC], s[PP_ENGRAM], s[PP_PF] + s[PP_PF_DISK], s[PP_DEV], s[PP_DOWN], s[PP_ROUTE],
+                    s[PP_TIER], s[PP_ST_DISK], s[PP_CPU_DISK], s[PP_CPU_ROWS], s[PP_CPU_BOOK] + s[PP_CPU_GATHER],
+                    s[PP_JOIN], s[PP_SUM], s[PP_MOE] + s[PP_REST]);
+        }
+    }
+}
+
 static void *xmalloc(size_t bytes, const char *what) {
     void *p = malloc(bytes ? bytes : 1);
     if (!p) { fprintf(stderr, "OOM allocating %s (%zu bytes)\n", what, bytes); exit(1); }
@@ -2085,6 +2224,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
                                   expert_route(layer, eid[i]), list + total);
     expert_reads_check(m, list, total);
     double started = now_s();
+    const int pw = pp_in_disk();
     int threads = expert_read_depth();
     if (threads > total) threads = total;
     uint64_t bytes = 0;
@@ -2096,6 +2236,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
     for (int i = 0; i < total; i++) expert_publish(m, &list[i]);
     __atomic_fetch_add(&m->expert_bytes, bytes, __ATOMIC_RELAXED);   /* reader threads add to it too */
     m->t_disk += now_s() - started;
+    pp_out(pw);
     for (int i = 0; i < n; i++) {
         slot[i]->eid = eid[i];
         expert_types(m, kind, layer, slot[i]);
@@ -2233,10 +2374,12 @@ static void expert_fetch_async(Model *m, const char *kind, int layer,
 /* Block until rank u is resident; the only disk wait left, so t_disk measures stall, not throughput. */
 static void expert_wait(Model *m, int *pend, int u) {
     double t0 = now_s();
+    const int pw = pp_in_disk();
     pthread_mutex_lock(&g_rq_mx);
     while (pend[u] > 0) pthread_cond_wait(&g_rq_done, &g_rq_mx);
     pthread_mutex_unlock(&g_rq_mx);
     m->t_disk += now_s() - t0;
+    pp_out(pw);
 }
 
 /* One byte per expert: routed in this turn or not, for the dashboard's HITS line. */
@@ -2410,10 +2553,12 @@ static uint64_t g_pf_depth[V41_LOOK_DEEP + 1][PF_N];
 /* Wait for an in-flight prefetch; charged to t_disk because it is a disk wait that merely started earlier. */
 static void prefetch_wait(Model *m, Slot *s) {
     double t0 = now_s();
+    const int pw = pp_in_disk();
     pthread_mutex_lock(&g_rq_mx);
     while (s->pf_pend > 0) pthread_cond_wait(&g_rq_done, &g_rq_mx);
     pthread_mutex_unlock(&g_rq_mx);
     m->t_disk += now_s() - t0;
+    pp_out(pw);
 }
 
 /* Resolve a whole step's routed experts to slots WITHOUT reading any of them, then
@@ -3874,6 +4019,7 @@ static void experts_fp4(Model *m, Slot *const *slot, const int *order, int j0, i
         }
     }
     double started = now_s();
+    const int pw = pp_in(PP_CPU_ROWS);
     #pragma omp parallel
     {
         float acc[MX4R_ACC_FLOATS] __attribute__((aligned(32)));
@@ -3904,6 +4050,7 @@ static void experts_fp4(Model *m, Slot *const *slot, const int *order, int j0, i
         }
     }
     m->t_expert += now_s() - started;
+    pp_out(pw);
     free(wd); free(row); free(hid);
 }
 
@@ -3951,10 +4098,14 @@ static void experts_cpu(Model *m, LCache *cache, const char *kind, int layer, co
                 }
                 experts_fp4(m, slot, order, j, j1, head + u0, next, count + u0, xc, weights, topk, contrib);
             } else {
-                int cnt = count[u0 + u], at = 0;
+                int cnt = count[u0 + u], at = 0, pw = pp_in(PP_CPU_GATHER);
                 for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
                     memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
+                pp_out(pw);
+                pw = pp_in(PP_CPU_ROWS);
                 expert_ffn_rows(m, slot[u], gathered, cnt, down);
+                pp_out(pw);
+                pw = pp_in(PP_SUM);
                 at = 0;
                 for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
                     float w = weights[d];
@@ -3962,6 +4113,7 @@ static void experts_cpu(Model *m, LCache *cache, const char *kind, int layer, co
                     const float *src = down + (size_t)at * dim;
                     for (int i = 0; i < dim; i++) dst[i] = w * src[i];
                 }
+                pp_out(pw);
             }
             for (; j < j1; j++) {
                 u = order[j];
@@ -4033,7 +4185,7 @@ static void vk_drop_rows(Slot *s) { free(s->vk_rows); s->vk_rows = NULL; }
  * expert-major union over those draws only. */
 static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int topk, const float *xc, int rows,
                        const int *chosen, const float *weights, const uint8_t *want, float *contrib) {
-    int draws = rows * topk;
+    int draws = rows * topk, pw = pp_in(PP_CPU_BOOK);
     /* a block of up to MOE_ROW_CHUNK rows, or a streamed prompt chunk (XT(step_rows)) */
     int *uniq = xmalloc((size_t)draws * 5 * sizeof(int), "expert union");
     int *head = uniq + draws, *tail = head + draws, *count = tail + draws, *next = count + draws;
@@ -4048,9 +4200,10 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
         tail[at] = d;
         count[at]++;
     }
-    if (!n_uniq) { free(uniq); return; }
+    if (!n_uniq) { free(uniq); pp_out(pw); return; }
     experts_cpu(m, cache, kind, layer, uniq, head, next, count, 0, n_uniq, xc, weights, topk, contrib, 1);
     free(uniq);
+    pp_out(pw);
 }
 
 /* A decode step's routed experts (a one-row block of the backbone) and those the tier took:
@@ -4072,13 +4225,15 @@ static int v41_rd_keep(void) {
  * second batch once the CPU's share is done; a draw whose read failed comes back to the CPU. */
 static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, int layer, int topk, const float *xc,
                          int rows, float *outc, const int *chosen, const float *weights, int with_shared) {
-    int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers");
+    int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers"), pw = pp_in(PP_MOE), pt;
     uint8_t *taken = xmalloc((size_t)draws * 3, "device draws"), *want = taken + draws, *raw = want + draws;
     const float **dev = xmalloc((size_t)draws * sizeof(*dev), "device rows");
     const int tl = v41_tier_layer(m, kind, layer);
     const int rd = backbone && rows == 1 && topk <= MOE_TOPK_MAX && !xt_cuda() && vkt_rd_on();
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
+    pt = pp_in(PP_TIER); pp_tier_in();
     int ndev = XT(issue)(tl, xc, rows, topk, chosen, taken);
+    pp_tier_out(0); pp_out(pt);
     for (int d = 0; d < draws; d++) {
         want[d] = !taken[d]; raw[d] = 0;
         if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]);
@@ -4113,10 +4268,14 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         if (back) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, raw, contrib);
         if (nkeep && v41_rd_keep()) expert_prefetch(m, layer, keep, nkeep, 0);
     }
-    if (ndev && !XT(join)(dev)) {   /* a batch failed (the tier stops): those draws here */
+    pt = pp_in(PP_JOIN);
+    const int joined = !ndev || XT(join)(dev);
+    pp_out(pt);
+    if (!joined) {   /* a batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
     }
+    pt = pp_in(PP_SUM);
     for (int r = 0; r < rows; r++) {
         float *o = outc + (size_t)r * dim;
         memset(o, 0, (size_t)dim * sizeof(float));
@@ -4134,7 +4293,9 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         const float *sh = shared + (size_t)r * dim;
         if (with_shared) for (int i = 0; i < dim; i++) o[i] += sh[i];
     }
+    pp_out(pt);
     free(shared); free(contrib); free(taken); free(dev);
+    pp_out(pw);
 }
 /* The tier's streaming (a big prompt chunk's cold experts on the device): a group of a
  * backbone layer's experts through its cache as moe_vk_cpu reads them (expert_slots_at:
@@ -4146,7 +4307,9 @@ static int vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc
     if (n > 64) n = 64;
     if (n < 1) return 0;
     Slot *slot[64];
+    const int pw = pp_in(g_pp_cur == PP_PF ? PP_PF_DISK : PP_ST_DISK);
     expert_slots_at(m, cache, "layers", layer, e, n, slot);
+    pp_out(pw);
     for (int u = 0; u < n; u++) { srcs[u] = vk_slot_src(m, slot[u]); h[u] = slot[u]; }
     return n;
 }
@@ -4527,12 +4690,14 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int *chosen = xmalloc((size_t)n * topk * sizeof(int), "routing");
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
+        const int pw = pp_in(PP_ROUTE);
         if (gate) memcpy(scores, gate, (size_t)n * E * sizeof(float));
         else mvb_rows(scores, E, &l->gate_w, x, dim, n);
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < n; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
         free(scores);
+        pp_out(pw);
         moe_vk_block(m, l, cache, kind, layer, topk, x, n, out, chosen, weights, with_shared);
         free(chosen); free(weights);
         return;
@@ -5719,6 +5884,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          const float *image_rows, int image_at, int image_h, int image_w,
                          const uint8_t *image_mask, int keep_rows) {
     Cfg *c = &m->c;
+    int pw = pp_in(PP_EMBED);
     /* V41_CAP_DECODE: a prompt's forward takes its host RAM from decode's slots, the first step after it grows them */
     if (n > 1 && !spec_batch) v41_cap_give(m, n);
     else if (n == 1 && g_v41_cap_due) v41_cap_grow(m);
@@ -5817,11 +5983,13 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 
     int rows_out = spec_batch || keep_rows;
     m->ptail_after = tail_after; m->ptail_rows = tail;
+    pp_out(pw);
 #ifdef COLI_VULKAN
     /* the dense chain runs its layers on the device (every layer, or a partial chain's
      * first N, the streams of every row then back here); 0: the CPU runs them all */
     int chained = v41c_forward(m, h, pre_mix, n, start_pos, spec_batch, rows_out);
     if (!chained && !coli_prompt_broken()) v41c_cpu_step(m, start_pos);   /* stopped: no CPU redo */
+    pp_out(pw);   /* V41_PROMPT_PROF: whatever part a forward the chain declined or gave up left open */
 #else
     int chained = 0;
 #endif
@@ -5987,6 +6155,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     }
     /* the last block's FFN mix collapses the stream one final time */
     int t0 = rows_out ? 0 : n - 1;
+    pw = pp_in(PP_HEAD);
     for (int t = t0; t < n; t++) {
         const float *mix = pre_mix + (size_t)t * hc;
         for (int i = 0; i < dim; i++) {
@@ -6009,6 +6178,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     for (int t = t0; !head_done && t < n; t++)
         mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in + (size_t)(t - t0) * dim);
     g_t_head += now_s() - head0;
+    pp_out(pw);
     trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
     {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
         static FILE *dump; static int dump_init;
@@ -7075,6 +7245,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
                            float **pending_image, int *pending_h, int *pending_w, V41Req *rq, int lone) {
     Cfg *c = &m->c;
     double turn_started = now_s();
+    pp_start();
     double disk0 = m->t_disk, expert0 = m->t_expert, attn0 = m->t_attn, engram0 = m->t_engram;
     uint64_t forwards0 = m->forwards, hits0 = m->hits, miss0 = m->miss;
     uint64_t ebytes0 = m->expert_bytes;
@@ -7088,8 +7259,11 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
      * again by the time the prompt's forward plans its chunks */
     v41c_tier_prompt();
 #endif
+    int pw = pp_in(PP_TOK);
     int n_prompt = tok_encode(tokenizer, (const char *)cmd->payload,
                               (int)cmd->payload_bytes, ids, c->max_positions + 1);
+    pp_out(pw);
+    pw = pp_in(PP_PREFIX);
     int budget = serve_budget(n_prompt, cmd->max_tokens, c->max_positions,
                               cmd->logprobs);
     if (budget < 0) {
@@ -7178,6 +7352,8 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
                                         ids, n_prompt);
         }
     }
+    pp_out(pw);
+    const int rows_read = n_prompt - reuse;
     coli_serve_write_accept(stdout, cmd->id, n_prompt);
     float *aligned = NULL;
     uint8_t *image_mask = NULL;
@@ -7217,7 +7393,9 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         forward_chunked(m, ids + reuse, ckpt_at - reuse, logits);
         g_coli_prompt_break = NULL;
         if (!brk.control) {
+            pw = pp_in(PP_CKPT);
             v41_ckpt_store(m, &g_ckpt, ids, ckpt_at);
+            pp_out(pw);
             reuse = ckpt_at;
         }
     }
@@ -7250,8 +7428,11 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         if (lone) g_coli_prompt_break = &brk;
         if (!aligned && image_at < 0) {
             forward_chunked(m, ids + reuse, n_prompt - reuse, logits);
-            if (!brk.control && v41_ckpt_roll() && n_prompt >= v41_ckpt_min())
+            if (!brk.control && v41_ckpt_roll() && n_prompt >= v41_ckpt_min()) {
+                pw = pp_in(PP_CKPT);
                 v41_ckpt_store(m, &g_roll, ids, n_prompt);
+                pp_out(pw);
+            }
         } else
             forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
                                image_at, image_h, image_w, image_mask);
@@ -7280,6 +7461,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
             fflush(stderr);
         }
     }
+    pp_report(n_prompt, rows_read, c->n_layers);
     rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
     rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
     rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
@@ -8617,7 +8799,9 @@ int main(int argc, char **argv) {
 
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
     double prefill_started = now_s();
+    pp_start();
     forward(&m, prompt, n_prompt, logits);
+    pp_report(n_prompt, n_prompt, c->n_layers);
     if (m.spec.active) spec_step(&m, 0, m.last_start, m.last_rows, NULL, NULL);
     double prefill = now_s() - prefill_started;
 

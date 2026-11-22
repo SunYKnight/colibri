@@ -5,6 +5,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_PROMPT_PROF=1` prints where a served prompt's wall time
+  went on the engine's thread: named parts that sum to it (uploads and
+  readbacks with their MB, waits on the device and on disk, the tier's step
+  by its own clocks, engram lookups, the CPU experts' rows, the routed sum,
+  the head), the device's own seconds beside them, and with `2` a line a
+  layer. V4.1 Flash on a Radeon RX 6900 XT, cold 4029-token prompt, 57.6 s:
+  conversions of streamed experts into the tier's slots 10.6 s, waits on disk
+  15.1, waits on the device 11.6 (it computed 20.7 s in all), engram lookups
+  5.0, CPU expert rows 5.0, uploads and readbacks 5.4 (41 GB), the routed sum
+  1.1. A 19k prompt, 148 s: waits on the device 49, conversions 20.6, disk
+  25.4, engram 15.3, uploads and readbacks 15.8 (128 GB).
 - deepseek_v41: `COLI_VK_VRAMIO_DECODE=1` (off by default, beside
   `COLI_VK_VRAMIO`) takes decode's cold experts from the drives into the
   device's memory. The raw streaming slots stay through decode; a one-row

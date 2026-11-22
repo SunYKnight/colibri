@@ -197,6 +197,8 @@ typedef struct {
 /* The experts and file bytes read from the drives into the device's memory so far, the time those reads took
  * in ms, and the experts a raw slot took through RAM instead (its fallback). */
 typedef struct { unsigned long long experts, bytes, fallbacks; double ms; } VktRawStats;
+/* vkt_step_times: the engine thread's ms in the streaming so far, by what it did, and the device's own. */
+typedef struct { double load_ms, conv_ms, commit_ms, raw_ms, x_ms, submit_ms, wait_ms, dev_ms; } VktStepTimes;
 /* Decode's raw slots (vkt_rd_*), so far: the one-row steps and tokens they took part in; the routed experts by
  * route: r_res the device's residents, r_slot found in a raw slot (read ahead of the route, or for an earlier
  * one), r_miss read for the step because neither the device nor RAM held them, r_split read for the step
@@ -365,6 +367,11 @@ double vkt_peak_ms(int reset);
 unsigned long long vkt_stream_bytes(void);
 /* Raw slots' totals so far; a forward's or a turn's share is the difference across it. */
 void vkt_raw_stats(VktRawStats *out);
+/* The engine thread's time in the streaming so far, in ms (V41_PROMPT_PROF's split of a prompt step): the
+ * engine's loads of experts for the slots (its RAM cache or the disk), their conversion into the slots, the
+ * uploads' commit, the raw slots' fills, the step's token rows up, the sub-batches' recording, its waits for
+ * the device's batches; and the device's own time in them. A step's share is the difference across it. */
+void vkt_step_times(VktStepTimes *out);
 /* Decode's raw slots (COLI_VK_VRAMIO with COLI_VK_VRAMIO_DECODE=1; vk_tier.c, "decode's raw slots"): in a
  * one-row step the routed experts the device does not hold are read from the drives into raw slots and
  * computed there in a second batch, instead of on the CPU. The engine thread, in this order a layer:
@@ -523,6 +530,7 @@ static inline size_t vkt_stream_room(void){return 0;}
 static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline unsigned long long vkt_stream_bytes(void){return 0;}
 static inline void vkt_raw_stats(VktRawStats *o){o->experts=o->bytes=o->fallbacks=0;o->ms=0;}
+static inline void vkt_step_times(VktStepTimes *o){*o=(VktStepTimes){0,0,0,0,0,0,0,0};}
 static inline int  vkt_rd_on(void){return 0;}
 static inline void vkt_rd_guess(int l,const int *e,int n,uint8_t *t){(void)l;(void)e;(void)n;(void)t;}
 static inline int  vkt_rd_take(int l,const float *x,int S,int K,const int *i,const float *w,const uint8_t *a,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)a;(void)t;return 0;}

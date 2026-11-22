@@ -1357,6 +1357,7 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
     int table = l->engram_index, width = e->cols * e->head_dim, H = c->hc_mult, D = c->dim;
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     double t0 = now_s();
+    const int pw = pp_in(PP_ENGRAM);
     for (int r = 0; r < nr; r++) {
         engram_hash(e, table, pb + r, ids);
         for (int col = 0; col < e->cols; col++)
@@ -1364,6 +1365,7 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
                    (size_t)e->head_dim * sizeof(float));
     }
     m->t_engram += now_s() - t0;
+    pp_out(pw);
     VkcDsEngram p = {nr, H, D, 0, D * (H + 1), 0, H * D, (int)ch->o_eq[i], (int)ch->o_ek[i], c->norm_eps};
     return vkc_write(ch->erows, 0, rows, (size_t)nr * width * sizeof(float)) &&
            vkc_matmul(v41c_w8(&l->eng_wkv), ch->erows, 0, ch->ekv, 0, nr) && vkc_dsv4_engram(ch->ekv, ch->prm, ch->xs, &p);
@@ -1584,6 +1586,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
     if (!xm || !hs || !x2 || !dsv || !rtd || !rs || (lists && !ls) || (blocks && !bs)) ret = 2;
     for (int i = lo; i <= hi && ret == 1; i++) {   /* hi: the last layer's FFN branch into the streams */
         Layer *l = i < hi ? &m->L[i] : NULL;
+        pp_layer(i);
         ColiVkTensor *rt = l ? v41c_router(m, i) : NULL;
         int a = -1, last = -1;                       /* the layer's first row and last chunk */
         for (int k = 0; k < nch; k++) if (v41c_top(m, ch, k * rows, n - k * rows < rows ? n - k * rows : rows, n) > i) last = k;
@@ -1594,15 +1597,22 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             if (i > top) continue;                   /* its rows' layers are through */
             int run = i < top;                       /* else its rows' last frame: the FFN branch, then down */
             f->pb = start + c0; f->nr = nr;
+            int pw = pp_in(PP_TABS);
             v41c_tabs(ch, m, f, sg->cs_, sg->wl);
             if (ls && i == lo) memcpy(ls + (size_t)c0 * LR, sg->wl, (size_t)nr * LR * sizeof(int));
+            pp_out(pw);
+            pw = pp_in(PP_UP);
+            pp_bytes(PP_UP, (size_t)nr * (HD + LR + (i == lo ? 0 : hr + 2 * D)) * sizeof(float));
             int ok = v41c_open(ch, m, f, c0, i == lo ? h + (size_t)c0 * HD : xm + (size_t)c0 * HD,
                                ls ? ls + (size_t)c0 * LR : sg->wl, sg->cs_, i == lo ? NULL : hs + (size_t)c0 * hr, pre_mix);
             if (ok && i == lo && k == 0) ok = v41c_sync(ch, m, start, sg->need);
             if (ok && i > lo) {
                 memcpy(vkc_ptr(ch->routed), rtd + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
-                ok = vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * sizeof(float)) && v41c_ffn_post(ch, m, nr);
+                ok = vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
             }
+            pp_out(pw);
+            pw = pp_in(PP_REC);
+            ok = ok && (i <= lo || v41c_ffn_post(ch, m, nr));
             int idx = run && c->index_source[i] && c->compress_ratio[i] > 0;
             if (ok && run && bs && idx && cs < i)
                 ok = vkc_write(ch->blist, 0, bs + (size_t)c0 * tb, (size_t)nr * tb * sizeof(int));
@@ -1614,15 +1624,24 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
                                  (k < nch - 1 || v41c_pull(ch, m, i, start, E, sg->pc, sg->pw))));
             ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
                  vkc_submit(0);
+            pp_out(pw);
             /* while the layer's last chunk runs, the tier loads the experts it will likely stream */
-            if (ok && run && k == last) vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
+            if (ok && run && k == last) {
+                pw = pp_in(PP_PF); pp_tier_in();
+                vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
+                pp_tier_out(1); pp_out(pw);
+            }
+            pw = pp_in(PP_DEV);
             ok = ok && vkc_finish();
+            pp_out(pw);
             m->t_attn += now_s() - ta;
             prof_add(P_DEV, pt);
             if (!ok) { ret = -1; break; }
+            pw = pp_in(PP_DOWN);
+            pp_bytes(PP_DOWN, (size_t)nr * (HD + hr + (run ? 2 * D + (rt ? NR : 0) : 0)) * sizeof(float));
             memcpy(xm + (size_t)c0 * HD, vkc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
             memcpy(hs + (size_t)c0 * hr, vkc_ptr(ch->hpd), (size_t)nr * hr * sizeof(float));
-            if (!run) continue;
+            if (!run) { pp_out(pw); continue; }
             if (a < 0) a = c0;
             memcpy(x2 + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
             memcpy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D * sizeof(float));
@@ -1637,6 +1656,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
                     memcpy(m->main_hidden + ((size_t)(c0 + s) * T + t) * D, mh + ((size_t)s * T + t) * D,
                            (size_t)D * sizeof(float));
             }
+            pp_out(pw);
         }
         if (ret == 1 && l && a >= 0) {   /* the routed experts, once for the layer's rows */
             double t1 = now_s(), pt = prof_t(n - a);
@@ -1646,6 +1666,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             ch->host_ms += (now_s() - t1) * 1e3;
         }
     }
+    pp_layer(-1);
     if (ret == 1) {
         if (!sg->all) memcpy(sg->outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
         for (int t = sg->all ? 0 : n - 1; t < n; t++)
@@ -1804,6 +1825,7 @@ static void v41c_tier_prompt(void) { g_v41c_tier_steps = 0; vkt_decode_shrink();
 static void v41c_off(V41Chain *ch) { ch->failed = 1; if (!ch->d) g_vk_chain = 0; }
 static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, int n, int start, int spec, int all, int *lost) {
     *lost = 0;
+    int pq = pp_in(PP_PLAN);
     Cfg *c = &m->c;
     int L = c->n_layers, lo = ch->lo, hi = lo + ch->n, D = c->dim, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, hd = c->head_dim, rd = c->rope_dim;
     int W = ch->W, LR = W + ch->K, T = m->spec.active ? c->n_spec_targets : 0, E = start + n;
@@ -1969,6 +1991,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
     VktRawStats rs0;
     vkt_raw_stats(&rs0);
+    pp_out(pq);
     if (lw) {
         V41Seg sg = {&f, rows, cand_out, list_out, list_w, all, need, pc, pw, cs_, er, outs, pres, wl};
         int r = v41c_lw(m, ch, h, pre_mix, n, start, &sg);
@@ -1993,9 +2016,11 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
         int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0, last = c0 + nr == n;
         f.pb = pb; f.nr = nr;
+        pq = pp_in(PP_UP);
         v41c_tabs(ch, m, &f, cs_, wl);
         if (!v41c_open(ch, m, &f, c0, h + (size_t)c0 * HD, wl, cs_, NULL, pre_mix)) goto lost;
         if (c0 == 0 && !v41c_sync(ch, m, start, need)) goto lost;
+        pp_out(pq);
         for (int i = 0; ch->ks.on && i < L && ok; i++) {   /* the split: each table's window over this chunk's new rows */
             if (ch->sli[i] < 0) continue;
             int r = c->compress_ratio[i], g0 = pb / r;
@@ -2019,6 +2044,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 return 0;
             }
             Layer *l = &m->L[i];
+            pp_layer(i);
+            pq = pp_in(PP_REC);
             if (pending) { ok = v41c_ffn_post(ch, m, nr); pending = 0; }   /* the FFN branch of the layer before */
             ok = ok && v41c_lead(ch, m, i, &f, er);
             double ta = now_s(), pt = prof_t(nr);
@@ -2027,10 +2054,17 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ColiVkTensor *rt = v41c_router(m, i);
             ok = ok && v41c_layer(ch, m, i, &f, rt, cand_out, look, &lk, &ls) && vkc_submit(0);   /* A1 */
             if (ok && lk > 0) ok = v41c_look_take(ch, m, i, lk, ls);
+            pp_out(pq);
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
-            if (ok) vkt_stream_prefetch(i, nr);
+            if (ok) {
+                pq = pp_in(PP_PF); pp_tier_in();
+                vkt_stream_prefetch(i, nr);
+                pp_tier_out(1); pp_out(pq);
+            }
+            pq = pp_in(PP_DEV);
             ok = ok && vkc_finish();
+            pp_out(pq);
             m->t_attn += now_s() - ta;
             prof_add(P_DEV, pt);
             if (!ok) break;
@@ -2052,12 +2086,15 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = ok && vkc_begin();
             pending = 1;
         }
+        pp_layer(-1);
+        pq = pp_in(PP_DEV);
         if (ok && pending) ok = v41c_ffn_post(ch, m, nr);
         ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
              (list_out < 0 || vkc_copy(ch->ld, 0, ch->list, 0, (size_t)nr * LR));
         for (int i = lo; ok && last && i < hi; i++)   /* what the host's state gets back */
             ok = v41c_pull(ch, m, i, start, E, pc, pw);
         ok = ok && vkc_submit(1);
+        pp_out(pq);
         if (!ok) goto lost;
         const float *xd = (const float *)vkc_ptr(ch->xd), *hpd = (const float *)vkc_ptr(ch->hpd);
         for (int s = 0; s < nr; s++) {
@@ -2075,6 +2112,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
     }
     /* every chunk is through: the host's state as the CPU would have left it */
+    pq = pp_in(PP_STATE);
     {
         const float *pl = (const float *)vkc_ptr(ch->pull);
         int save = spec && m->rollback_save && n > 1;
@@ -2158,6 +2196,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         ch->dmarks += st1.marks - st0.marks; ch->dmiss += st1.mark_misses - st0.mark_misses;
     }
     if (prompt) v41c_trim(ch);
+    pp_out(pq);
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
