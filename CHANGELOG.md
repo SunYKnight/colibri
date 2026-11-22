@@ -5,6 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_CHAIN_LW_KEEP=1` (off by default) keeps a prompt's
+  streams on the device between its layers when it runs layer by layer. The
+  host held every row's streams and shared expert rows between a layer's
+  frames and the next layer's: 250 KB a row and a layer down and up over
+  PCIe, 41 GB for a cold 4k prompt, each upload through a staging buffer of
+  the chunk's size made for that frame. They now stay in two device buffers
+  (100 KB a row) a chunk's frame copies its rows from and back to; the
+  frame's ops and their order are unchanged, so the tiny model's logits are
+  equal bit for bit (also with a partial chain, whose rows come down at the
+  end). Taken when the driver's budget holds the rows beside the tier's slots
+  and the chain's spare, else the host keeps them as before. V4.1 Flash on a
+  Radeon RX 6900 XT, cold 4029-token prompt beside the three switches below:
+  39.9 -> 34.4 s (102.8 -> 119.6 tok/s), uploads 4.92 -> 0.70 s, readbacks
+  2.04 -> 0.70 s, peak VRAM +0.4 GiB; the same reply at temperature 0.
 - deepseek_v41: `V41_STREAM_AHEAD=1` (off by default) reads a prompt step's
   cold experts from disk ahead of their use. A layer's step takes some 225 of
   its 384 experts from disk; the engine's thread read each of the tier's

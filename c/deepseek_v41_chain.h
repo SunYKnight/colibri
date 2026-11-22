@@ -111,6 +111,7 @@ typedef struct {
     int lnd;
     VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
     VkcBuf *dsd;                               /* a chunk's shared expert rows down (v41c_lw) */
+    VkcBuf *xall, *dsall;                      /* every row's streams and shared expert rows (V41_CHAIN_LW_KEEP) */
 } V41Chain;
 
 static V41Chain *g_v41c;
@@ -1416,7 +1417,7 @@ static int v41c_open(V41Chain *ch, Model *m, const V41Fwd *f, int c0, const floa
                      const float *hp, const float *pre_mix) {
     Cfg *c = &m->c;
     int H = c->hc_mult, HD = H * c->dim, hr = 2 * H + H * H, nr = f->nr, rd = c->rope_dim, LR = ch->W + ch->K;
-    if (!vkc_begin() || !vkc_write(ch->xs, 0, xs, (size_t)nr * HD * sizeof(float)) ||
+    if (!vkc_begin() || (xs && !vkc_write(ch->xs, 0, xs, (size_t)nr * HD * sizeof(float))) ||
         !vkc_write(ch->list, 0, lst, (size_t)nr * LR * sizeof(int)) ||
         !vkc_write(ch->cs, 0, cs_, (size_t)(f->csB + (nr + ch->rmax - 1) * rd) * sizeof(float))) return 0;
     if (hp) return vkc_write(ch->hpf, 0, hp, (size_t)nr * hr * sizeof(float));
@@ -1595,6 +1596,27 @@ typedef struct {
     float *cs_, *er, *outs, *pres;
     int *wl;
 } V41Seg;
+/* V41_CHAIN_LW_KEEP=1 (off unless set): layer by layer, every row's streams and shared expert rows stay on
+ * the device between a layer's frames and the next layer's (xall, dsall: 100 KB a row) instead of coming down
+ * to the host after each chunk's frame and going up again before the chunk's next one: 250 KB a row and a
+ * layer over PCIe, 41 GB for a cold 4k prompt, whose uploads each made a staging buffer of the chunk's size.
+ * A chunk's frame copies its rows in and out on the device; the frame's ops and their order are the same, so
+ * the same bits. Taken when the driver's budget holds both beside the tier's slots still to make and
+ * v41c_spare (a 16384-row forward: 1.7 GiB); else, and for the chain's first layer, the host's rows as before. */
+static int v41c_keep_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CHAIN_LW_KEEP"); on = e && atoi(e) > 0; }
+    return on;
+}
+static int v41c_keep(V41Chain *ch, size_t rows, size_t HD, size_t D) {
+    double used = 0, bud = 0;
+    const double need = (double)rows * (double)(HD + D) * sizeof(float);
+    int ok = v41c_keep_on() && coli_vk_mem_budget(&used, &bud) &&
+             (bud - used) * 1e9 - need >= (double)v41c_spare() + (double)vkt_stream_room();
+    ok = ok && v41c_res(&ch->xall, rows * HD, VKC_DEV) && v41c_res(&ch->dsall, rows * D, VKC_DEV);
+    if (!ok) { vkc_free(ch->xall); vkc_free(ch->dsall); ch->xall = ch->dsall = NULL; }
+    return ok;
+}
 /* The forward's layers layer by layer: 1 done (outs and pres as the chunks leave them), 0 a
  * served prompt's STOP or CANCEL, -1 a frame failed, 2 not taken (no host memory for its
  * rows: nothing ran). */
@@ -1617,6 +1639,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
     /* V41_STREAM_AHEAD: a layer's routes so far, by expert */
     int *ac = g_sa_on && c->n_activated <= MOE_TOPK_MAX ? calloc((size_t)NR, sizeof(int)) : NULL;
     if (!xm || !hs || !x2 || !dsv || !rtd || !rs || (lists && !ls) || (blocks && !bs)) ret = 2;
+    const int keep = ret == 1 && v41c_keep(ch, (size_t)n, (size_t)HD, (size_t)D);
     for (int i = lo; i <= hi && ret == 1; i++) {   /* hi: the last layer's FFN branch into the streams */
         Layer *l = i < hi ? &m->L[i] : NULL;
         pp_layer(i);
@@ -1636,13 +1659,16 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             if (ls && i == lo) memcpy(ls + (size_t)c0 * LR, sg->wl, (size_t)nr * LR * sizeof(int));
             pp_out(pw);
             pw = pp_in(PP_UP);
-            pp_bytes(PP_UP, (size_t)nr * (HD + LR + (i == lo ? 0 : hr + 2 * D)) * sizeof(float));
-            int ok = v41c_open(ch, m, f, c0, i == lo ? h + (size_t)c0 * HD : xm + (size_t)c0 * HD,
+            pp_bytes(PP_UP, (size_t)nr * ((keep && i > lo ? 0 : HD) + LR + (i == lo ? 0 : hr + (keep ? D : 2 * D))) *
+                            sizeof(float));
+            int ok = v41c_open(ch, m, f, c0, i == lo ? h + (size_t)c0 * HD : keep ? NULL : xm + (size_t)c0 * HD,
                                ls ? ls + (size_t)c0 * LR : sg->wl, sg->cs_, i == lo ? NULL : hs + (size_t)c0 * hr, pre_mix);
             if (ok && i == lo && k == 0) ok = v41c_sync(ch, m, start, sg->need);
             if (ok && i > lo) {
                 memcpy(vkc_ptr(ch->routed), rtd + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
-                ok = vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
+                ok = keep ? vkc_copy(ch->xs, 0, ch->xall, (size_t)c0 * HD, (size_t)nr * HD) &&
+                            vkc_copy(ch->ds, 0, ch->dsall, (size_t)c0 * D, (size_t)nr * D)
+                          : vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
             }
             pp_out(pw);
             pw = pp_in(PP_REC);
@@ -1653,11 +1679,13 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             ok = ok && (!run || v41c_lead(ch, m, i, f, sg->er));
             double ta = now_s(), pt = prof_t(nr);
             ok = ok && (!run || (v41c_layer(ch, m, i, f, rt, sg->cand_out || bs, 0, NULL, NULL) && v41c_shared(ch, m, l, nr) &&
-                                 vkc_copy(ch->dsd, 0, ch->ds, 0, (size_t)nr * D) &&
+                                 (keep ? vkc_copy(ch->dsall, (size_t)c0 * D, ch->ds, 0, (size_t)nr * D)
+                                       : vkc_copy(ch->dsd, 0, ch->ds, 0, (size_t)nr * D)) &&
                                  (!ls || !idx || vkc_copy(ch->ld, 0, ch->list, 0, (size_t)nr * LR)) &&
                                  (k < nch - 1 || v41c_pull(ch, m, i, start, E, sg->pc, sg->pw))));
-            ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
-                 vkc_submit(0);
+            ok = ok && (keep ? vkc_copy(ch->xall, (size_t)c0 * HD, ch->xs, 0, (size_t)nr * HD)
+                             : vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD)) &&
+                 vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) && vkc_submit(0);
             pp_out(pw);
             /* while the layer's last chunk runs, the tier loads the experts it will likely stream */
             if (ok && run && k == last) {
@@ -1673,13 +1701,14 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             prof_add(P_DEV, pt);
             if (!ok) { ret = -1; break; }
             pw = pp_in(PP_DOWN);
-            pp_bytes(PP_DOWN, (size_t)nr * (HD + hr + (run ? 2 * D + (rt ? NR : 0) : 0)) * sizeof(float));
-            memcpy(xm + (size_t)c0 * HD, vkc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
+            pp_bytes(PP_DOWN, (size_t)nr * ((keep ? 0 : HD) + hr + (run ? (keep ? D : 2 * D) + (rt ? NR : 0) : 0)) *
+                              sizeof(float));
+            if (!keep) memcpy(xm + (size_t)c0 * HD, vkc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
             memcpy(hs + (size_t)c0 * hr, vkc_ptr(ch->hpd), (size_t)nr * hr * sizeof(float));
             if (!run) { pp_out(pw); continue; }
             if (a < 0) a = c0;
             memcpy(x2 + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
-            memcpy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D * sizeof(float));
+            if (!keep) memcpy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D * sizeof(float));
             if (rt) memcpy(rs + (size_t)c0 * NR, vkc_ptr(ch->rsc), (size_t)nr * NR * sizeof(float));
             if (rt && ac) v41c_ahead(m, l, i, rs + (size_t)c0 * NR, nr, ac, k < last);
             if (ls && idx) memcpy(ls + (size_t)c0 * LR, vkc_ptr(ch->ld), (size_t)nr * LR * sizeof(int));
@@ -1704,8 +1733,20 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
     }
     pp_layer(-1);
     if (ac) sa_end(m);   /* a forward stopped between two chunks leaves a plan */
+    if (ret == 1 && keep) {   /* the rows the caller takes, from the device: all of them, or the last */
+        const size_t r0 = sg->all ? 0 : (size_t)n - 1;
+        const int pw = pp_in(PP_DOWN);
+        pp_bytes(PP_DOWN, ((size_t)n - r0) * HD * sizeof(float));
+        for (size_t r = r0; ret == 1 && r < (size_t)n; r += (size_t)rows) {
+            const size_t nr = (size_t)n - r < (size_t)rows ? (size_t)n - r : (size_t)rows;
+            float *dst = (sg->all ? xm : sg->outs) + (r - r0) * HD;
+            if (!vkc_read(ch->xall, r * HD, dst, nr * HD * sizeof(float))) ret = -1;
+        }
+        pp_out(pw);
+    }
+    vkc_free(ch->xall); vkc_free(ch->dsall); ch->xall = ch->dsall = NULL;
     if (ret == 1) {
-        if (!sg->all) memcpy(sg->outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
+        if (!sg->all && !keep) memcpy(sg->outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
         for (int t = sg->all ? 0 : n - 1; t < n; t++)
             memcpy(sg->pres + (size_t)(sg->all ? t : 0) * H, hs + (size_t)t * hr, (size_t)H * sizeof(float));
         if (sg->list_out >= 0) v41c_list_down(ch, m, ls, 0, n, start, n, sg->list_w);
