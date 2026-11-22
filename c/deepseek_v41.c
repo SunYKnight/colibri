@@ -8235,25 +8235,83 @@ static int v41_raw_other(int layer, int eid, int shard) {
     }
     return pick;
 }
-/* VktConfig.raw_plan: the expert's reads, each from a replica that qualifies. The per-drive counts take them
- * here: a plan the tier accepts is read. */
-static int v41_raw_plan(void *ctx, int layer, int eid, VktRawPlan *p) {
-    Model *m = ctx;
+/* The expert's reads as the primary's files name them, and for each its shard and the replica that qualifies
+ * for it: the one the routing picks, else another by the same hash. 0 = no reads, or a shard no replica has. */
+static int v41_raw_pick(Model *m, int layer, int eid, VktRawPlan *p, int *rep, int *shard) {
     const st_tensor *t[V41_EXPERT_TENSORS];
     const int want = expert_route(layer, eid);
-    int rep[VKT_RAW_READS];
     int ok = layer >= 0 && layer < m->c.n_layers && v41_raw_layout(m, layer, eid, p, t);
     for (int i = 0; ok && i < p->nread; i++) {
-        VktRawRead *r = &p->read[i];
-        const int shard = st_fidx(&m->S, r->fd);
-        rep[i] = g_raw.ok[want][shard] ? want : v41_raw_other(layer, eid, shard);
+        shard[i] = st_fidx(&m->S, p->read[i].fd);
+        rep[i] = g_raw.ok[want][shard[i]] ? want : v41_raw_other(layer, eid, shard[i]);
         ok = rep[i] >= 0;
-        if (ok) { r->fd = st_direct_fd_rep(&m->S, m->S.fds[shard], rep[i]); r->drive = g_raw.drive[rep[i]]; }
     }
-    for (int i = 0; ok && i < p->nread; i++) {
-        __atomic_fetch_add(&g_mir_bytes[rep[i]], p->read[i].need, __ATOMIC_RELAXED);
+    return ok;
+}
+/* The reads' files and drives are their replicas' from here. The per-drive counts take them here: a plan the
+ * tier accepts is read. */
+static void v41_raw_name(Model *m, VktRawPlan *p, const int *rep, const int *shard) {
+    for (int i = 0; i < p->nread; i++) {
+        VktRawRead *r = &p->read[i];
+        r->fd = st_direct_fd_rep(&m->S, m->S.fds[shard[i]], rep[i]);
+        r->drive = g_raw.drive[rep[i]];
+        __atomic_fetch_add(&g_mir_bytes[rep[i]], r->need, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_mir_nread[rep[i]], 1, __ATOMIC_RELAXED);
     }
+}
+/* VktConfig.raw_plan: the expert's reads, each from a replica that qualifies. */
+static int v41_raw_plan(void *ctx, int layer, int eid, VktRawPlan *p) {
+    Model *m = ctx;
+    int rep[VKT_RAW_READS], shard[VKT_RAW_READS];
+    const int ok = v41_raw_pick(m, layer, eid, p, rep, shard);
+    if (ok) v41_raw_name(m, p, rep, shard);
+    return ok;
+}
+static int v41_raw_share(int r) { return g_mir_cut[r] - (r ? g_mir_cut[r - 1] : 0); }
+/* VktConfig.raw_stripe: the same reads, the largest cut into a piece for each replica that qualifies for its
+ * shard, so the drives deliver one expert together (the replicas hold the same bytes at the same offsets).
+ * The pieces are whole blocks in the order of the replicas, sized so each replica's bytes of the expert follow
+ * its share of the routing (the weights of COLI_DISK_WEIGHTS), the expert's other reads counted to the replica
+ * that has them. One replica that qualifies, or a read too short to cut: v41_raw_plan's reads. */
+static int v41_raw_stripe(void *ctx, int layer, int eid, VktRawPlan *p) {
+    Model *m = ctx;
+    int rep[VKT_RAW_READS], shard[VKT_RAW_READS], q[V41_MIR_REPS], big = 0, nq = 0, wsum = 0;
+    const int ok = v41_raw_pick(m, layer, eid, p, rep, shard);
+    uint64_t total = 0, other[V41_MIR_REPS] = {0};
+    for (int i = 0; ok && i < p->nread; i++) if (p->read[i].len > p->read[big].len) big = i;
+    for (int r = 0; ok && r < g_mir_nrep && nq < VKT_RAW_READS - p->nread + 1; r++) {
+        if (g_raw.ok[r][shard[big]] && v41_raw_share(r) > 0) { q[nq++] = r; wsum += v41_raw_share(r); }
+    }
+    for (int i = 0; ok && i < p->nread; i++) {
+        total += p->read[i].len;
+        if (i != big) other[rep[i]] += p->read[i].len;
+    }
+    if (ok && nq > 1 && p->read[big].len / 4096 >= (uint64_t)nq) {
+        const VktRawRead b = p->read[big];
+        const int sh = shard[big];
+        uint64_t left = b.len / 4096, off = 0;
+        int at = big;
+        for (int j = 0; j < nq; j++) {
+            const double tgt = (double)total * v41_raw_share(q[j]) / wsum - (double)other[q[j]];
+            uint64_t nb = j == nq - 1 ? left : tgt > 0 ? (uint64_t)(tgt / 4096.0 + 0.5) : 0;
+            if (nb > left) nb = left;
+            if (nb) {
+                const uint64_t len = nb * 4096, need = b.need > off ? b.need - off : 0;
+                if (at != big) {   /* a piece more: the reads behind it move up */
+                    for (int i = p->nread; i > at; i--) {
+                        p->read[i] = p->read[i - 1]; rep[i] = rep[i - 1]; shard[i] = shard[i - 1];
+                    }
+                    p->nread++;
+                }
+                p->read[at] = (VktRawRead){.fd = b.fd, .file_off = b.file_off + off, .len = len,
+                                           .need = need < len ? need : len, .at = b.at + off};
+                rep[at] = q[j]; shard[at] = sh;
+                at++;
+                off += len; left -= nb;
+            }
+        }
+    }
+    if (ok) v41_raw_name(m, p, rep, shard);
     return ok;
 }
 #endif
@@ -8285,7 +8343,9 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
 #ifdef V41_RAW
-    if (!xt_cuda() && !m->gx && v41_raw_start(m)) { vc.raw_slot = g_raw.slot; vc.raw_plan = v41_raw_plan; }
+    if (!xt_cuda() && !m->gx && v41_raw_start(m)) {
+        vc.raw_slot = g_raw.slot; vc.raw_plan = v41_raw_plan; vc.raw_stripe = v41_raw_stripe;
+    }
 #endif
     rt_init("deepseek_v41", c->n_layers, c->n_routed);
     rt_drop_row(c->n_layers);   /* no MTP row: the history is the backbone's */

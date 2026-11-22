@@ -12,6 +12,8 @@
 #   split    a RAM cache of 8 a layer, some residents, COLI_VK_VRAMIO_SPLIT=all: the experts RAM holds are read
 #            for the step all the same, in the step's second batch beside the residents' first;
 #   guess    the same with reads ahead of the route (the lookahead): most land before their step;
+#   stripe   split, the model also at a second place as COLI_MODEL_MIRROR and COLI_VK_VRAMIO_STRIPE=1: an
+#            expert's rows read in pieces from both copies at once.
 # The cases where the CPU keeps a share (its rows differ from the device's, so no cmp against the reference)
 # must decode the reference's tokens and take both routes:
 #   mixed    COLI_VK_VRAMIO_SPLIT=0: misses to the slots, the experts RAM holds on the CPU;
@@ -117,6 +119,20 @@ same guess 8 "1 2" COLI_VK_TIER_GB=0.0005 COLI_VK_TIER_FILL=1 COLI_VK_TIER_STREA
 for m in $MODES; do
   n="guess-$([ "$m" = 1 ] && echo vramio || echo copy)"
   pos "$(ahead "$W/$n.log")" || fail "$n: no read ahead of a route"
+done
+same stripe 8 "1 4" COLI_VK_TIER_GB=0.0005 COLI_VK_TIER_FILL=1 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=all \
+  COLI_VK_VRAMIO_GUESS=0 COLI_VK_VRAMIO_STRIPE=1 COLI_MODEL_MIRROR="$FX.mirror" COLI_DISK_WEIGHTS=1,1
+same whole 8 "1 4" COLI_VK_TIER_GB=0.0005 COLI_VK_TIER_FILL=1 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=all \
+  COLI_VK_VRAMIO_GUESS=0 COLI_VK_VRAMIO_STRIPE=0 COLI_MODEL_MIRROR="$FX.mirror" COLI_DISK_WEIGHTS=1,1
+# reads <log>: the reads the run's replicas answered
+reads() { grep -a '^MIRROR: primary' "$1" | tail -n 1 | grep -o '[0-9]* reads' | awk '{ s += $1 } END { print s + 0 }'; }
+for m in $MODES; do
+  n="$([ "$m" = 1 ] && echo vramio || echo copy)"
+  grep -aq "an expert's reads spread over the drives" "$W/stripe-$n.log" || fail "stripe-$n: the reads were not spread"
+  [ "$(reads "$W/stripe-$n.log")" -gt "$(reads "$W/whole-$n.log")" ] ||
+    fail "stripe-$n: no more reads than with COLI_VK_VRAMIO_STRIPE=0"
+  echo "OK stripe-$n: $(reads "$W/stripe-$n.log") reads over the two copies, $(reads "$W/whole-$n.log") with" \
+    "COLI_VK_VRAMIO_STRIPE=0"
 done
 both mixed 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=0
 both auto 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8
