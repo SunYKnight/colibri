@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: the four prompt switches below together
+  (`V41_ENGRAM_BATCH=1 V41_MOE_SUM_PAR=1 V41_STREAM_AHEAD=1
+  V41_CHAIN_LW_KEEP=1`, beside the kept speed switches) on V4.1 Flash, Radeon
+  RX 6900 XT, one run an arm, the same reply at temperature 0: a cold
+  4029-token prompt 57.6 -> 34.4 s (71.2 -> 119.6 tok/s), a cold 19057-token
+  prompt (forwards of 16384 and 2673 rows) 148.1 -> 93.8 s (129.7 -> 206.6
+  tok/s), peak VRAM 14.65 -> 15.19 GiB there. What a 19k prompt still spends:
+  45.5 s waiting for the device (frames 27.5, the tier's batches 17.7), 19.3
+  converting streamed experts into the tier's slots, 8.0 on the CPU's expert
+  rows, 5.8 recording sub-batches.
 - deepseek_v41: `V41_CHAIN_LW_KEEP=1` (off by default) keeps a prompt's
   streams on the device between its layers when it runs layer by layer. The
   host held every row's streams and shared expert rows between a layer's
@@ -32,11 +42,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   layer the reads start when a layer's first chunk is routed, under the other
   chunks' frames, and the last chunk's frame fills the tier's slots with the
   experts routed so far (`vkt_stream_prefetch_ids`) instead of the history's
-  guess. The tiny model's logits are equal bit for bit with the switch on
-  (seven configurations: experts kept on the CPU, caches of 2 to 24 slots,
-  chunk by chunk, `COLI_VK_VRAMIO=copy`); on a real model the tier streams
-  the experts read ahead first, which may cut an expert over two sub-batches
-  elsewhere (last bits). V4.1 Flash on a Radeon RX 6900 XT, cold 4029-token
+  guess. The tier streams the experts read ahead first, which may cut an
+  expert over two sub-batches elsewhere (last bits): the tiny model's logits
+  are equal bit for bit with the switch on in seven configurations (experts
+  kept on the CPU, caches of 2 to 24 slots, chunk by chunk,
+  `COLI_VK_VRAMIO=copy`) and within 2.2e-7 of the largest logit in two
+  others (4 and 8 slots), the same tokens. V4.1 Flash on a Radeon RX 6900 XT, cold 4029-token
   prompt beside `V41_ENGRAM_BATCH=1 V41_MOE_SUM_PAR=1`: 51.2 -> 39.9 s (79.7
   -> 102.8 tok/s), waits on disk 13.9 -> 2.1 s, the slots' prefetch used 1280
   of 1280 experts instead of 572, 13 GB less read; the same reply at
