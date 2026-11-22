@@ -1491,10 +1491,11 @@ static void st_reclaim(void) {
     T.dmax[0] -= T.st_lent; T.max_resident -= T.st_lent; T.st_lent = 0;
     evict_over();
 }
+static int rd_keeps(void);   /* decode keeps the raw slots ("decode's raw slots") */
 void vkt_stream_lend(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_TIER_LEND"); on = !(e && *e == '0'); }
-    if (!on || !T.on || !T.st || T.inflight || T.st_lent || T.d2) return;
+    if (!on || !T.on || !T.st || T.inflight || T.st_lent || T.d2 || rd_keeps()) return;
     for (int i = 0; i < T.st_n; i++) {
         VStage *v = &T.st[i];
         if (v->ex) coli_vk_xb_expert_free(v->ex);
@@ -2735,6 +2736,7 @@ static struct {
     uint8_t hold[256];                  /* slots the guess named: no victims until its layer is routed */
     uint8_t dcls[RD_MAX];               /* per draw: 1 = the first batch reads a raw slot for it */
     int na;                             /* the first batch's rows */
+    int only;                           /* the second batch is the step's only one */
     int nb, issued, inflight, failed;   /* the second batch: experts, submitted, in flight; a batch failed */
     int bdraw[RD_MAX], bslot[RD_MAX], bmap[RD_MAX];
     ColiVkExpert *bex[RD_MAX];
@@ -2927,9 +2929,9 @@ static int rd_split(int nc, int nfly, double n_cpu, double held, double lead, in
     return k < nc ? k : nc;
 }
 /* A one-row step opens (issue, nothing in flight): the landed reads counted. 0 = no raw slots in this step. */
-static int rd_begin(int layer, int n) {
-    RD.step = 0; RD.nb = RD.issued = RD.inflight = RD.failed = RD.na = 0;
-    const int ok = n <= RD_MAX && layer < T.main_layers && rd_prepare();
+static int rd_begin(int layer, int S, int n) {
+    RD.step = 0; RD.nb = RD.issued = RD.inflight = RD.failed = RD.na = RD.only = 0;
+    const int ok = S == 1 && n <= RD_MAX && layer < T.main_layers && rd_prepare();
     if (ok) {
         memset(RD.dcls, 0, sizeof RD.dcls);
         for (int i = 0; i < RD_MAX; i++) RD.bmap[i] = -1;
@@ -2947,6 +2949,8 @@ static void rd_use(int sl) {
     s->pin = 1; s->used = ++RD.clock;
     if (s->guess) { RD.st.g_used++; s->guess = 0; }
 }
+/* Draw i's expert is in the first batch from a raw slot. */
+static void rd_mark(int i) { if (i < RD_MAX) RD.dcls[i] = 1; }
 /* The first batch is submitted: its draws by route, its raw slots held. rows: the batch's. */
 static void rd_issued(int layer, int n, const int *idx, const uint8_t *taken, int rows) {
     if (RD.step) {
@@ -3114,6 +3118,7 @@ int vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const f
         if (RD.nb) {
             T.can_balance = 0;
             if (!T.inflight) {          /* no first batch: the step is the second one's */
+                RD.only = 1;
                 for (int i = 0; i < n; i++) T.map[i] = -1;
                 T.inflight = 1; T.S = S; T.K = K; T.steps++; T.hy_n = 0;
                 T.d0_inflight = T.d2_inflight = 0; T.t_issued = now;
@@ -3139,7 +3144,7 @@ int vkt_rd_issue(uint8_t *taken, int last) {
         if (last && !RD.t_cpu_end) RD.t_cpu_end = t0;
         if (RD.nb && !RD.issued) sent = rd_submit(taken, t0, last);
         if (last && !T.inflight) rd_end();   /* neither batch: nothing joins, the step closes here */
-        else if (last && !RD.inflight && !T.d0_inflight && !T.d2_inflight && !T.hy_n && !RD.failed && !RD.nb) {
+        else if (last && RD.only && !RD.inflight && !RD.nb && !RD.failed) {
             T.inflight = 0;             /* the second batch was the step's only one and went to the CPU */
             rd_end();
         }
@@ -3147,10 +3152,41 @@ int vkt_rd_issue(uint8_t *taken, int last) {
     return sent;
 }
 void vkt_rd_stats(VktRdStats *out) { *out = RD.st; out->cpu_ms_expert = RD.c_ms; }
+/* The tier line's part: a decode token's experts by route and what it waited for the drives, since the last. */
+static void rd_report(const char *scope) {
+    const VktRdStats a = RD.st, b = RD.rep;
+    const double tk = a.tokens > b.tokens ? (double)(a.tokens - b.tokens) : 1.0;
+    const unsigned long long reads = a.reads - b.reads;
+    if (a.steps > b.steps) {
+        fprintf(stderr, " | decode's raw slots: this %s %llu tokens, experts a token %.1f resident, %.1f held in a "
+                "raw slot, %.1f misses read into VRAM, %.1f read into VRAM beside RAM, %.1f the CPU's from RAM, %.1f "
+                "the CPU's after a read into RAM; a token waited %.2f ms for those reads and %.2f ms for their "
+                "batches; %.1f MB for misses, %.1f MB beside RAM, %.1f MB ahead of a route (%llu reads ahead, %llu "
+                "routed), %llu reads of %.2f ms, %llu failed; the CPU %.2f ms an expert",
+                scope, a.tokens - b.tokens, (double)(a.r_res - b.r_res) / tk, (double)(a.r_slot - b.r_slot) / tk,
+                (double)(a.r_miss - b.r_miss) / tk, (double)(a.r_split - b.r_split) / tk,
+                (double)(a.r_ram - b.r_ram) / tk, (double)(a.r_disk - b.r_disk) / tk, (a.wait_ms - b.wait_ms) / tk,
+                (a.batch_ms - b.batch_ms) / tk, (double)(a.b_miss - b.b_miss) / 1e6,
+                (double)(a.b_split - b.b_split) / 1e6, (double)(a.b_guess - b.b_guess) / 1e6,
+                a.g_issued - b.g_issued, a.g_used - b.g_used, reads,
+                reads ? (a.read_ms - b.read_ms) / (double)reads : 0.0, a.failed - b.failed, RD.c_ms);
+        RD.rep = a;
+    }
+}
+/* The tier shuts down: the reads landed, the books gone. */
+static void rd_free(void) {
+    rd_reset();
+    free(RD.s); free(RD.ya);
+    memset(&RD, 0, sizeof RD);
+    RD.env = RD.glayer = -1;
+}
 #else
 static void rd_reset(void) {}
 static int rd_keeps(void) { return 0; }
-static int rd_begin(int layer, int n) { (void)layer; (void)n; return 0; }
+static int rd_begin(int layer, int S, int n) { (void)layer; (void)S; (void)n; return 0; }
+static void rd_mark(int i) { (void)i; }
+static void rd_report(const char *scope) { (void)scope; }
+static void rd_free(void) {}
 static int rd_hit(int layer, int eid) { (void)layer; (void)eid; return -1; }
 static void rd_issued(int layer, int n, const int *idx, const uint8_t *taken, int rows) {
     (void)layer; (void)n; (void)idx; (void)taken; (void)rows;
@@ -3207,7 +3243,9 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     }
     T.last_layer = layer;
     quiesce();
-    if (T.st_ok && S >= T.gemm_rows && layer < T.main_layers) return issue_big(layer, x, S, K, idx, w, taken);
+    const int big = T.st_ok && S >= T.gemm_rows && layer < T.main_layers;
+    const int rd = rd_begin(layer, big ? 0 : S, S * K);   /* a one-row step: its raw slots' experts too */
+    if (big) return issue_big(layer, x, S, K, idx, w, taken);
     int E = T.c.experts, H = T.c.hidden, n = S * K;
     if (!grow_map(n)) return 0;
     /* a hybrid step: the host pool's experts the CPU can compute in place are its, at the join */
@@ -3225,19 +3263,21 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
         VSlot *v = slot(layer, e);
         if (v->heat < 0xFFFFFFFFu) v->heat++;
         v->last = T.tick;
-        if (v->state != VS_RESIDENT) continue;
-        if (hyb && v->host && grow_hy(n, T.hy_n + 1) && host_view(layer, e, &T.hy_v[T.hy_n])) {
+        const int rsl = rd && v->state != VS_RESIDENT ? rd_hit(layer, e) : -1;   /* whole in a raw slot */
+        if (v->state != VS_RESIDENT && rsl < 0) continue;
+        if (rsl < 0 && hyb && v->host && grow_hy(n, T.hy_n + 1) && host_view(layer, e, &T.hy_v[T.hy_n])) {
             T.hy_x[T.hy_n] = hy_keep_x(x + (size_t)(i / K) * H); T.hy_w[T.hy_n] = w ? w[i] : 1.f;
             T.hy_of[i] = T.hy_n++;
             continue;
         }
-        if (v->dev && rows1 >= T.d2_rows) continue;    /* the second device's batch is as large as it gets */
+        if (rsl < 0 && v->dev && rows1 >= T.d2_rows) continue;   /* the second device's batch is as large as it gets */
         int g = T.grp[e];
         if (g < 0) {
             if (total >= T.max_dev_rows || !grow_groups(ng + 1)) continue;   /* the batch is as large as it gets */
-            g = ng++; T.grp[e] = g; T.touched[g] = e; T.bex[g] = v->ex; T.brows[g] = 0;
+            g = ng++; T.grp[e] = g; T.touched[g] = e; T.bex[g] = rsl >= 0 ? T.st[rsl].ex : v->ex; T.brows[g] = 0;
         } else if (total >= T.max_dev_rows) continue;
-        T.brows[g]++; total++; rows1 += v->dev;
+        T.brows[g]++; total++; rows1 += rsl < 0 && v->dev;
+        if (rsl >= 0) rd_mark(i);
         T.map[i] = g;                                   /* group for now, row index below */
     }
     if (!ng && !T.hy_n) return 0;
@@ -3328,6 +3368,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
         if (j < rows0 ? !T.d0_inflight : !T.d2_inflight) { T.map[i] = -1; continue; }   /* not submitted: the CPU's */
         taken[i] = 1; took++;
     }
+    rd_issued(layer, n, idx, taken, rows0);
     T.served += (unsigned long long)took;
     if (T.hy_n) {   /* the join computes them */
         for (int i = 0; i < n; i++) if (T.hy_of[i] >= 0) taken[i] = 1;
@@ -3388,11 +3429,15 @@ int vkt_join(const float **rows) {
         if (T.share > 1.f) T.share = 1.f;
         if (T.share < 0.05f) T.share = 0.05f;
     }
+    ok = rd_join(t0) && ok;
     T.inflight = 0;
     int n = T.S * T.K;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
+        const float *rb = rd_row(i);
         rows[i] = !(ok && ok1 && hok) ? NULL : T.map[i] >= 0 ? T.by[T.map[i]]
-                : hn && T.hy_of[i] >= 0 ? T.hy_out + (size_t)T.hy_of[i] * T.c.hidden : NULL;
+                : hn && T.hy_of[i] >= 0 ? T.hy_out + (size_t)T.hy_of[i] * T.c.hidden : rb;
+    }
+    rd_end();
     if (!ok) {
         fprintf(stderr, VKT_TAG " tier %s: a batch failed, its experts are recomputed on the CPU and the tier stops\n", T.engine);
         T.on = 0;
@@ -4208,6 +4253,7 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                 T.rs.ms > 0 ? (double)T.rs.bytes / T.rs.ms / 1e6 : 0.0, T.rs.fallbacks, T.raw_noplan, T.raw_misfit,
                 T.raw_failed);
     }
+    rd_report(scope);
     if (T.dmax[2]) {
         ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
         char hh[32], hb[32];
@@ -4392,6 +4438,7 @@ void vkt_shutdown(void) {
         }
         for (int i = 0; T.st && i < T.st_n; i++) if (T.st[i].ex) coli_vk_xb_expert_free(T.st[i].ex);
     }
+    rd_free();
     raw_close();
     vr_stop();
     pthread_mutex_destroy(&T.mx); pthread_cond_destroy(&T.cv); pthread_cond_destroy(&T.cv_room); pthread_cond_destroy(&T.cv_done);

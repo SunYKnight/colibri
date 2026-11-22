@@ -1187,7 +1187,7 @@ static int v41c_look_take(V41Chain *ch, Model *m, int i, int lk, unsigned long l
     memcpy(scores, vkc_ptr(ch->lsc), (size_t)c->n_routed * sizeof(float));
     moe_gate(m, &m->L[i], c->n_routed, c->n_activated, scores, g_lookahead[i], w);
     g_lookahead_valid[i] = 1;
-    if (v41_lookahead()) expert_prefetch(m, i, g_lookahead[i], v41_lookahead_k(c->n_activated), 0);
+    if (v41_lookahead()) lookahead_read(m, i);
     for (int j = 1; j <= ch->lnd; j++) {
         memcpy(scores, vkc_ptr(ch->lsd[j - 1]), (size_t)c->n_routed * sizeof(float));
         lookahead_deep(m, i + j, j, scores);

@@ -4056,16 +4056,38 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
 /* A decode step's routed experts (a one-row block of the backbone) and those the tier took:
  * the turn line's share is the prompt's; decode is where the tier's size shows. */
 static uint64_t g_vkt_dec_routes, g_vkt_dec_dev;
+/* COLI_VK_VRAMIO_KEEP (default 1), with COLI_VK_VRAMIO_DECODE: a miss the device computed from a raw slot is
+ * read into the RAM cache as well, behind the step (the reader pool, nothing waits for it), so the cache
+ * holds what it holds after today's miss and the expert's next route finds it in RAM. 0: its bytes go to the
+ * device only, and it is a miss again once its raw slot is another's. */
+static int v41_rd_keep(void) {
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("COLI_VK_VRAMIO_KEEP"); k = !(e && *e == '0'); }
+    return k;
+}
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
- * history row and no EMAP mark, as on the CPU path) */
+ * history row and no EMAP mark, as on the CPU path).
+ * COLI_VK_VRAMIO_DECODE (vk_tier.h, "decode's raw slots"): of a one-row backbone step's draws the batch left,
+ * the tier takes those it reads from the drives into the device's memory (vkt_rd_take) and computes them in a
+ * second batch once the CPU's share is done; a draw whose read failed comes back to the CPU. */
 static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, int layer, int topk, const float *xc,
                          int rows, float *outc, const int *chosen, const float *weights, int with_shared) {
     int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers");
-    uint8_t *taken = xmalloc((size_t)draws * 2, "device draws"), *want = taken + draws;
+    uint8_t *taken = xmalloc((size_t)draws * 3, "device draws"), *want = taken + draws, *raw = want + draws;
     const float **dev = xmalloc((size_t)draws * sizeof(*dev), "device rows");
+    const int tl = v41_tier_layer(m, kind, layer);
+    const int rd = backbone && rows == 1 && topk <= MOE_TOPK_MAX && !xt_cuda() && vkt_rd_on();
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
-    int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
-    for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
+    int ndev = XT(issue)(tl, xc, rows, topk, chosen, taken);
+    for (int d = 0; d < draws; d++) {
+        want[d] = !taken[d]; raw[d] = 0;
+        if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]);
+    }
+    if (rd && vkt_rd_take(tl, xc, rows, topk, chosen, NULL, want, raw)) {
+        for (int d = 0; d < draws; d++) {
+            if (raw[d]) { want[d] = 0; taken[d] = 1; ehit_mark(m, layer, chosen[d]); }
+        }
+    }
     if (backbone && rows == 1) {
         g_vkt_dec_routes += (uint64_t)draws;
         for (int d = 0; d < draws; d++) g_vkt_dec_dev += taken[d];
@@ -4074,7 +4096,20 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
     { double ps = prof_t(rows); if (with_shared) shared_ffn_down(m, l, xc, rows, shared); prof_add(P_SHARED, ps); }
-    if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
+    if (rd) {
+        int keep[MOE_TOPK_MAX], nkeep = 0, back = 0;
+        vkt_rd_issue(taken, 1);
+        ndev = 0;
+        for (int d = 0; d < draws; d++) {
+            if (raw[d] && taken[d]) keep[nkeep++] = chosen[d];
+            raw[d] = raw[d] && !taken[d];   /* its read failed: the CPU's */
+            back += raw[d];
+            ndev += taken[d];
+        }
+        if (back) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, raw, contrib);
+        if (nkeep && v41_rd_keep()) expert_prefetch(m, layer, keep, nkeep, 0);
+    }
+    if (ndev && !XT(join)(dev)) {   /* a batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
     }
@@ -4396,6 +4431,16 @@ static float *lookahead_scratch(int dim) {
     static int have;
     if (have < dim) { free(buf); buf = xmalloc((size_t)dim * sizeof(float), "lookahead"); have = dim; }
     return buf;
+}
+/* The layer's guessed experts read ahead of its route: into the RAM cache, and with COLI_VK_VRAMIO_DECODE those
+ * RAM does not hold into the tier's raw slots as well (asked first: the cache's own read counts as held). */
+static void lookahead_read(Model *m, int layer) {
+    const int k = v41_lookahead_k(m->c.n_activated);
+#if defined(COLI_VULKAN)
+    uint8_t took[MOE_TOPK_MAX];
+    if (!xt_cuda() && vkt_rd_on()) vkt_rd_guess(layer, g_lookahead[layer], k, took);
+#endif
+    expert_prefetch(m, layer, g_lookahead[layer], k, 0);
 }
 
 /* V41_LOOKAHEAD_DEPTH's guesses: [j - 1][layer] is the one made j layers before the layer routes, with its hit
@@ -5845,8 +5890,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
             moe_gate(m, l, c->n_routed, c->n_activated, scores, g_lookahead[layer], w);
             g_lookahead_valid[layer] = 1;
             /* Stream the guessed experts while attention runs. */
-            if (v41_lookahead())
-                expert_prefetch(m, layer, g_lookahead[layer], v41_lookahead_k(c->n_activated), 0);
+            if (v41_lookahead()) lookahead_read(m, layer);
             /* V41_LOOKAHEAD_DEPTH: the layers after it from the same stream, the nearest first */
             for (int j = 1; j <= v41_lookahead_depth() && layer + j < c->n_layers && layer + j < V41_MAX_LAYERS; j++) {
                 rms_into(probe, collapsed, m->L[layer + j].ffn_norm.w, dim, c->norm_eps);
