@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `COLI_VK_VRAMIO_KEEP=3` and `4` (default `1`, with
+  `COLI_VK_VRAMIO_DECODE`) read a decode miss from the drives once where a
+  second read buys nothing. `3` keeps the RAM cache's lazy copy only for an
+  expert the cache would hold past its next eviction (a slot free in its
+  layer, or an expert there colder by the cache's heat). `4` gives such an
+  expert to the RAM cache alone (read at its guess or its route, the CPU's
+  rows) and reads the others into the device's memory alone. Unmeasured on a
+  real model. `tests/dsv41_vramio_decode.sh`: cases `heatg` (logits bit for
+  bit), `heat` and `once` (the reference's tokens).
 - deepseek_v41: `COLI_VK_VRAMIO_DECODE=1` (off by default, beside
   `COLI_VK_VRAMIO`) takes decode's cold experts from the drives into the
   device's memory. The raw streaming slots stay through decode; a one-row

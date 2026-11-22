@@ -245,6 +245,10 @@ typedef struct {
      * CPU also holds in RAM go back to the CPU (never ones it would read from disk),
      * and return to the device when it finishes early. Called on the engine thread. */
     int (*in_ram)(void *ctx, int layer, int eid);
+    /* Optional, with in_ram and decode's raw slots: 1 = the engine's RAM cache reads this expert itself now
+     * (it would keep it), so the tier reads it into no raw slot: a guess is the engine's to read ahead, a
+     * routed miss the CPU's after its read into RAM. Called on the engine thread. */
+    int (*ram_takes)(void *ctx, int layer, int eid);
     void *ram_ctx;
     /* Optional: at most this many experts resident whatever the budget holds (0 = no
      * cap); for an engine whose users already size its device tier in experts. */
@@ -371,7 +375,8 @@ void vkt_raw_stats(VktRawStats *out);
  * one-row step the routed experts the device does not hold are read from the drives into raw slots and
  * computed there in a second batch, instead of on the CPU. The engine thread, in this order a layer:
  *   vkt_rd_guess  optional, before the layer's attention: the experts a lookahead names. took[j] = 1 where
- *                 the tier reads (or holds) eids[j] in a raw slot, so the engine reads it into RAM no more.
+ *                 the tier reads (or holds) eids[j] in a raw slot, so the engine reads it into RAM no more;
+ *                 not one VktConfig.ram_takes says the RAM cache reads.
  *   vkt_issue     as ever; experts a raw slot already holds join its batch.
  *   vkt_rd_take   of the draws want[] the issue left: taken[i] = 1 for those whose experts go to raw slots.
  *                 Their reads start; the CPU computes the others. Returns how many; x and w as vkt_issue_w's,

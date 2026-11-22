@@ -2650,6 +2650,26 @@ static void expert_prefetch(Model *m, int layer, const int *guess, int k, int de
     g_pf_depth[depth][PF_ISSUED] += (uint64_t)n;
 }
 
+/* Would the layer's RAM cache keep this expert past its next eviction (COLI_VK_VRAMIO_KEEP=3 and 4)? It has a
+ * slot free, one the tier wants out of RAM, or one whose expert is colder than this one is once routed
+ * (pick_victim's order: the coldest goes, of two as cold the older). routed: the heat has its route already.
+ * Routing is Zipfian: most of a step's misses are colder than every expert the cache holds, and a copy of one
+ * is the cache's next victim before it is routed again, so its second read buys nothing. Without the LFU every
+ * expert is kept (the oldest goes). */
+static uint64_t g_keep_asked, g_keep_kept;
+static int v41_ram_keeps(Model *m, int layer, int eid, int routed) {
+    const LCache *cache = &m->cache[layer];
+    const uint32_t h = heat_of(m, layer, eid) + (routed ? 0u : 1u);
+    int keeps = !v41_cache_lfu() || !g_heat || cache->n < cache->cap;
+    for (int i = 0; !keeps && i < cache->n; i++) {
+        const Slot *s = &cache->slot[i];
+        keeps = s->eid >= 0 && s->pf_pend == 0 && (heat_of(m, layer, s->eid) < h || XT(ram_first)(layer, s->eid));
+    }
+    g_keep_asked++;
+    g_keep_kept += (uint64_t)keeps;
+    return keeps;
+}
+
 /* ------------------------------------------------------------- loading ----- */
 
 typedef struct {
@@ -4168,10 +4188,16 @@ static uint64_t g_vkt_dec_routes, g_vkt_dec_dev;
  * guess, a miss) is read into the RAM cache as well, so the cache holds what it holds after today's miss and
  * the expert's next route finds it in RAM; lazily, behind the reads into the device's memory (reader_main), so
  * the read the step waits for has the drives. 2: at once, beside them. 0: no such read: the expert's bytes go
- * to the device only and it is a miss again once its raw slot is another's. */
+ * to the device only and it is a miss again once its raw slot is another's.
+ * 3: lazily as 1, but only an expert the cache would keep (v41_ram_keeps); the others as 0.
+ * 4: one read an expert: one the cache would keep is the cache's alone (read into RAM at its guess or its
+ * route as without decode's raw slots, and the CPU computes it); the others go to the device alone, as 0. */
 static int v41_rd_keep(void) {
     static int k = -1;
-    if (k < 0) { const char *e = getenv("COLI_VK_VRAMIO_KEEP"); k = !e || !*e ? 1 : *e == '0' ? 0 : *e == '2' ? 2 : 1; }
+    if (k < 0) {
+        const char *e = getenv("COLI_VK_VRAMIO_KEEP");
+        k = !e || !*e ? 1 : *e >= '0' && *e <= '4' ? *e - '0' : 1;
+    }
     return k;
 }
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
@@ -4212,16 +4238,18 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     { double ps = prof_t(rows); if (with_shared) shared_ffn_down(m, l, xc, rows, shared); prof_add(P_SHARED, ps); }
     if (rd) {
         int keep[MOE_TOPK_MAX], nkeep = 0, back = 0;
+        const int how = v41_rd_keep();
         vkt_rd_issue(taken, 1);
         ndev = 0;
         for (int d = 0; d < draws; d++) {
-            if (raw[d] && taken[d]) keep[nkeep++] = chosen[d];
+            if (raw[d] && taken[d] && (how == 1 || how == 2 || (how == 3 && v41_ram_keeps(m, layer, chosen[d], 1))))
+                keep[nkeep++] = chosen[d];
             raw[d] = raw[d] && !taken[d];   /* its read failed: the CPU's */
             back += raw[d];
             ndev += taken[d];
         }
         if (back) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, raw, contrib);
-        if (nkeep && v41_rd_keep()) expert_prefetch(m, layer, keep, nkeep, 0, v41_rd_keep() == 1);
+        if (nkeep) expert_prefetch(m, layer, keep, nkeep, 0, how != 2);
     }
     if (ndev && !XT(join)(dev)) {   /* a batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
@@ -4548,7 +4576,7 @@ static float *lookahead_scratch(int dim) {
 }
 /* The layer's guessed experts read ahead of its route into the RAM cache. With COLI_VK_VRAMIO_DECODE the tier is
  * asked first: what it reads into a raw slot (or holds there) the device computes at the route, and the cache's
- * copy is a lazy read (COLI_VK_VRAMIO_KEEP). */
+ * copy is a lazy read, or none (COLI_VK_VRAMIO_KEEP). */
 static void lookahead_read(Model *m, int layer) {
     const int k = v41_lookahead_k(m->c.n_activated), keep = v41_rd_keep(), *g = g_lookahead[layer];
     int now[MOE_TOPK_MAX] = {0}, later[MOE_TOPK_MAX] = {0}, nn = 0, nl = 0;
@@ -4557,11 +4585,11 @@ static void lookahead_read(Model *m, int layer) {
     if (!xt_cuda() && vkt_rd_on()) vkt_rd_guess(layer, g, k, took);
 #endif
     for (int j = 0; j < k; j++) {
-        if (took[j] && keep != 2) later[nl++] = g[j];
-        else now[nn++] = g[j];
+        if (!took[j] || keep == 2) now[nn++] = g[j];
+        else if (keep == 1 || (keep == 3 && v41_ram_keeps(m, layer, g[j], 0))) later[nl++] = g[j];
     }
     expert_prefetch(m, layer, now, nn, 0, 0);
-    if (nl && keep) expert_prefetch(m, layer, later, nl, 0, 1);
+    if (nl) expert_prefetch(m, layer, later, nl, 0, 1);
 }
 
 /* V41_LOOKAHEAD_DEPTH's guesses: [j - 1][layer] is the one made j layers before the layer routes, with its hit
@@ -7897,8 +7925,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                                 "%llu waits lifted the bound\n",
                         (unsigned long long)g_lz_issued, (unsigned long long)g_lz_skipped,
                         (unsigned long long)(g_lq_tail - g_lq_head), (unsigned long long)g_lz_urged);
+            if (g_keep_asked)
+                fprintf(stderr, "[v41] RAM copies by heat (COLI_VK_VRAMIO_KEEP=%d): the cache would keep %llu of %llu "
+                                "experts it did not hold; the others' bytes went to the device only\n", v41_rd_keep(),
+                        (unsigned long long)g_keep_kept, (unsigned long long)g_keep_asked);
             g_pf_issued = g_pf_used = g_pf_waited = 0;
             g_lz_issued = g_lz_skipped = g_lz_urged = 0;
+            g_keep_asked = g_keep_kept = 0;
         }
         if (stats && m->spec.active && m->spec.written > written0) {
             fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn (%llu written)\n",
@@ -8073,6 +8106,12 @@ static int vk_in_ram(void *ctx, int layer, int e) {
         in = s->eid == e || (rd && s->pf_pend > 0 && s->pf_eid == e && !s->pf_lazy);
     }
     return in;
+}
+/* VktConfig.ram_takes (COLI_VK_VRAMIO_KEEP=4): the cache would keep this backbone expert, so its one read is
+ * the cache's (the lookahead's prefetch, or the route's read) and the tier reads it into no raw slot. */
+static int vk_ram_takes(void *ctx, int layer, int e) {
+    Model *m = ctx;
+    return v41_rd_keep() == 4 && layer >= 0 && layer < m->c.n_layers && v41_ram_keeps(m, layer, e, 0);
 }
 /* The tier's host pool took `bytes` of the RAM the expert cache was sized from (vk_tier.h,
  * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
@@ -8477,7 +8516,8 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .ram_reserve = expert * (size_t)cap * (size_t)c->n_layers,
                     .ram_floor = expert * (size_t)c->n_activated * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = v41_state_later(m),
-                    .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
+                    .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_takes = vk_ram_takes,
+                    .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
 #ifdef V41_RAW
     if (!xt_cuda() && !m->gx && v41_raw_start(m)) {

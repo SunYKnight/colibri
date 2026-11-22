@@ -2722,6 +2722,8 @@ static int grow_hy(int n, int np) {
  *   a guess     (vkt_rd_guess, the engine's lookahead before a layer's attention) starts such reads early: the
  *               guessed experts RAM does not hold, and of those it holds what the split would take. A guess
  *               the route does not take has its reads not yet made dropped (COLI_VK_VRAMIO_GUESS=0: none).
+ * A miss or a guess the engine's RAM cache reads itself (VktConfig.ram_takes) is none of these: one read, the
+ * cache's, and the CPU's rows.
  * A slot keeps its expert until another takes it (the one routed longest ago goes first), so an expert routed
  * again while it is there joins the first batch like a resident. The first batch is joined before the second
  * is submitted (one batch in flight on the tier's queue): its rows are copied out of the scratch first.
@@ -3069,6 +3071,8 @@ static int rd_submit(uint8_t *taken, double t0, int last) {
 
 int vkt_rd_busy(void) { return __atomic_load_n(&VR.rd_out, __ATOMIC_RELAXED) > 0; }
 int vkt_rd_on(void) { return rd_env() && !RD.dead && T.on && T.st_ok && T.c.raw_plan != NULL && !T.raw_bad; }
+/* The engine's RAM cache reads this expert itself (VktConfig.ram_takes): none of the raw slots' reads. */
+static int rd_rams(int layer, int eid) { return T.c.ram_takes && T.c.ram_takes(T.c.ram_ctx, layer, eid); }
 void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took) {
     int ram[RD_MAX], nram = 0, nmiss = 0;
     if (n > 0) memset(took, 0, (size_t)n);
@@ -3082,7 +3086,7 @@ void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took) {
             const int sl = known ? rd_find(layer, e) : -1;
             if (sl >= 0) { RD.hold[sl] = 1; took[j] = 1; }
             else if (known && T.c.in_ram && T.c.in_ram(T.c.ram_ctx, layer, e)) ram[nram++] = j;
-            else if (known) { took[j] = (uint8_t)rd_read(layer, e, 1, 0); nmiss += took[j]; }
+            else if (known && !rd_rams(layer, e)) { took[j] = (uint8_t)rd_read(layer, e, 1, 0); nmiss += took[j]; }
         }
         const int k = rd_split(nram, 0, RD.ncpu, 0, RD.lead_ms, nmiss > 0);
         for (int q = 0; q < k; q++) took[ram[q]] = (uint8_t)rd_read(layer, eids[ram[q]], 1, 1);
@@ -3113,7 +3117,8 @@ int vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const f
             if (sl >= 0 && (RD.s[sl].st == RDS_OK || !inram)) rd_member(i, sl, inram);
             else if (sl >= 0) fly[nfly++] = i;
             else if (inram) cand[ncand++] = i;
-            else if (ours && RD.route && rd_read(layer, e, 0, 0)) rd_member(i, rd_find(layer, e), 0);
+            else if (ours && RD.route && !rd_rams(layer, e) && rd_read(layer, e, 0, 0))
+                rd_member(i, rd_find(layer, e), 0);
             else if (ours) disk++;
         }
         /* of the experts RAM holds: those being read already first, then the last routed */
