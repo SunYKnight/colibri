@@ -56,12 +56,15 @@ about 1.9 ms each without the lazy reads) end inside that share. Left after it: 
 - `tests/dsv41_vramio_decode.sh <dir>`: all earlier cases, `heatg` (KEEP=3, logits bit for bit), `heat` and
   `once` (KEEP=3 and 4 with a cache of 4 a layer: the reference's tokens, both routes, reads at the route),
   by copy and by `/dev/vramio`.
-- Not measured on the real model. Arms: KEEP=1, 3, 4, each with `COLI_VK_TIER_STREAM_SLOTS=32` and `96`; read
-  `[v41] RAM copies by heat`, `reads of .. ms`, `a token waited`.
+- Measured on the real model (branch `dsv41-speed/final`, the prompt switches and `COLI_VK_VRAMIO=1` in both
+  arms, replies identical at temperature 0): KEEP=3 against decode without vramio, 2.4k prompt + 100 tokens
+  272.5 / 272.1 -> 228.6 / 226.6 ms a token (drive MB a token 1608 into VRAM + 627 into RAM, a read 3.2 ms,
+  77.8 misses and 131 CPU experts a token); 400 tokens 215.3 -> 170.8; at 120k of context 288.7 -> 219.7
+  (there `COLI_VK_VRAMIO` in the second arm only). KEEP=1 measured 240.7, KEEP=4 246.3 (one run each, before
+  the merge).
 
 ## Not written
 - RAM copy by a device copy (raw arena to a host-visible staging buffer on the tier's queue, the slot pinned
   until it lands, the lazy reader taking the staging's bytes): the link's other direction, no drive time.
 - One LFU over raw slots and residents: `rd_victim` by `score()` is a few lines, but the slots are a prompt's
   again at each prompt (`st_fill_raw` resets them), so it pays only with slots that outlive a prompt.
-- Without `COLI_VULKAN` 26c9b1fa does not compile (`v41_rd_keep` used by `lookahead_read` outside its `#if`).

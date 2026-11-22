@@ -11,9 +11,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   expert the cache would hold past its next eviction (a slot free in its
   layer, or an expert there colder by the cache's heat). `4` gives such an
   expert to the RAM cache alone (read at its guess or its route, the CPU's
-  rows) and reads the others into the device's memory alone. Unmeasured on a
-  real model. `tests/dsv41_vramio_decode.sh`: cases `heatg` (logits bit for
-  bit), `heat` and `once` (the reference's tokens).
+  rows) and reads the others into the device's memory alone.
+  `tests/dsv41_vramio_decode.sh`: cases `heatg` (logits bit for bit), `heat`
+  and `once` (the reference's tokens). V4.1 Flash on a Radeon RX 6900 XT,
+  the kept speed switches, the four prompt switches and `COLI_VK_VRAMIO=1` in
+  both arms, `COLI_VK_VRAMIO_DECODE=1 COLI_VK_VRAMIO_KEEP=3` against decode
+  without them, the same reply at temperature 0 in every pair: a 2.4k prompt
+  and 100 tokens 272.5 and 272.1 -> 228.6 and 226.6 ms a token; 400 tokens
+  215.3 -> 170.8; at 120k tokens of context 288.7 -> 219.7 (the prompt's
+  vramio on as well there: prefill 663.0 -> 654.5 s, no gain at that length;
+  the tier's residents 156 -> 89 beside the raw slots, peak VRAM 15.30 ->
+  15.74 GiB, the three notes answered, no failed read). `4` measured 246.3
+  once before and is not kept. A cold 4029-token prompt with
+  `COLI_VK_VRAMIO=1` beside the prompt switches: 34.2 and 34.0 -> 31.2 and
+  31.0 s.
+- deepseek_v41 builds without Vulkan again: `COLI_VK_VRAMIO_KEEP`'s getter
+  stood inside the tier's `#if` and the lookahead's reads use it.
 - deepseek_v41: `V41_CHAIN_LW_KEEP=1` no longer keeps device memory past a
   forward, and takes less of it. Its two buffers came from the dense chain's
   pool, where a block made for one of them is its size and an alignment
