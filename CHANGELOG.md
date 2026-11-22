@@ -14,15 +14,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   a slot joins the residents' batch. The lookahead's guess starts the reads
   before the attention (`COLI_VK_VRAMIO_GUESS`), an expert's large read is cut
   over every replica that qualifies (`COLI_VK_VRAMIO_STRIPE`: three drives
-  deliver one 18.8 MB expert together), the RAM cache still gets its copy
-  behind the step (`COLI_VK_VRAMIO_KEEP`), and of the experts RAM holds as many
-  go the same way as the measured times say end the step sooner
-  (`COLI_VK_VRAMIO_SPLIT=auto`; `0`: misses only). The rows are the device's
-  for the same expert as a resident: `tests/dsv41_vramio_decode.sh`, the tiny
-  model's logits bit for bit against a run with every expert resident, by
-  each route, also under ASan and UBSan. The turn's `[VK] tier` line counts a
-  token's experts by route and the ms it waited for reads. Not measured on
-  the model yet.
+  deliver one 18.8 MB expert together), and the RAM cache gets its copy
+  lazily, in 1 MiB pieces while the drives have no read a step waits for
+  (`COLI_VK_VRAMIO_KEEP`), with the cache's heat noted as after a CPU route.
+  `COLI_VK_VRAMIO_SPLIT=auto` also reads experts RAM holds (default `0`:
+  measured no gain). The rows are the device's for the same expert as a
+  resident: `tests/dsv41_vramio_decode.sh`, the tiny model's logits bit for bit
+  against a run with every expert resident, by each route. Measured on V4.1
+  Flash (RX 6900 XT, three NVMe drives, 2.4k prompt + 100 tokens, replies
+  identical where compared): base 271.1 ms a token, with the switch 239.4
+  (-11.7%, one run each: CPU experts 136.7 -> 86.4 ms, blocked on reads 53 ->
+  0, waiting for vramio reads 56.9, their batches 10.0). The drives bound it:
+  a miss is read twice (VRAM now, RAM behind).
 - deepseek_v41: `COLI_VK_VRAMIO=1` (off by default; Linux, an AMD card, the
   user's `vramio` kernel module loaded) reads a prompt's streamed experts from
   their drive into the device's memory with direct I/O, peer to peer, instead

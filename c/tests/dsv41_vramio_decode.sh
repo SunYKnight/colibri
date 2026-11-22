@@ -16,8 +16,8 @@
 #            expert's rows read in pieces from both copies at once.
 # The cases where the CPU keeps a share (its rows differ from the device's, so no cmp against the reference)
 # must decode the reference's tokens and take both routes:
-#   mixed    COLI_VK_VRAMIO_SPLIT=0: misses to the slots, the experts RAM holds on the CPU;
-#   auto     the split by the measured times.
+#   mixed    the default (COLI_VK_VRAMIO_SPLIT=0): misses to the slots, the experts RAM holds on the CPU;
+#   auto     COLI_VK_VRAMIO_SPLIT=auto: the split by the measured times.
 # Each case runs with the fill by copy (COLI_VK_VRAMIO=copy) and, where the module is loaded, by /dev/vramio
 # (COLI_VK_VRAMIO=1): the lines say which ran. BIN=<engine> runs another build (ASan/UBSan: any sanitizer
 # line fails the case).
@@ -135,5 +135,5 @@ for m in $MODES; do
     "COLI_VK_VRAMIO_STRIPE=0"
 done
 both mixed 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=0
-both auto 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8
+both auto 8 COLI_VK_TIER_GB=0.0003 COLI_VK_TIER_FILL=0 COLI_VK_TIER_STREAM_SLOTS=8 COLI_VK_VRAMIO_SPLIT=auto
 echo "PASS"

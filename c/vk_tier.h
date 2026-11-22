@@ -209,6 +209,8 @@ typedef struct {
     unsigned long long r_res, r_slot, r_miss, r_split, r_ram, r_disk;
     unsigned long long b_miss, b_split, b_guess;
     unsigned long long g_issued, g_used, failed;
+    unsigned long long cancelled;        /* reads ahead dropped at the route, their expert not routed */
+    unsigned long long issued, depth_sum; /* experts' reads queued; the experts' reads out at each, summed */
     double wait_ms, batch_ms, read_ms;
     unsigned long long reads;
     double cpu_ms_expert;
@@ -384,6 +386,9 @@ void vkt_raw_stats(VktRawStats *out);
  *   vkt_join      both batches' rows; 0 = the CPU recomputes every draw vkt_issue and vkt_rd_take took.
  * Each returns 0 and takes nothing when the switch is off or the slots are not raw. */
 int  vkt_rd_on(void);
+/* 1 while a read into a raw slot for decode is queued or being made (any thread): the engine's own reads that
+ * nothing waits for stay off the drives meanwhile. */
+int  vkt_rd_busy(void);
 void vkt_rd_guess(int layer, const int *eids, int n, uint8_t *took);
 int  vkt_rd_take(int layer, const float *x, int S, int K, const int *idx, const float *w, const uint8_t *want,
                  uint8_t *taken);
@@ -524,6 +529,7 @@ static inline double vkt_peak_ms(int r){(void)r;return 0;}
 static inline unsigned long long vkt_stream_bytes(void){return 0;}
 static inline void vkt_raw_stats(VktRawStats *o){o->experts=o->bytes=o->fallbacks=0;o->ms=0;}
 static inline int  vkt_rd_on(void){return 0;}
+static inline int  vkt_rd_busy(void){return 0;}
 static inline void vkt_rd_guess(int l,const int *e,int n,uint8_t *t){(void)l;(void)e;(void)n;(void)t;}
 static inline int  vkt_rd_take(int l,const float *x,int S,int K,const int *i,const float *w,const uint8_t *a,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)a;(void)t;return 0;}
 static inline int  vkt_rd_poll(void){return 1;}
