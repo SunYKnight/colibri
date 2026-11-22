@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_ENGRAM_BATCH=1` (off by default) reads a prompt chunk's
+  uncached n-gram rows with 32 reader threads before the dense chain's engram
+  layer looks them up. The chain looked each row up on its own, a miss two
+  synchronous reads of a 100 GB table: 14,300 misses a table in a cold 4k
+  prompt. The lookups are unchanged, so no bit moves. V4.1 Flash, cold
+  4029-token prompt: engram lookups 5.02 -> 0.28 s of 57.6 s (with
+  `V41_MOE_SUM_PAR=1`: 71.2 -> 79.7 tok/s, the same reply at temperature 0);
+  a 19k prompt spent 15.3 s there.
 - deepseek_v41: `V41_PROMPT_PROF=1` prints where a served prompt's wall time
   went on the engine's thread: named parts that sum to it (uploads and
   readbacks with their MB, waits on the device and on disk, the tier's step

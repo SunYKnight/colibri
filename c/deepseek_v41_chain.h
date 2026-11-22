@@ -1358,6 +1358,7 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     double t0 = now_s();
     const int pw = pp_in(PP_ENGRAM);
+    if (v41_engram_batch()) engram_warm_batch(e, table, pb, nr, v41_engram_batch());   /* V41_ENGRAM_BATCH */
     for (int r = 0; r < nr; r++) {
         engram_hash(e, table, pb + r, ids);
         for (int col = 0; col < e->cols; col++)

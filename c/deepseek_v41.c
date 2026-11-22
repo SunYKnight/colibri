@@ -1396,6 +1396,59 @@ static void engram_warm(Engram *e, int table, int pos0, int rows) {
     free(miss);
 }
 
+/* V41_ENGRAM_BATCH=n (off unless set; 1 = 32): the dense chain's engram layers read a prompt chunk's uncached
+ * n-gram rows with n reader threads before the lookups, which then find them in the page cache. The chain looked
+ * each row up on its own, a miss two synchronous reads of a table of 100 GB: 14,300 misses a table in a cold 4k
+ * prompt. The lookups themselves are unchanged (the same order, the same row cache), so no bit moves. The
+ * readers are threads of their own, not the OpenMP team: they wait on the drive, and a team grown past the
+ * cores would stay that size for the regions after it. */
+static int v41_engram_batch(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("V41_ENGRAM_BATCH");
+        n = e ? atoi(e) : 0;
+        if (n == 1) n = 32;
+        if (n < 0) n = 0;
+        if (n > 256) n = 256;
+    }
+    return n;
+}
+typedef struct { const EngramTable *t; const int64_t *miss; int n, head_dim, groups, next; } EngramReads;
+static void *engram_reader(void *arg) {
+    EngramReads *q = arg;
+    uint8_t bytes[512], scales[64];
+    for (int k = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED); k < q->n;
+         k = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED)) {
+        st_pread_full(q->t->fd_w, bytes, (size_t)q->head_dim, q->t->off_w + q->miss[k] * q->head_dim, "engram row");
+        st_pread_full(q->t->fd_s, scales, (size_t)q->groups, q->t->off_s + q->miss[k] * q->groups, "engram scale");
+    }
+    return NULL;
+}
+/* engram_warm for the chain's chunk at pos0: its misses read by `threads` readers. Only the checkpoint's
+ * layout (rows and scales apart, as engram_warm reads them); another table keeps its lookups. */
+static void engram_warm_batch(Engram *e, int table, int pos0, int rows, int threads) {
+    EngramTable *t = &e->table[table];
+    const int groups = e->head_dim / 32;
+    if (t->gt < 0 && !t->inline_scales && e->head_dim <= 512 && groups <= 64 && rows > 1) {
+        int64_t *miss = xmalloc((size_t)rows * e->cols * sizeof(int64_t), "engram misses");
+        int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
+        int n = 0;
+        for (int r = 0; r < rows; r++) {
+            engram_hash(e, table, pos0 + r, ids);
+            for (int col = 0; col < e->cols; col++)
+                if (ids[col] >= 0 && ids[col] < t->rows && !engram_cached(t, ids[col])) miss[n++] = ids[col];
+        }
+        EngramReads q = {t, miss, n, e->head_dim, groups, 0};
+        pthread_t th[256];
+        int made = 0;
+        if (threads > n / 4) threads = n / 4;   /* a handful of misses: this thread reads them below */
+        while (made < threads && pthread_create(&th[made], NULL, engram_reader, &q) == 0) made++;
+        engram_reader(&q);
+        for (int k = 0; k < made; k++) pthread_join(th[k], NULL);
+        free(miss);
+    }
+}
+
 /* engram.py NgramHashState: the ids of the n-grams ending at `pos`, for one table.
  * `out` receives `cols` row ids. */
 static void engram_hash(const Engram *e, int table, int pos, int64_t *out) {
