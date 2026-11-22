@@ -4271,6 +4271,14 @@ static int v41_rd_keep(void) {
     if (k < 0) { const char *e = getenv("COLI_VK_VRAMIO_KEEP"); k = !(e && *e == '0'); }
     return k;
 }
+/* V41_MOE_SUM_PAR=1 (off unless set): a block's routed sum, each row its draws in rank order, over the rows in
+ * parallel. A prompt layer's step sums 6 x 5120 floats a row on one thread (495 MB read for 4029 rows); a
+ * row's own order of additions stays, so no bit moves. Blocks of fewer than 64 rows (decode) stay serial. */
+static int v41_moe_sum_par(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_MOE_SUM_PAR"); on = e && atoi(e) != 0; }
+    return on;
+}
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
  * history row and no EMAP mark, as on the CPU path).
  * COLI_VK_VRAMIO_DECODE (vk_tier.h, "decode's raw slots"): of a one-row backbone step's draws the batch left,
@@ -4329,6 +4337,8 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         memset(taken, 0, (size_t)draws);
     }
     pt = pp_in(PP_SUM);
+    const int sum_par = rows >= 64 && v41_moe_sum_par();
+    #pragma omp parallel for schedule(static) if (sum_par)
     for (int r = 0; r < rows; r++) {
         float *o = outc + (size_t)r * dim;
         memset(o, 0, (size_t)dim * sizeof(float));

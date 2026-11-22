@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_MOE_SUM_PAR=1` (off by default) adds a prompt step's
+  routed rows over the positions in parallel, each position its draws in rank
+  order as before: the same bits. V4.1 Flash on a Radeon RX 6900 XT, cold
+  4029-token prompt: the routed sum 1.11 -> 0.78 s.
 - deepseek_v41: `V41_ENGRAM_BATCH=1` (off by default) reads a prompt chunk's
   uncached n-gram rows with 32 reader threads before the dense chain's engram
   layer looks them up. The chain looked each row up on its own, a miss two
