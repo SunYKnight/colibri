@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_STREAM_AHEAD=1` (off by default) reads a prompt step's
+  cold experts from disk ahead of their use. A layer's step takes some 225 of
+  its 384 experts from disk; the engine's thread read each of the tier's
+  groups when it was asked for, then converted it, then waited for the
+  device, so the drives idled while it converted and the device ran dry while
+  it read. Now the tier names the experts a step will ask for, in order, and
+  those it leaves to the CPU (`VktConfig.plan`, `.ready`); the reader pool
+  reads them in that order into the layer's expert cache while the thread
+  converts and waits, a slot the plan holds is no victim until its expert was
+  used, and the CPU's experts are computed from the same slots. Layer by
+  layer the reads start when a layer's first chunk is routed, under the other
+  chunks' frames, and the last chunk's frame fills the tier's slots with the
+  experts routed so far (`vkt_stream_prefetch_ids`) instead of the history's
+  guess. The tiny model's logits are equal bit for bit with the switch on
+  (seven configurations: experts kept on the CPU, caches of 2 to 24 slots,
+  chunk by chunk, `COLI_VK_VRAMIO=copy`); on a real model the tier streams
+  the experts read ahead first, which may cut an expert over two sub-batches
+  elsewhere (last bits). V4.1 Flash on a Radeon RX 6900 XT, cold 4029-token
+  prompt beside `V41_ENGRAM_BATCH=1 V41_MOE_SUM_PAR=1`: 51.2 -> 39.9 s (79.7
+  -> 102.8 tok/s), waits on disk 13.9 -> 2.1 s, the slots' prefetch used 1280
+  of 1280 experts instead of 572, 13 GB less read; the same reply at
+  temperature 0.
 - deepseek_v41: `V41_MOE_SUM_PAR=1` (off by default) adds a prompt step's
   routed rows over the positions in parallel, each position its draws in rank
   order as before: the same bits. V4.1 Flash on a Radeon RX 6900 XT, cold

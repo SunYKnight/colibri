@@ -1555,6 +1555,36 @@ static int v41c_lw_on(void) {
     if (on < 0) { const char *e = getenv("V41_CHAIN_LAYERWISE"); on = e && atoi(e) > 0; }
     return on;
 }
+/* V41_STREAM_AHEAD, layer by layer: the rows of a chunk whose frame is back (their router scores) counted into
+ * cnt[n_routed], the layer's routes so far. With more chunks of the layer to come, the experts those routes
+ * already take past the tier's streaming threshold, the most routed first, are the layer's plan from here
+ * (sa_plan): the reader pool reads them while the other chunks' frames run. Each of them is streamed whatever
+ * the later rows route, so no read is for nothing. The routing is moe_run_at's own (moe_gate on a copy of the
+ * scores); the step routes again over every row. */
+static void v41c_ahead(Model *m, Layer *l, int layer, const float *scores, int nr, int *cnt, int more) {
+    const Cfg *c = &m->c;
+    const int E = c->n_routed, K = c->n_activated, R = vkt_stream_rows(), pw = pp_in(PP_ROUTE);
+    float *sc = R > 0 ? malloc((size_t)nr * E * sizeof(float)) : NULL;
+    float *w = R > 0 ? malloc((size_t)nr * K * sizeof(float)) : NULL;
+    int *pick = R > 0 ? malloc(((size_t)nr * K + E) * sizeof(int)) : NULL;
+    if (sc && w && pick) {
+        int *ids = pick + (size_t)nr * K, n = 0;
+        memcpy(sc, scores, (size_t)nr * E * sizeof(float));
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < nr; r++)
+            moe_gate(m, l, E, K, sc + (size_t)r * E, pick + (size_t)r * K, w + (size_t)r * K);
+        for (size_t d = 0; d < (size_t)nr * K; d++) cnt[pick[d]]++;
+        for (int e = 0; more && e < E; e++) {
+            if (cnt[e] < R || vkt_resident(layer, e)) continue;
+            int at = n++;
+            while (at > 0 && cnt[ids[at - 1]] < cnt[e]) { ids[at] = ids[at - 1]; at--; }
+            ids[at] = e;
+        }
+        if (more) sa_plan(m, layer, ids, n);
+    }
+    free(sc); free(w); free(pick);
+    pp_out(pw);
+}
 /* what v41c_forward_seg made for its chunks */
 typedef struct {
     V41Fwd *f;
@@ -1584,12 +1614,15 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
     float *rs = malloc((size_t)n * NR * sizeof(float));
     int *ls = lists ? malloc((size_t)n * LR * sizeof(int)) : NULL, *bs = blocks ? malloc((size_t)n * tb * sizeof(int)) : NULL;
     int ret = 1;
+    /* V41_STREAM_AHEAD: a layer's routes so far, by expert */
+    int *ac = g_sa_on && c->n_activated <= MOE_TOPK_MAX ? calloc((size_t)NR, sizeof(int)) : NULL;
     if (!xm || !hs || !x2 || !dsv || !rtd || !rs || (lists && !ls) || (blocks && !bs)) ret = 2;
     for (int i = lo; i <= hi && ret == 1; i++) {   /* hi: the last layer's FFN branch into the streams */
         Layer *l = i < hi ? &m->L[i] : NULL;
         pp_layer(i);
         ColiVkTensor *rt = l ? v41c_router(m, i) : NULL;
         int a = -1, last = -1;                       /* the layer's first row and last chunk */
+        if (ac) memset(ac, 0, (size_t)NR * sizeof(int));
         for (int k = 0; k < nch; k++) if (v41c_top(m, ch, k * rows, n - k * rows < rows ? n - k * rows : rows, n) > i) last = k;
         for (int k = 0; k < nch && ret == 1; k++) {
             /* a served prompt's STOP or CANCEL between two frames (prompt_break.h) */
@@ -1629,7 +1662,8 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             /* while the layer's last chunk runs, the tier loads the experts it will likely stream */
             if (ok && run && k == last) {
                 pw = pp_in(PP_PF); pp_tier_in();
-                vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
+                if (g_sa.layer == i && g_sa.n > 0) vkt_stream_prefetch_ids(i, g_sa.want, g_sa.n);
+                else vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
                 pp_tier_out(1); pp_out(pw);
             }
             pw = pp_in(PP_DEV);
@@ -1647,6 +1681,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             memcpy(x2 + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
             memcpy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D * sizeof(float));
             if (rt) memcpy(rs + (size_t)c0 * NR, vkc_ptr(ch->rsc), (size_t)nr * NR * sizeof(float));
+            if (rt && ac) v41c_ahead(m, l, i, rs + (size_t)c0 * NR, nr, ac, k < last);
             if (ls && idx) memcpy(ls + (size_t)c0 * LR, vkc_ptr(ch->ld), (size_t)nr * LR * sizeof(int));
             if (bs && i == cs) memcpy(bs + (size_t)c0 * tb, vkc_ptr(ch->cmd), (size_t)nr * tb * sizeof(int));
             if (sg->cand_out && i == cs) v41c_cand_mask(m, (const int32_t *)vkc_ptr(ch->cmd), f->pb, nr, c0);
@@ -1668,6 +1703,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
         }
     }
     pp_layer(-1);
+    if (ac) sa_end(m);   /* a forward stopped between two chunks leaves a plan */
     if (ret == 1) {
         if (!sg->all) memcpy(sg->outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
         for (int t = sg->all ? 0 : n - 1; t < n; t++)
@@ -1675,7 +1711,7 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
         if (sg->list_out >= 0) v41c_list_down(ch, m, ls, 0, n, start, n, sg->list_w);
     }
     if (!sg->all) free(xm);
-    free(hs); free(x2); free(dsv); free(rtd); free(rs); free(ls); free(bs);
+    free(hs); free(x2); free(dsv); free(rtd); free(rs); free(ls); free(bs); free(ac);
     return ret;
 }
 

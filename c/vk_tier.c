@@ -1914,7 +1914,22 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
             if (v->pref) T.pf_used++;
         }
     }
-    for (int e = 0; e < E; e++) if (cls[e] == BC_STREAM && eslot[e] < 0) order[no++] = e;
+    /* the rest: those the engine says it holds or reads already first (VktConfig.ready), each group by index */
+    const int no_load = no;
+    for (int pass = T.c.ready ? 0 : 1; pass < 2; pass++)
+        for (int e = 0; e < E; e++) {
+            if (cls[e] != BC_STREAM || eslot[e] >= 0) continue;
+            if (T.c.ready && (T.c.ready(T.c.load_ctx, layer, e) != 0) != (pass == 0)) continue;
+            order[no++] = e;
+        }
+    if (T.c.plan) {   /* what the step will ask the engine for, and what it leaves to it */
+        int *ask = malloc((size_t)E * 2 * sizeof(int)), *kept = ask ? ask + E : NULL, na = 0, nk = 0;
+        /* raw slots are read from the drives; the host pool's experts are copied on the device */
+        for (int o = no_load; ask && !T.raw && o < no; o++) if (!T.bpool || !T.bpool[order[o]]) ask[na++] = order[o];
+        for (int e = 0; ask && e < E; e++) if (cls[e] == BC_CPU) kept[nk++] = e;
+        if (ask) T.c.plan(T.c.load_ctx, layer, ask, na, kept, nk);
+        free(ask);
+    }
     /* the second device's batch first, so it runs beside every sub-batch */
     int d2_taken = nd2 ? d2_issue_big(layer, x, K, w, cnt, ofs, cls, taken) : 0;
     /* sub-batches */
@@ -2102,6 +2117,21 @@ static int join_big(const float **rows) {
     return 1;
 }
 
+/* cand[0..nc), the likeliest first, into the free slots in order: groups of a sub-batch's worth */
+static int st_prefetch_fill(int layer, const int *cand, int nc) {
+    int got = 0, used = 0;
+    if (nc > T.st_n) nc = T.st_n;
+    while (used < nc) {
+        int gn = nc - used < T.st_per ? nc - used : T.st_per, gsl[64]; uint8_t gok[64];
+        if (gn > 64) gn = 64;
+        for (int i = 0; i < gn; i++) gsl[i] = used + i;
+        st_fill_group(layer, cand + used, gsl, gn, gok, NULL, 0);
+        for (int i = 0; i < gn; i++) if (gok[i]) { T.st[gsl[i]].pref = 1; got++; }
+        used += gn;
+    }
+    T.pf_n += (unsigned long long)got;
+    return got;
+}
 /* layer's likely streamed experts into the free slots, while the device runs its attention */
 int vkt_stream_prefetch(int layer, int S) {
     if (!T.on || !T.st_ok || T.inflight || layer < 0 || layer >= T.main_layers || S < T.gemm_rows) return 0;
@@ -2132,20 +2162,25 @@ int vkt_stream_prefetch(int layer, int S) {
             while (at > 0 && est[cand[at - 1]] < est[e]) { cand[at] = cand[at - 1]; at--; }
             cand[at] = e;
         }
-    int got = 0, used = 0;
-    if (nc > T.st_n) nc = T.st_n;
-    while (used < nc) {   /* groups of a sub-batch's worth, into the slots in order */
-        int gn = nc - used < T.st_per ? nc - used : T.st_per, gsl[64]; uint8_t gok[64];
-        if (gn > 64) gn = 64;
-        for (int i = 0; i < gn; i++) gsl[i] = used + i;
-        st_fill_group(layer, cand + used, gsl, gn, gok, NULL, 0);
-        for (int i = 0; i < gn; i++) if (gok[i]) { T.st[gsl[i]].pref = 1; got++; }
-        used += gn;
-    }
-    T.pf_n += (unsigned long long)got;
+    int got = st_prefetch_fill(layer, cand, nc);
     free(est); free(cand);
     return got;
 }
+#ifndef VKT_NO_RAW
+int vkt_stream_rows(void) { return T.on && T.st_ok ? stream_min_rows() : 0; }
+int vkt_stream_prefetch_ids(int layer, const int *eids, int n) {
+    if (!T.on || !T.st_ok || T.inflight || layer < 0 || layer >= T.main_layers || n < 1) return 0;
+    if (!coli_vk_xb_ready() || !st_alloc()) return 0;
+    for (int i = 0; i < T.st_n; i++) if (T.st[i].state != SS_BUSY) T.st[i].state = SS_FREE;
+    int *cand = malloc((size_t)n * sizeof(int)), nc = 0;
+    if (!cand) return 0;
+    for (int i = 0; i < n; i++)
+        if (eids[i] >= 0 && eids[i] < T.c.experts && slot(layer, eids[i])->state != VS_RESIDENT) cand[nc++] = eids[i];
+    int got = st_prefetch_fill(layer, cand, nc);
+    free(cand);
+    return got;
+}
+#endif
 
 /* the share of the host pool's experts the device keeps reading over PCIe in a hybrid
  * step (COLI_VK_HYBRID_PCIE, 0..1; 0: the CPU computes every one). The CPU's rows by eight

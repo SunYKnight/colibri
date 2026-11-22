@@ -1533,6 +1533,7 @@ typedef struct {
     int pf_eid, pf_pend;
     int pf_fresh;               /* holds a prefetched expert nobody has routed to yet */
     int pf_depth;               /* layers ahead of its route the prefetch was issued (V41_LOOKAHEAD_DEPTH) */
+    int sa;                     /* V41_STREAM_AHEAD: a prompt step's plan holds it (1 reserved, 2 with its user) */
 } Slot;
 
 /* The six buffers of a slot, in the order expert_read_list emits them. */
@@ -2555,7 +2556,7 @@ static int pick_victim(Model *m, LCache *cache, const char *kind, int layer, uin
     uint32_t worst_heat = 0;
     for (int i = 0; i < cache->n; i++) {
         const Slot *s = &cache->slot[i];
-        if (s->used > step0 || s->eid < 0 || s->pf_pend > 0) continue;
+        if (s->used > step0 || s->eid < 0 || s->pf_pend > 0 || s->sa) continue;
         if (XT(ram_first)(tl, s->eid) && (dev < 0 || s->used < cache->slot[dev].used)) dev = i;
         uint32_t h = lfu ? heat_of(m, layer, s->eid) : 0;
         if (worst < 0 || h < worst_heat ||
@@ -4120,7 +4121,7 @@ static void experts_cpu(Model *m, LCache *cache, const char *kind, int layer, co
     float *down = xmalloc((size_t)most * dim * sizeof(float), "expert outputs");
     /* slots prefetches fill are no victims: a batch must fit beside them */
     int busy = 0;
-    for (int i = 0; i < cache->n; i++) busy += cache->slot[i].pf_pend > 0;
+    for (int i = 0; i < cache->n; i++) busy += cache->slot[i].pf_pend > 0 || cache->slot[i].sa;
     int step = cache->cap - busy < MOE_EXPERT_BATCH ? cache->cap - busy : MOE_EXPERT_BATCH;
     if (step < 1) step = 1;
     int async = v41_async_on() && g_rq_live;
@@ -4234,6 +4235,244 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
 }
 static void vk_drop_rows(Slot *s) { free(s->vk_rows); s->vk_rows = NULL; }
 
+/* ---- V41_STREAM_AHEAD: a prompt step's cold experts read ahead of their use --------------------------------
+ * A layer's step of a prompt (moe_vk_block over all its rows) takes some 225 of the layer's 384 experts from
+ * disk, 4.6 GB: the tier streams those with many rows through its slots, a group at a time, and the CPU computes
+ * the others. The engine's thread read each group when the tier asked for it, then converted it, then waited
+ * for the device: while it read nothing was converted and the device ran dry, while it converted the drives
+ * idled. A cold 4k prompt on V4.1 Flash waited 15 s for reads so, of 57 s, and the device computed 21 s of them.
+ * V41_STREAM_AHEAD=1 (off unless set) reads ahead. The tier names the experts a step will ask for, in order,
+ * and those it leaves to the CPU (VktConfig.plan); the reader pool reads them in that order into the layer's
+ * expert cache, as many at a time as the cache has slots beside SA_SPARE, while the engine's thread converts
+ * the ones before and waits for the device. A slot the plan holds (Slot.sa) is no victim until its expert was
+ * used: 1 reserved (its read queued, or landed), 2 with its user (the tier's conversion, the CPU's rows). The
+ * CPU's experts are computed from the same slots in the plan's order (experts_ahead), the landed ones of a
+ * group in one region.
+ * With the dense chain layer by layer the plan starts before the step (v41c_lw): a chunk's routing is known
+ * once its frame is back, so the experts its rows already route past the tier's streaming threshold are read
+ * while the layer's other chunks run, and the last chunk's frame fills the tier's slots from them
+ * (vkt_stream_prefetch_ids) instead of from the history's guess, of which a cold prompt used 45%.
+ * Values: an expert's rows come from the same code and the same bytes. What moves is the order the tier
+ * streams the experts in (those read ahead first), so an expert cut over two sub-batches may be cut elsewhere:
+ * last bits, as the history's prefetch moves them between two prompts today.
+ * Needs the reader pool (V41_ASYNC) and, for the CPU's part, the checkpoint's FP4 experts. */
+#define SA_SPARE 8   /* a layer's slots the plan leaves alone: an expert read outside it finds a victim */
+enum { SA_NONE = 0, SA_WANT, SA_HELD, SA_USER, SA_DONE, SA_SEEN = 16 };
+typedef struct {
+    int layer;       /* the layer a plan is live for, -1 none */
+    int n, next;     /* want[0..n): its experts in the order they are read; no SA_WANT entry before next */
+    int held;        /* slots the plan holds now */
+    int *want;       /* [n_routed] */
+    uint8_t *st;     /* [n_routed], by expert: SA_* */
+} V41Ahead;
+static V41Ahead g_sa = {.layer = -1};
+static int g_sa_on;   /* the tier has the hooks (vk_tier_start) */
+static int v41_stream_ahead(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_STREAM_AHEAD"); on = e && atoi(e) != 0; }
+    return on;
+}
+/* The slot of `cache` that holds expert e or reads it; under the readers' lock, where a landed read stamps it. */
+static Slot *sa_find(LCache *cache, int e) {
+    Slot *s = NULL;
+    pthread_mutex_lock(&g_rq_mx);
+    for (int i = 0; i < cache->n && !s; i++) {
+        Slot *c = &cache->slot[i];
+        if (c->eid == e || (c->pf_pend > 0 && c->pf_eid == e)) s = c;
+    }
+    pthread_mutex_unlock(&g_rq_mx);
+    return s;
+}
+/* 1 when take_slot finds a slot the plan does not hold and no read fills (pick_victim's rule at any clock). */
+static int sa_victim(const LCache *cache) {
+    int any = cache->n < cache->cap;
+    pthread_mutex_lock(&g_rq_mx);
+    for (int i = 0; i < cache->n && !any; i++) {
+        const Slot *s = &cache->slot[i];
+        any = s->eid >= 0 && s->pf_pend == 0 && !s->sa;
+    }
+    pthread_mutex_unlock(&g_rq_mx);
+    return any;
+}
+/* The plan's next experts into slots, their reads queued: as far as the cache has room beside the spare. */
+static void sa_pump(Model *m) {
+    V41Ahead *a = &g_sa;
+    if (a->layer >= 0) {
+        LCache *cache = &m->cache[a->layer];
+        const int spare = cache->cap / 2 < SA_SPARE ? cache->cap / 2 : SA_SPARE, room = cache->cap - spare;
+        Slot *slot[64];
+        int eid[64], *pend[64], n = 0, full = 0;
+        while (a->next < a->n && a->st[a->want[a->next]] != SA_WANT) a->next++;
+        for (int k = a->next; k < a->n && a->held < room && n < 64 && !full; k++) {
+            const int e = a->want[k];
+            if (a->st[e] == SA_WANT) {
+                Slot *s = sa_find(cache, e);
+                if (s) m->hits++;
+                else if (sa_victim(cache)) {
+                    s = take_slot(m, cache, "layers", a->layer, UINT64_MAX);
+                    s->pf_eid = e; s->pf_depth = 0;
+                    slot[n] = s; eid[n] = e; pend[n] = &s->pf_pend; n++;
+                    m->miss++;
+                } else full = 1;
+                if (s) { s->sa = 1; a->st[e] = SA_HELD; a->held++; }
+            }
+        }
+        if (n) expert_fetch_async_ptr(m, "layers", a->layer, slot, eid, n, pend, 0);
+    }
+}
+/* The plan ends: its slots are the cache's again (a read still in flight lands as a prefetch does). */
+static void sa_end(Model *m) {
+    V41Ahead *a = &g_sa;
+    if (a->layer >= 0) {
+        LCache *cache = &m->cache[a->layer];
+        for (int i = 0; i < cache->n; i++) cache->slot[i].sa = 0;
+        memset(a->st, 0, (size_t)m->c.n_routed);
+        a->layer = -1; a->n = a->next = a->held = 0;
+    }
+}
+/* A layer's plan, or its next version: ids[0..n) in the order they will be asked for. What the plan before
+ * reserved stays reserved when ids still names it, and goes back to the cache when not. */
+static void sa_plan(Model *m, int layer, const int *ids, int n) {
+    V41Ahead *a = &g_sa;
+    const int E = m->c.n_routed;
+    if (!a->want) {
+        a->want = xmalloc((size_t)E * sizeof(int), "read-ahead plan");
+        a->st = xcalloc((size_t)E, 1, "read-ahead states");
+    }
+    if (a->layer != layer) sa_end(m);
+    a->layer = layer; a->n = 0; a->next = 0;
+    LCache *cache = &m->cache[layer];
+    for (int e = 0; e < E; e++) a->st[e] = a->st[e] == SA_HELD ? SA_HELD : SA_NONE;
+    for (int k = 0; k < n; k++) {
+        const int e = ids[k];
+        if (e >= 0 && e < E && !(a->st[e] & SA_SEEN)) {
+            a->want[a->n++] = e;
+            a->st[e] = (uint8_t)((a->st[e] == SA_HELD ? SA_HELD : SA_WANT) | SA_SEEN);
+        }
+    }
+    for (int e = 0; e < E; e++) {
+        if (a->st[e] == SA_HELD) {   /* held and no longer asked for */
+            Slot *s = sa_find(cache, e);
+            if (s && s->sa == 1) { s->sa = 0; a->held--; }
+            a->st[e] = SA_NONE;
+        } else a->st[e] &= (uint8_t)~SA_SEEN;
+    }
+    sa_pump(m);
+}
+/* The plan's slot of expert e, now its user's until sa_release; NULL when the plan does not hold it (not
+ * named, used already, or no room for it yet), or, without wait, when its read has not landed. */
+static Slot *sa_take(Model *m, int layer, int e, int wait) {
+    V41Ahead *a = &g_sa;
+    Slot *s = NULL;
+    if (a->layer == layer && e >= 0 && e < m->c.n_routed) {
+        if (a->st[e] == SA_WANT) sa_pump(m);
+        if (a->st[e] == SA_HELD) s = sa_find(&m->cache[layer], e);
+        if (s && s->sa != 1) s = NULL;
+        if (s && !wait && !expert_landed(s, NULL, 1)) s = NULL;
+        if (s) {
+            prefetch_wait(m, s);
+            s->sa = 2; s->used = ++m->clock;
+            a->st[e] = SA_USER;
+            ehit_mark(m, layer, e); heat_note(m, layer, e);
+        }
+    }
+    return s;
+}
+static void sa_release(Model *m, Slot *s) {
+    V41Ahead *a = &g_sa;
+    if (s->sa == 2) {
+        s->sa = 0;
+        if (a->layer >= 0 && s >= m->cache[a->layer].slot && s < m->cache[a->layer].slot + m->cache[a->layer].cap) {
+            a->held--;
+            if (s->eid >= 0 && s->eid < m->c.n_routed) a->st[s->eid] = SA_DONE;
+            sa_pump(m);
+        }
+    }
+}
+/* A slot for an expert read outside the plan: when the plan holds every slot no read fills, its last
+ * reserved expert that has landed goes back to the cache (and is asked for again when its turn comes). */
+static void sa_make_room(Model *m, LCache *cache) {
+    V41Ahead *a = &g_sa;
+    if (a->layer >= 0 && cache == &m->cache[a->layer] && !sa_victim(cache)) {
+        Slot *last = NULL;
+        int at = -1;
+        for (int k = a->n - 1; k >= 0 && at < 0; k--)
+            if (a->st[a->want[k]] == SA_HELD) {
+                Slot *s = sa_find(cache, a->want[k]);
+                if (s && s->sa == 1) {
+                    if (!last) last = s;
+                    if (expert_landed(s, NULL, 1)) { last = s; at = k; }
+                }
+            }
+        if (last) {
+            prefetch_wait(m, last);
+            last->sa = 0; a->held--;
+            if (last->eid >= 0 && last->eid < m->c.n_routed) {
+                a->st[last->eid] = SA_WANT;
+                a->next = 0;
+            }
+        }
+    }
+}
+/* The tier's hooks (VktConfig.ready, .plan). */
+static int vk_ready(void *ctx, int layer, int e) {
+    (void)ctx;
+    return g_sa.layer == layer && g_sa.st && g_sa.st[e] == SA_HELD;
+}
+static void vk_plan(void *ctx, int layer, const int *ask, int na, const int *kept, int nk) {
+    Model *m = ctx;
+    int *ids = xmalloc((size_t)(na + nk + 1) * sizeof(int), "read-ahead plan");
+    memcpy(ids, ask, (size_t)na * sizeof(int));
+    memcpy(ids + na, kept, (size_t)nk * sizeof(int));
+    sa_plan(m, layer, ids, na + nk);
+    free(ids);
+}
+/* experts_cpu for a step with a plan: the experts uniq[0..n_uniq) in the plan's order, each from the slot
+ * the plan read it into (waited for when it is the next; the ones after it join its region when they have
+ * landed, as experts_cpu groups them), one the plan does not hold read as without it. */
+static void experts_ahead(Model *m, LCache *cache, int layer, const int *uniq, const int *head, const int *next,
+                          const int *count, int n_uniq, const float *xc, const float *weights, int topk,
+                          float *contrib) {
+    const V41Ahead *a = &g_sa;
+    const int E = m->c.n_routed, tl = v41_tier_layer(m, "layers", layer);
+    int *pos = xmalloc((size_t)(E + n_uniq) * sizeof(int), "read-ahead order"), *ord = pos + E;
+    int ident[MOE_EXPERT_BATCH];   /* experts_fp4's order: a group's slots as they stand */
+    for (int q = 0; q < MOE_EXPERT_BATCH; q++) ident[q] = q;
+    for (int e = 0; e < E; e++) pos[e] = INT_MAX;
+    for (int k = 0; k < a->n; k++) pos[a->want[k]] = k;
+    for (int u = 0; u < n_uniq; u++) {   /* by the plan's place; the others after them, as they came */
+        int at = u;
+        while (at > 0 && pos[uniq[ord[at - 1]]] > pos[uniq[u]]) { ord[at] = ord[at - 1]; at--; }
+        ord[at] = u;
+    }
+    for (int j = 0; j < n_uniq; ) {
+        Slot *slot[MOE_EXPERT_BATCH];
+        int hd[MOE_EXPERT_BATCH], cnt[MOE_EXPERT_BATCH], id[MOE_EXPERT_BATCH], g = 0, rows = 0, more = 1;
+        while (more && j < n_uniq && g < MOE_EXPERT_BATCH) {
+            const int u = ord[j];
+            Slot *s = sa_take(m, layer, uniq[u], g == 0);
+            if (!s && g == 0) {
+                sa_make_room(m, cache);
+                expert_slots_at_pend(m, cache, "layers", layer, &uniq[u], 1, &s, NULL, NULL);
+            }
+            more = s && (g == 0 || rows + count[u] <= FP4_GROUP_ROWS);
+            if (more) { slot[g] = s; hd[g] = head[u]; cnt[g] = count[u]; id[g] = uniq[u]; rows += count[u]; g++; j++; }
+            else if (s) { s->sa = 1; g_sa.st[uniq[u]] = SA_HELD; }   /* past the region's rows: the next one's */
+        }
+        experts_fp4(m, slot, ident, 0, g, hd, next, cnt, xc, weights, topk, contrib);
+        for (int q = 0; q < g; q++) {
+            m->hits += (uint64_t)(cnt[q] - 1);
+            if (XT(wants)(tl, id[q]) || !vk_slot_ilv(slot[q])) {
+                VktExpertSrc src = vk_slot_src(m, slot[q]);
+                XT(note)(tl, id[q], &src);
+                vk_drop_rows(slot[q]);
+            }
+            sa_release(m, slot[q]);
+        }
+    }
+    free(pos);
+}
+
 /* The draws want[d] of a block on the CPU into contrib[d] = w x expert(x): moe_run_at's
  * expert-major union over those draws only. */
 static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int topk, const float *xc, int rows,
@@ -4254,7 +4493,9 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
         count[at]++;
     }
     if (!n_uniq) { free(uniq); pp_out(pw); return; }
-    experts_cpu(m, cache, kind, layer, uniq, head, next, count, 0, n_uniq, xc, weights, topk, contrib, 1);
+    if (g_sa.layer == layer && !strcmp(kind, "layers"))
+        experts_ahead(m, cache, layer, uniq, head, next, count, n_uniq, xc, weights, topk, contrib);
+    else experts_cpu(m, cache, kind, layer, uniq, head, next, count, 0, n_uniq, xc, weights, topk, contrib, 1);
     free(uniq);
     pp_out(pw);
 }
@@ -4358,6 +4599,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     }
     pp_out(pt);
     free(shared); free(contrib); free(taken); free(dev);
+    if (g_sa.layer == layer && backbone) sa_end(m);   /* V41_STREAM_AHEAD: the step's plan is through */
     pp_out(pw);
 }
 /* The tier's streaming (a big prompt chunk's cold experts on the device): a group of a
@@ -4371,7 +4613,13 @@ static int vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc
     if (n < 1) return 0;
     Slot *slot[64];
     const int pw = pp_in(g_pp_cur == PP_PF ? PP_PF_DISK : PP_ST_DISK);
-    expert_slots_at(m, cache, "layers", layer, e, n, slot);
+    int got = 0;
+    if (g_sa.layer == layer) {   /* V41_STREAM_AHEAD: from the slots the plan read them into, as far as it has */
+        for (Slot *s; got < n && (s = sa_take(m, layer, e[got], 1)) != NULL; got++) slot[got] = s;
+        if (!got) { sa_make_room(m, cache); n = 1; }   /* one the plan does not hold: read beside it */
+    }
+    if (!got) { expert_slots_at(m, cache, "layers", layer, e, n, slot); got = n; }
+    n = got;
     pp_out(pw);
     for (int u = 0; u < n; u++) { srcs[u] = vk_slot_src(m, slot[u]); h[u] = slot[u]; }
     return n;
@@ -4379,7 +4627,9 @@ static int vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc
 static int vk_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h) {
     return vk_load_batch(ctx, layer, &e, 1, src, h) == 1;
 }
-static void vk_unhold(void *ctx, void *h) { (void)ctx; if (h) vk_drop_rows((Slot *)h); }
+static void vk_unhold(void *ctx, void *h) {
+    if (h) { vk_drop_rows((Slot *)h); sa_release((Model *)ctx, (Slot *)h); }
+}
 #endif
 
 #ifdef V41_CLUSTER
@@ -8596,6 +8846,11 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
         vc.raw_slot = g_raw.slot; vc.raw_plan = v41_raw_plan; vc.raw_stripe = v41_raw_stripe;
     }
 #endif
+    /* V41_STREAM_AHEAD: the tier says what a prompt step will ask for, and asks for what is read already first */
+    if (v41_stream_ahead() && !xt_cuda() && !m->gx && v41_async_on() && mx4r_ok(c->dim) && mx4r_ok(c->moe_inter)) {
+        vc.ready = vk_ready; vc.plan = vk_plan;
+        g_sa_on = 1;
+    }
     rt_init("deepseek_v41", c->n_layers, c->n_routed);
     rt_drop_row(c->n_layers);   /* no MTP row: the history is the backbone's */
     const char *up = getenv("COLI_USAGE");

@@ -293,6 +293,15 @@ typedef struct {
     size_t raw_slot;
     int (*raw_plan)(void *ctx, int layer, int eid, VktRawPlan *p);
     int (*raw_stripe)(void *ctx, int layer, int eid, VktRawPlan *p);
+    /* Optional, with load: an engine that reads a big step's experts ahead of its slots (deepseek_v41,
+     * V41_STREAM_AHEAD). The engine thread, inside vkt_issue.
+     * ready: 1 when the engine holds or is reading this expert's bytes. Of the streamed experts without a
+     *   slot the step then loads those first, each group by index; without it all by index.
+     * plan: before a big step's first load, the experts it will ask load or load_batch for, in that order
+     *   (ask[0..na): none of them when the slots are raw, read from the drives), and the cold experts it
+     *   leaves to the CPU (kept[0..nk), by index). Read during the call only. */
+    int  (*ready)(void *ctx, int layer, int eid);
+    void (*plan)(void *ctx, int layer, const int *ask, int na, const int *kept, int nk);
 } VktConfig;
 /* The forms a tier holds: form 1 the extra layers', so VKT_FORMS - 1 for the main layers.
  * unsloth's flint UD-Q2_K_XL mixes 14 (gate, down) pairs of block types over its layers. */
@@ -347,6 +356,12 @@ int  vkt_step_rows(int S, int block);
  * layer's routing in the previous big step (else the history); an expert it misses
  * is streamed after the routing, one it adds costs an upload. Returns how many. */
 int  vkt_stream_prefetch(int layer, int S);
+/* Streaming, optional: the rows from which a big step streams a cold expert now (COLI_VK_TIER_GEMM_ROWS, or
+ * more by the measured upload and CPU times); 0 when nothing streams. */
+int  vkt_stream_rows(void);
+/* vkt_stream_prefetch for an engine that knows the experts: eids[0..n) of `layer`, the first ones first, as
+ * many as there are slots (the device's residents skipped). Returns how many were loaded. */
+int  vkt_stream_prefetch_ids(int layer, const int *eids, int n);
 /* Streaming, optional: a prompt is through and the steps after it (decode) stream nothing:
  * the staging slots go and their room holds that many more residents, the coldest of which
  * go again at the next streaming step, before the slots are made again. The engine calls it
@@ -524,6 +539,8 @@ static inline void vkt_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline int  vkt_stream_rows(void){return 0;}
+static inline int  vkt_stream_prefetch_ids(int l,const int *e,int n){(void)l;(void)e;(void)n;return 0;}
 static inline void vkt_stream_lend(void){}
 static inline void vkt_stream_unlend(void){}
 static inline size_t vkt_stream_room(void){return 0;}
