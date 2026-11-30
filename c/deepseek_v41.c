@@ -6160,6 +6160,26 @@ static void v41_prefill_ram(Model *m) {
 #define V41_CAP_KEEP 1073741824.0
 static int g_v41_cap_due = 1;   /* no decode step yet since the last prompt forward: the slots may grow */
 
+/* V41_RAM_FREE_GB: the free host RAM (MemAvailable) other programs keep beside the engine; 0 (default) = off.
+ * Without swap the kernel ends the largest process when another one grows past the RAM, and that is this one. */
+static double v41_ram_free(void) {
+    static double bytes = -1;
+    if (bytes < 0) {
+        const char *e = getenv("V41_RAM_FREE_GB");
+        bytes = e && atof(e) > 0 ? atof(e) * 1073741824.0 : 0;
+    }
+    return bytes;
+}
+/* What the slots leave free: V41_CAP_KEEP, or V41_RAM_FREE_GB when it is more. */
+static double v41_cap_keep(void) {
+    return v41_ram_free() > V41_CAP_KEEP ? v41_ram_free() : V41_CAP_KEEP;
+}
+/* The fewest slots a layer gives back down to: --cap's, which a prompt keeps; with V41_RAM_FREE_GB top-k, the fewest
+ * a layer's routed experts are computed from (the cache stays correct below --cap, it reads more). */
+static int v41_cap_floor(const Model *m, const LCache *lc) {
+    return v41_ram_free() > 0 ? m->c.n_activated : lc->base;
+}
+
 /* What the process holds now, in bytes (rss_gb is its peak, a prompt's); 0 where the system does not say. */
 static double v41_rss_now(void) {
     double bytes = 0;
@@ -6223,8 +6243,8 @@ static void cache_slot_release(Model *m, Slot *s) {
     s->eid = -1; s->used = 0; s->pf_pend = s->pf_fresh = 0;
     s->gt[0] = s->gt[1] = s->gt[2] = -1;
 }
-/* The first decode step after a prompt: the slots past --cap the free host RAM holds now beside V41_CAP_KEEP. They
- * fill as experts are read; what a later prompt needs of them, v41_cap_give takes back. */
+/* The first decode step after a prompt or a cut: the slots up to top the free host RAM holds now beside
+ * v41_cap_keep. They fill as experts are read; what a later prompt needs of them, v41_cap_give takes back. */
 static void v41_cap_grow(Model *m) {
     const Cfg *c = &m->c;
     g_v41_cap_due = 0;
@@ -6233,8 +6253,8 @@ static void v41_cap_grow(Model *m) {
     if (L) {
         size_t slot = 0;
         for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
-        double room = v41_cap_room(m, slot), per = (double)slot * L;
-        int add = room > V41_CAP_KEEP ? (int)((room - V41_CAP_KEEP) / per) : 0;
+        double room = v41_cap_room(m, slot), per = (double)slot * L, keep = v41_cap_keep();
+        int add = room > keep ? (int)((room - keep) / per) : 0;
         for (int i = 0; i < c->n_layers; i++) {
             LCache *lc = &m->cache[i];
             if (!lc->slot || lc->top <= lc->cap) continue;
@@ -6243,33 +6263,22 @@ static void v41_cap_grow(Model *m) {
             now = lc->cap;
         }
         if (now > was)
-            fprintf(stderr, "[v41] expert cache: %d slots a layer for decode, not %d (V41_CAP_DECODE: up to %d, a "
-                            "prompt's %d); %.2f GiB of host RAM were free for them\n", now, was, m->cache[0].top,
-                    m->cache[0].base, (room - V41_CAP_KEEP) / 1073741824.0);
+            fprintf(stderr, "[v41] expert cache: %d slots a layer for decode, not %d (up to %d, a prompt's %d); "
+                            "%.2f GiB of host RAM were free for them\n", now, was, m->cache[0].top,
+                    m->cache[0].base, (room - keep) / 1073741824.0);
     }
 }
-/* A prompt forward of n rows is about to take its host RAM (v41_prefill_row_bytes): the slots past --cap give back
- * what the free RAM lacks for it beside V41_CAP_KEEP, a layer's coldest experts first (pick_victim's order), the
- * pages to the kernel. A prompt the free RAM holds leaves the cache as decode had it. */
-static void v41_cap_give(Model *m, int n) {
+/* Gives back slots until `room` reaches `need`: a layer's coldest experts first (pick_victim's order), the pages to
+ * the kernel, down to v41_cap_floor. `per`: the bytes one slot less in every layer that can give frees. */
+static void v41_cap_cut(Model *m, double need, double room, double per, int *was, int *now) {
     const Cfg *c = &m->c;
-    g_v41_cap_due = 1;
-    int L = 0, was = 0, now = 0, chain = 0, partial = 0, lw = 0;
-    for (int i = 0; i < c->n_layers; i++) L += m->cache[i].slot && m->cache[i].cap > m->cache[i].base;
-#ifdef COLI_VULKAN
-    chain = g_vk_chain != 0; partial = chain && g_v41_partial; lw = chain && v41c_lw_on();
-#endif
-    size_t slot = 0;
-    for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
-    double need = (double)n * (double)v41_prefill_row_bytes(m, chain, partial, lw) + V41_CAP_KEEP;
-    double room = L ? v41_cap_room(m, slot) : need, per = (double)slot * (L ? L : 1);
-    if (need > room) {
-        int cut = (int)((need - room) / per) + 1;
-        prefetch_drain(m);
-        for (int i = 0; i < c->n_layers; i++) {
-            LCache *lc = &m->cache[i];
-            if (!lc->slot || lc->cap <= lc->base) continue;
-            int cap = lc->cap - cut > lc->base ? lc->cap - cut : lc->base;
+    int cut = (int)((need - room) / per) + 1;
+    prefetch_drain(m);
+    for (int i = 0; i < c->n_layers; i++) {
+        LCache *lc = &m->cache[i];
+        int least = v41_cap_floor(m, lc);
+        if (lc->slot && lc->cap > least) {
+            int cap = lc->cap - cut > least ? lc->cap - cut : least;
             while (lc->n > cap) {   /* the coldest to the end of the filled slots, then out */
                 int v = pick_victim(m, lc, "layers", i, UINT64_MAX);
                 Slot gone = lc->slot[v];
@@ -6277,12 +6286,72 @@ static void v41_cap_give(Model *m, int n) {
                 lc->slot[--lc->n] = gone;
             }
             for (int k = cap; k < lc->cap; k++) cache_slot_release(m, &lc->slot[k]);
-            was = lc->cap; now = lc->cap = cap;
+            *was = lc->cap; *now = lc->cap = cap;
         }
-        fprintf(stderr, "[v41] expert cache: %d slots a layer, not %d: a prompt forward of %d rows takes %.2f GiB of "
-                        "host RAM and %.2f GiB were free (V41_CAP_DECODE)\n", now, was, n,
-                (need - V41_CAP_KEEP) / 1073741824.0, (room - V41_CAP_KEEP) / 1073741824.0);
     }
+}
+/* A prompt forward of n rows is about to take its host RAM (v41_prefill_row_bytes): the slots past the floor give
+ * back what the free RAM lacks for it beside v41_cap_keep. A prompt the free RAM holds leaves the cache as decode
+ * had it. */
+static void v41_cap_give(Model *m, int n) {
+    const Cfg *c = &m->c;
+    g_v41_cap_due = 1;
+    int L = 0, was = 0, now = 0, chain = 0, partial = 0, lw = 0;
+    for (int i = 0; i < c->n_layers; i++) L += m->cache[i].slot && m->cache[i].cap > v41_cap_floor(m, &m->cache[i]);
+#ifdef COLI_VULKAN
+    chain = g_vk_chain != 0; partial = chain && g_v41_partial; lw = chain && v41c_lw_on();
+#endif
+    size_t slot = 0;
+    for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
+    double keep = v41_cap_keep();
+    double need = (double)n * (double)v41_prefill_row_bytes(m, chain, partial, lw) + keep;
+    double room = L ? v41_cap_room(m, slot) : need, per = (double)slot * (L ? L : 1);
+    if (need > room) {
+        v41_cap_cut(m, need, room, per, &was, &now);
+        fprintf(stderr, "[v41] expert cache: %d slots a layer, not %d: a prompt forward of %d rows takes %.2f GiB of "
+                        "host RAM and %.2f GiB were free (V41_CAP_DECODE, V41_RAM_FREE_GB)\n", now, was, n,
+                (need - keep) / 1073741824.0, (room - keep) / 1073741824.0);
+    }
+}
+/* V41_RAM_FREE_GB, before every decode step and once a second while the server waits (v41_ram_wait): below the free
+ * RAM other programs keep, the cache gives slots back now; once it is there again with a slot a layer to spare, the
+ * next decode step takes them back up to --cap (v41_cap_grow). Which experts RAM holds moves reads, never a value. */
+static void v41_ram_guard(Model *m) {
+    const Cfg *c = &m->c;
+    if (v41_ram_free() > 0 && m->cache) {
+        int L = 0, below = 0, was = 0, now = 0;
+        for (int i = 0; i < c->n_layers; i++) {
+            L += m->cache[i].slot && m->cache[i].cap > v41_cap_floor(m, &m->cache[i]);
+            below += m->cache[i].slot && m->cache[i].cap < m->cache[i].top;
+        }
+        size_t slot = 0;
+        for (int part = 0; part < V41_EXPERT_TENSORS; part++) slot += (size_t)slot_part_bytes(m, part);
+        double keep = v41_cap_keep(), room = v41_cap_room(m, slot);
+        if (room < keep && L) {
+            v41_cap_cut(m, keep, room, (double)slot * L, &was, &now);
+            fprintf(stderr, "[v41] RAM guard: %.2f GiB free beside the cache, %.2f kept for other programs "
+                            "(V41_RAM_FREE_GB): %d expert slots a layer, not %d\n", room / 1073741824.0,
+                    keep / 1073741824.0, now, was);
+            g_v41_cap_due = 1;
+        } else if (below && room > keep + (double)slot * c->n_layers) g_v41_cap_due = 1;
+    }
+}
+/* V41_RAM_FREE_GB while the server has nothing to do: the guard once a second until a command comes on stdin
+ * (unbuffered: coli_serve_stdio_init), its end, or an error, which the read that follows tells apart. */
+static void v41_ram_wait(Model *m) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    int waiting = v41_ram_free() > 0;
+    while (waiting) {
+        fd_set readable;
+        struct timeval second = {1, 0};
+        FD_ZERO(&readable);
+        FD_SET(STDIN_FILENO, &readable);
+        waiting = select(STDIN_FILENO + 1, &readable, NULL, NULL, &second) == 0;
+        if (waiting) v41_ram_guard(m);
+    }
+#else
+    (void)m;
+#endif
 }
 
 /* The prompt's tail past the cross-layer source (DeepSeek's "decoder SWA bounded replay"
@@ -6347,9 +6416,13 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          const uint8_t *image_mask, int keep_rows) {
     Cfg *c = &m->c;
     int pw = pp_in(PP_EMBED);
-    /* V41_CAP_DECODE: a prompt's forward takes its host RAM from decode's slots, the first step after it grows them */
+    /* V41_CAP_DECODE, V41_RAM_FREE_GB: a prompt's forward takes its host RAM from the slots, a decode step gives them
+     * back when other programs need the RAM, and the first step after either grows them again */
     if (n > 1 && !spec_batch) v41_cap_give(m, n);
-    else if (n == 1 && g_v41_cap_due) v41_cap_grow(m);
+    else if (n == 1) {
+        v41_ram_guard(m);
+        if (g_v41_cap_due) v41_cap_grow(m);
+    }
     int dim = c->dim, hc = c->hc_mult;
     int start_pos = m->pos;
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
@@ -8074,6 +8147,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
         /* idle: wait for a command; decoding: take one only when one is there */
         if (!input_eof && (!active || coli_serve_stdin_ready())) {
             ColiServeCommand command;
+            if (!active) v41_ram_wait(m);
             ColiServeReadResult result = coli_serve_read_command(stdin, &v41_wire, &command);
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
@@ -8165,6 +8239,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
 
     for (;;) {
         ColiServeCommand command;
+        v41_ram_wait(m);
         ColiServeReadResult result = coli_serve_read_command(stdin, &v41_wire, &command);
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) {

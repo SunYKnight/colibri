@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- deepseek_v41: `V41_RAM_FREE_GB` (off by default) keeps that much host RAM
+  free for other programs: before every decode step and once a second while
+  the server waits, the expert cache gives slots back below it, down to
+  top-k a layer, and takes them back up to `--cap` when the RAM is there
+  again. Without swap, another program growing made the kernel end the
+  engine. `tests/test_dsv41_ram_guard.py`: a cache cut to its floor writes
+  the logits of a run without it, bit for bit; the waiting server cuts
+  before any request.
 - deepseek_v41: `COLI_VK_VRAMIO_KEEP=3` and `4` (default `1`, with
   `COLI_VK_VRAMIO_DECODE`) read a decode miss from the drives once where a
   second read buys nothing. `3` keeps the RAM cache's lazy copy only for an
