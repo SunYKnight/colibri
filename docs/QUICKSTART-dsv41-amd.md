@@ -38,7 +38,9 @@ About 30 s. `ARCH=native` builds for this machine's CPU: build on the machine th
 
 ## 3. Download the model
 
-510 GB in 48 files, onto the fastest drive:
+[dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8)
+on Hugging Face, 510 GB in 48 files, onto the fastest drive. One drive is enough; a copy on a second drive
+(`--mirror`, step 6) made reads ~9% faster on the tested machine.
 
 ```
 python3 -m venv ~/.venvs/dsv41
@@ -47,7 +49,8 @@ python3 -m venv ~/.venvs/dsv41
 ```
 
 The download resumes where it stopped when started again. The official, not uncensored checkpoint
-(`deepseek-ai/DeepSeek-V4.1-Flash-1017`) has the same layout and works the same way.
+([deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)) has the
+same layout and works the same way.
 
 ## 4. Prepare it, once
 
