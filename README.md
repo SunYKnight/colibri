@@ -5,8 +5,10 @@
 > [`vramio/`](vramio/), GPL-2.0), faster decode
 > kernels, prefill of the last reply while idle, and `V41_RAM_FREE_GB`, which gives the expert cache back when other
 > programs need the RAM. Every switch, with its measured effect, is in `CHANGELOG.md` and `docs/ENVIRONMENT.md`;
-> most are off by default. The other branches are the single experiments (`dsv41-speed/*`, `amd-speedup/*`) and
-> pull-request drafts (`pr/*`). For the original project, its releases and support, use the upstream repository.
+> most are off by default; **[docs/QUICKSTART-dsv41-amd.md](docs/QUICKSTART-dsv41-amd.md) goes from download to a
+> running server with all of them on** (`scripts/run_dsv41_amd.sh`). The other branches are the single experiments
+> (`dsv41-speed/*`, `amd-speedup/*`) and pull-request drafts (`pr/*`). For the original project, its releases and
+> support, use the upstream repository.
 
 <p align="center">
   <img src="assets/colibri-logo.svg" width="560" alt="colibrì: tiny engine, immense model">

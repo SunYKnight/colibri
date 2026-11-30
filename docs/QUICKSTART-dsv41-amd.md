@@ -79,7 +79,7 @@ cache, context and whether vramio is used. A first test:
 
 ```
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 40}'
+  -d '{"model": "deepseek-v4.1-flash-colibri", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 40}'
 ```
 
 The first answer is slow (its experts come from the disk); later ones get faster as the cache fills.
