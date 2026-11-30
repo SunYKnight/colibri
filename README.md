@@ -1,3 +1,12 @@
+> **This is a fork of [JustVugg/colibri](https://github.com/JustVugg/colibri)** (Apache 2.0, copyright Vincenzo
+> Fornaro, see `LICENSE` and `NOTICE`), changed by Jens (SunYKnight). The default branch `dsv41-speed/ramguard` adds
+> speed work for DeepSeek V4.1 Flash on an AMD Radeon RX 6900 XT with the Vulkan backend: the dense layers and part
+> of the experts on the GPU, experts read from NVMe drives straight into VRAM (`COLI_VK_VRAMIO`), faster decode
+> kernels, prefill of the last reply while idle, and `V41_RAM_FREE_GB`, which gives the expert cache back when other
+> programs need the RAM. Every switch, with its measured effect, is in `CHANGELOG.md` and `docs/ENVIRONMENT.md`;
+> most are off by default. The other branches are the single experiments (`dsv41-speed/*`, `amd-speedup/*`) and
+> pull-request drafts (`pr/*`). For the original project, its releases and support, use the upstream repository.
+
 <p align="center">
   <img src="assets/colibri-logo.svg" width="560" alt="colibrì: tiny engine, immense model">
 </p>
