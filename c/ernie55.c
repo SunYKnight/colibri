@@ -521,6 +521,10 @@ typedef struct {
     int pos;
     int kv_hw;                  /* the highest position the caches were written for since a reset */
     kv_prefix kvp;              /* the ids the state was built from (moe_serve.h's prefix reuse) */
+    /* the dense chain's in-frame steps (ernie55_chain.h) hold the tier's promotions (vkt_note) to the step's end:
+     * a promotion may evict a resident that a frame already recorded reads by address */
+    struct { int layer, eid; const MesSlot *s; } *notes;
+    int nnotes, cnotes, note_hold;
 } Model;
 
 /* -------------------------------------------------------- expert reads ---- */
@@ -1353,6 +1357,34 @@ static VktExpertSrc e55_slot_src(const MesSlot *s) {
     return (VktExpertSrc){s->part[EW1], s->part[EW3], s->part[EW2], s->part[ES1], s->part[ES3], s->part[ES2]};
 }
 
+/* The tier's promotion of an expert the CPU computed from slot s, or kept for e55_notes_flush while m->note_hold. */
+static void e55_note(Model *m, int layer, int eid, const MesSlot *s) {
+    if (m->note_hold) {
+        if (m->nnotes == m->cnotes) {
+            const int nc = m->cnotes ? 2 * m->cnotes : 1024;
+            void *n = realloc(m->notes, (size_t)nc * sizeof(*m->notes));
+            if (!n) return;   /* a promotion skipped: the expert stays the CPU's */
+            m->notes = n;
+            m->cnotes = nc;
+        }
+        m->notes[m->nnotes].layer = layer;
+        m->notes[m->nnotes].eid = eid;
+        m->notes[m->nnotes++].s = s;
+        return;
+    }
+    VktExpertSrc src = e55_slot_src(s);
+    vkt_note(layer, eid, &src);
+}
+/* The promotions held, in their order, each while its slot still holds the expert (a later read may have taken it). */
+static void e55_notes_flush(Model *m) {
+    for (int i = 0; i < m->nnotes; i++)
+        if (m->notes[i].s->eid == m->notes[i].eid) {
+            VktExpertSrc src = e55_slot_src(m->notes[i].s);
+            vkt_note(m->notes[i].layer, m->notes[i].eid, &src);
+        }
+    m->nnotes = 0;
+}
+
 /* The draws want[d] (NULL: every one) of `rows` latent rows z, expert-major from the cache's slots: contrib[d] =
  * weights[d] x expert(z row). Every expert the CPU computed passes its slot to the tier, which may take it. */
 static void experts_cpu(Model *m, int layer, const float *z, int rows, const int *chosen, const float *weights,
@@ -1403,10 +1435,7 @@ static void experts_cpu(Model *m, int layer, const float *z, int rows, const int
             }
             /* the draws after an expert's first found it resident */
             m->es.hits += (uint64_t)(count[u0 + u] - 1);
-            if (tier) {
-                VktExpertSrc src = e55_slot_src(slot[u]);
-                vkt_note(layer, uniq[u0 + u], &src);
-            }
+            if (tier) e55_note(m, layer, uniq[u0 + u], slot[u]);
         }
     }
     free(down); free(gathered); free(uniq);
@@ -1514,14 +1543,14 @@ static void moe_latent(Model *m, int layer, const float *z, int rows, const int 
     free(contrib); free(dev); free(taken);
 }
 
-/* The routing of `rows` rows from the two routers' logits l0, l1 ([rows][E] each). */
-static void moe_route_rows(const Cfg *c, const Layer *l, const float *l0, const float *l1, int rows, int *chosen,
-                           float *weights) {
+/* The routing of `rows` rows from the two routers' logits l0, l1 (row r at r * ls each). */
+static void moe_route_rows(const Cfg *c, const Layer *l, const float *l0, const float *l1, int ls, int rows,
+                           int *chosen, float *weights) {
     const int E = c->n_routed, K = c->n_activated;
     float *scores = xmalloc((size_t)rows * E * sizeof(float), "router scores");
     #pragma omp parallel for schedule(static) if (rows > 1)
     for (int r = 0; r < rows; r++)
-        moe_route(c, l, l0 + (size_t)r * E, l1 + (size_t)r * E, scores + (size_t)r * E, chosen + (size_t)r * K,
+        moe_route(c, l, l0 + (size_t)r * ls, l1 + (size_t)r * ls, scores + (size_t)r * E, chosen + (size_t)r * K,
                   weights + (size_t)r * K);
     free(scores);
 }
@@ -1548,7 +1577,7 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
         float *weights = xmalloc((size_t)draws * sizeof(float), "routing weights");
         wm_mul(l0, &l->router0, xc, rows);
         wm_mul(l1, &l->router1, xc, rows);
-        moe_route_rows(c, l, l0, l1, rows, chosen, weights);
+        moe_route_rows(c, l, l0, l1, E, rows, chosen, weights);
         free(l1); free(l0);
         float *z = xmalloc((size_t)rows * lat * sizeof(float), "latent input");
         float *zs = xmalloc((size_t)rows * lat * sizeof(float), "latent sum");
@@ -1928,9 +1957,10 @@ static int e55_raw_stripe(void *ctx, int layer, int eid, VktRawPlan *p) {
 static void e55_tier_start(Model *m, const char *snap, int cap, size_t dense, size_t chain) {
     const Cfg *c = &m->c;
     if (!g_vk_ready || c->n_routed < 1 || !vkt_wanted()) return;
-    /* No host pool unless COLI_VK_TIER_HOST asks: this engine computes no routed expert in the chain's frame
-     * (vk_dmoe.h), so the pool's experts went over the bus a step while its RAM came out of the expert cache (10
-     * slots a layer, not 82, on 64 GB): 3.7-4.4 tok/s against 4.6-5.3 without it on a Radeon RX 6900 XT. */
+    /* No host pool unless COLI_VK_TIER_HOST asks: its RAM comes out of the expert cache (10 slots a layer, not 82, on
+     * 64 GB), and on a Radeon RX 6900 XT the host step a layer ran 3.7-4.4 tok/s with it against 4.6-5.3 without;
+     * with the routed experts in the chain's frame an 8 GiB pool (COLI_VK_HOST_POOL_IMPORT=0) lost the device in
+     * two of three runs. */
     setenv("COLI_VK_TIER_HOST", "0", 0);
     if (c->situ_lbeta <= 0.0f) {
         fprintf(stderr, "[VK] tier ernie55: activation_situ_linear_beta %g: the device's SiTU-GLU clamps the up "

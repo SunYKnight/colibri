@@ -2535,7 +2535,8 @@ int vkc_mhc_ready(void) { return vkc_ready() && KC.mpipe[PM_MHC]; }
  * on every value, so the bits are the same (tests/test_vk_chain compares them, the tiny
  * models' logits too); without the shader the ops stay as they are.
  *   1  the split's Sinkhorn rounds on a thread's own values, hp[] written once at the end
- *      (four streams: DeepSeek V4.1's and GLM-5.3's; other counts keep chain_mhc.comp).
+ *      (four streams: DeepSeek V4.1's, GLM-5.3's and ERNIE 5.5's, its factor with n & 1;
+ *      other counts keep chain_mhc.comp).
  *      chain_mhc.comp runs them on hp[] in its buffer, a store and a load again per value
  *      and round, each load waiting for the store before it.
  *   2  a collapse and the RMSNorm of its output in one dispatch (vkc_mhc_norm), nothing
@@ -2566,8 +2567,7 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
     struct { int mode; VkcMhc b; } pc = {mode, *p};
     VkcBind bd[5] = {B(x, 0), B(m, 0), B(hp, mode == 0), B(prm, 0), B(y, mode != 0)};
     uint64_t n = mode == 4 ? (uint64_t)p->n : mode == 2 ? (uint64_t)p->S * p->H * p->D : (uint64_t)p->S * p->D;
-    /* chain_mhcd's split has DeepSeek's factor only (n & 1: ERNIE's goes through chain_mhc) */
-    if (mode == 0 && p->S > 0 && p->H == 4 && !(p->n & 1) && mhcd_on(1)) {
+    if (mode == 0 && p->S > 0 && p->H == 4 && mhcd_on(1)) {
         MhcdPC dc = {0, *p, 0, 0, 0, 0.f, 0.f};
         int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
         KC.st.mhc_dec += ok;
@@ -2611,7 +2611,8 @@ int vkc_route_ready(void) { return vkc_ready() && KC.mpipe[PM_ROUTE]; }
 int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRoute *p) {
     KC.kind = PK_ROUTE;
     if (!KC.mpipe[PM_ROUTE] || p->S < 1 || p->E < 1 || p->E > VKC_ROUTE_EMAX || p->K < 1 || p->K > VKC_ROUTE_KMAX ||
-        p->K > p->E || p->kind < 0 || p->kind > 2 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.0f) ||
+        p->K > p->E || p->kind < 0 || p->kind > 3 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) ||
+        !(p->temp > 0.0f) || (p->kind == 3 && (p->has_bias != 1 || p->l_row < 2 * p->E)) ||
         (p->n_group > 1 && (p->n_group > 64 || p->E % p->n_group || p->topk_group < 1 || p->topk_group > p->n_group)))
         return 0;
     /* without a bias the logits stand in for it, at their own offset: a device that reads

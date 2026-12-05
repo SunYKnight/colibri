@@ -19,10 +19,14 @@
  *       the window; the absorbed query (q_nope through kv_b's key rows) and the attention with the sink over the
  *       [latent | k_pe] rows; the latent through kv_b's value rows, VHA, the gate, o_proj;
  *     mHC post; the FFN site's split, collapse and norm; then layer 0's dense SiTU-GLU and its post in the same
- *     frame, or a MoE layer's two routers and fc1 into the latent, down to the host. Then the frame is waited for.
+ *     frame, or a MoE layer's routers (router0 over router1, one matmul) and fc1 into the latent, down to the host.
+ *     Then the frame is waited for.
  *   host: the routing and the routed experts in the latent (moe_latent: the expert tier's batch and the CPU's
  *     share, summed in rank order, latent_norm), up for fc2.
  *   device, frame A2 (not waited for): the shared expert (SiTU-GLU) while the host computes.
+ * A step of up to VKC_DMOE_ROWS rows (decode) keeps the MoE layers in the frame instead (e55c_moe_record): the
+ * routing and the tier's residents on the device, the other experts on the host between two events, one frame a
+ * layer that nothing waits for (COLI_VK_CHAIN_MOE=0: the steps above).
  * After the chain's last layer the streams come back to the host, which runs mHC's head and the final norm; the
  * head (lm_head, bf16) runs on the device when its copy fits (e55c_head), multimax on the host.
  *
@@ -41,6 +45,7 @@
  * that fails marks the device lost: the forward runs again on the CPU from its input, which the chain leaves
  * untouched until it is through, and the CPU runs from there. */
 #include "vk_chain.h"
+#include "vk_dmoe.h"
 
 #define E55C_LIST_MAX 3072 /* chain_dsv4's attention: entries a row's list may hold */
 
@@ -49,12 +54,13 @@ typedef struct {
     ColiVkTensor *wq_a, *wq_b, *wkv, *wo_a, *comp_wkv, *comp_wgate;             /* HCA */
     ColiVkTensor *q_a, *q_b, *kv_a, *k_b, *v_b, *idx_wq_b, *idx_wk, *idx_wproj; /* DSA */
     ColiVkTensor *gate_o, *wo;
-    ColiVkTensor *mlp_gate, *mlp_up, *mlp_down;                          /* a dense layer's FFN */
-    ColiVkTensor *router0, *router1, *fc1, *fc2, *sh_w1, *sh_w3, *sh_w2; /* a MoE layer's */
+    ColiVkTensor *mlp_gate, *mlp_up, *mlp_down;                 /* a dense layer's FFN */
+    ColiVkTensor *router, *fc1, *fc2, *sh_w1, *sh_w3, *sh_w2; /* a MoE layer's (router: router0 over router1) */
     VkcBuf *win, *ring, *ckv; /* HCA: window ring, compressor group, latents */
     VkcBuf *mla, *ikey;       /* DSA: [latent | k_pe] rows, index keys */
     int ccap, cvalid;         /* rows the mirror holds room for, and the host's */
     size_t o_an, o_fn, o_hca, o_hcf, o_sink, o_vha, o_qn, o_kn, o_cn, o_ape, o_ikw, o_ikb; /* in prm */
+    size_t o_lat, o_eb; /* a MoE layer's latent_norm, and its e_bias then e_scale */
 } E55cLayer;
 
 typedef struct {
@@ -69,11 +75,20 @@ typedef struct {
     VkcBuf *dq, *kva, *ik, *qrow, *lat, *o, *iq, *ihw, *isc;
     VkcBuf *gs, *us, *hs, *ds;
     VkcBuf *cs, *hlist, *dlist;
-    VkcBuf *l0d, *l1d, *zd, *zs, *xd, *pull;
+    VkcBuf *l0d, *zd, *zs, *xd, *pull; /* the host's step: logits and latent rows down, the routed sum up */
+    VkcBuf *rl, *zl, *rid, *rw, *hid, *ym, *ys; /* the in-frame step: logits, latent, route, experts, the sum */
     VkcBuf *hx, *lg; /* the head's rows up and its logits down */
     ColiVkTensor *head;
     unsigned long long forwards, head_runs, declined, dsteps, dframes;
     double host_ms, dsec, dwait, ddev;
+    /* the routed experts in the frame (e55c_moe): the tier's residents on the device, the rest merged from the
+     * host; the step's ids a layer ([L][VKC_DMOE_ROWS][K]) for the tier's books after it, the host's scratch */
+    VkcDmoe dm;
+    int dmoe;
+    int *sids;
+    float *swt, *contrib, *ysum;
+    unsigned long long msteps, mdev, mhost;
+    double mpoll_ms;
 } E55Chain;
 
 static E55Chain *g_e55c;
@@ -118,6 +133,36 @@ static ColiVkTensor *e55c_up(const WM *w) {
         ok = coli_vk_tensor_ensure(&t, w->w, NULL, w->fmt == WM_BF16 ? 11 : 10, w->I, w->O, 0);
     return ok ? t : NULL;
 }
+/* Two matrices of one format and width stacked (a's rows, then b's) as one: the two routers in one matmul, a row's
+ * logits [router0 | router1] as the device's routing reads them (chain_route's kind 3). */
+static int e55c_stackable(const WM *a, const WM *b) {
+    return a->w && b->w && a->fmt == b->fmt && a->I == b->I &&
+           (a->fmt != WM_FP8 || (a->bo == b->bo && a->bi == b->bi && a->si == b->si && a->O % a->bo == 0));
+}
+static ColiVkTensor *e55c_up_stack(const WM *a, const WM *b) {
+    if (!e55c_stackable(a, b)) return NULL;
+    const size_t es = a->fmt == WM_FP8 ? 1 : a->fmt == WM_BF16 ? 2 : 4, na = (size_t)a->O * a->I * es;
+    WM w = *a;
+    w.O = a->O + b->O;
+    w.w = malloc(na + (size_t)b->O * b->I * es);
+    w.s = NULL;
+    if (w.w && a->fmt == WM_FP8) {
+        const size_t sa = (size_t)(a->O / a->bo) * a->si, sb = (size_t)((b->O + b->bo - 1) / b->bo) * b->si;
+        if ((w.s = malloc((sa + sb) * sizeof(float)))) {
+            memcpy(w.s, a->s, sa * sizeof(float));
+            memcpy(w.s + sa, b->s, sb * sizeof(float));
+        }
+    }
+    ColiVkTensor *t = NULL;
+    if (w.w && (a->fmt != WM_FP8 || w.s)) {
+        memcpy(w.w, a->w, na);
+        memcpy((uint8_t *)w.w + na, b->w, (size_t)b->O * b->I * es);
+        t = e55c_up(&w);
+    }
+    free(w.w);
+    free(w.s);
+    return t;
+}
 /* A matrix as vkc_fit counts it: its device bytes into *b, its payload (coli_vk_mem_info's count) into *mm */
 static void e55c_count_t(size_t *b, size_t *mm, int fmt, int I, int O, int gs) {
     *b += vkc_fit_tensor(fmt, I, O, gs);
@@ -158,6 +203,8 @@ static const char *e55c_unsupported(const Model *m) {
         return "a DSA geometry its ops do not take";
     if (c->window + c->index_topk > E55C_LIST_MAX) return "a window and top-k past the attention's list";
     if (c->situ_lbeta <= 0.0f) return "a SiTU-GLU without the up projection's clamp";
+    for (int i = c->first_dense; i < c->n_layers; i++)
+        if (!e55c_stackable(&m->L[i].router0, &m->L[i].router1)) return "two routers that do not stack";
     return NULL;
 }
 
@@ -223,6 +270,7 @@ static int e55c_scratch(E55Chain *ch, const Model *m, int rows) {
     const size_t inter = (size_t)(c->inter > c->moe_inter ? c->inter : c->moe_inter), E = c->n_routed;
     const size_t big = nh * hd > H * row ? nh * hd : H * row, gates = GR > H * vd ? GR : H * vd;
     const size_t groups = r / (size_t)(ch->ratio > 0 ? ch->ratio : 1) + 2, rd = c->rope_dim, mrd = c->mla_rope;
+    const size_t lat = c->moe_latent, K = c->n_activated, dr = VKC_DMOE_ROWS; /* dr: an in-frame step's rows */
     return e55c_res(&ch->xs, r * HD, VKC_DEV) && e55c_res(&ch->xn, r * HD, VKC_DEV) &&
            e55c_res(&ch->mix, r * nm, VKC_DEV) && e55c_res(&ch->hpa, r * hr, VKC_DEV) &&
            e55c_res(&ch->hpf, r * hr, VKC_DEV) && e55c_res(&ch->col, r * D, VKC_DEV) &&
@@ -239,9 +287,12 @@ static int e55c_scratch(E55Chain *ch, const Model *m, int rows) {
            e55c_res(&ch->isc, (size_t)ch->iscw, VKC_DEV) && e55c_res(&ch->gs, r * inter, VKC_DEV) &&
            e55c_res(&ch->us, r * inter, VKC_DEV) && e55c_res(&ch->hs, r * inter, VKC_DEV) &&
            e55c_res(&ch->ds, r * D, VKC_DEV) && e55c_res(&ch->cs, r * (rd + mrd) + groups * rd, VKC_DEV) &&
-           e55c_res(&ch->dlist, r * (size_t)(ch->K + ch->W), VKC_DEV) && e55c_res(&ch->l0d, r * E, VKC_DOWN) &&
-           e55c_res(&ch->l1d, r * E, VKC_DOWN) && e55c_res(&ch->zd, r * (size_t)c->moe_latent, VKC_DOWN) &&
-           e55c_res(&ch->zs, r * (size_t)c->moe_latent, VKC_UP) && e55c_res(&ch->xd, r * HD, VKC_DOWN);
+           e55c_res(&ch->dlist, r * (size_t)(ch->K + ch->W), VKC_DEV) && e55c_res(&ch->l0d, r * 2 * E, VKC_DOWN) &&
+           e55c_res(&ch->zd, r * lat, VKC_DOWN) && e55c_res(&ch->zs, r * lat, VKC_UP) &&
+           e55c_res(&ch->xd, r * HD, VKC_DOWN) && e55c_res(&ch->rl, dr * 2 * E, VKC_DEV) &&
+           e55c_res(&ch->zl, dr * lat, VKC_DEV) && e55c_res(&ch->rid, dr * K, VKC_DOWN) &&
+           e55c_res(&ch->rw, dr * K, VKC_DOWN) && e55c_res(&ch->hid, dr * K * ((size_t)c->moe_inter + lat), VKC_DEV) &&
+           e55c_res(&ch->ym, dr * lat, VKC_DEV) && e55c_res(&ch->ys, dr * lat, VKC_DEV);
 }
 static size_t e55c_scratch_bytes(E55Chain *ch, const Model *m, int rows) {
     g_e55c_count = 0;
@@ -281,7 +332,7 @@ static int e55c_layer_up(E55Chain *ch, Model *m, int i) {
         ok = (d->mlp_gate = e55c_up(&l->mlp_gate)) && (d->mlp_up = e55c_up(&l->mlp_up)) &&
              (d->mlp_down = e55c_up(&l->mlp_down));
     else if (ok)
-        ok = (d->router0 = e55c_up(&l->router0)) && (d->router1 = e55c_up(&l->router1)) &&
+        ok = (d->router = e55c_up_stack(&l->router0, &l->router1)) &&
              (d->fc1 = e55c_up(&l->fc1)) && (d->fc2 = e55c_up(&l->fc2)) && (d->sh_w1 = e55c_up(&l->sh_w1)) &&
              (d->sh_w3 = e55c_up(&l->sh_w3)) && (d->sh_w2 = e55c_up(&l->sh_w2));
     d->cvalid = 0;
@@ -292,7 +343,7 @@ static void e55c_layer_free(E55Chain *ch, int i) {
     ColiVkTensor **t[] = {&d->fna,        &d->fnf,       &d->wq_a,   &d->wq_b, &d->wkv,      &d->wo_a,   &d->comp_wkv,
                           &d->comp_wgate, &d->q_a,       &d->q_b,    &d->kv_a, &d->k_b,      &d->v_b,    &d->idx_wq_b,
                           &d->idx_wk,     &d->idx_wproj, &d->gate_o, &d->wo,   &d->mlp_gate, &d->mlp_up, &d->mlp_down,
-                          &d->router0,    &d->router1,   &d->fc1,    &d->fc2,  &d->sh_w1,    &d->sh_w3,  &d->sh_w2};
+                          &d->router,     &d->fc1,       &d->fc2,    &d->sh_w1, &d->sh_w3,   &d->sh_w2};
     VkcBuf **b[] = {&d->win, &d->ring, &d->ckv, &d->mla, &d->ikey};
     vkc_layer_free(t, (int)(sizeof t / sizeof *t), b, (int)(sizeof b / sizeof *b));
     d->ccap = d->cvalid = 0;
@@ -339,6 +390,12 @@ static size_t e55c_layout(E55Chain *ch, const Model *m, int n_layers) {
             d->o_ikb = n;
             n += c->index_head_dim;
         }
+        if (i >= c->first_dense) {
+            d->o_lat = n;
+            n += c->moe_latent;
+            d->o_eb = n;
+            n += 2 * (size_t)c->n_routed;
+        }
     }
     return n;
 }
@@ -374,6 +431,11 @@ static int e55c_params(E55Chain *ch, Model *m) {
             memcpy(a + d->o_ikw, l->idx_knorm_w.w, (size_t)c->index_head_dim * 4);
             memcpy(a + d->o_ikb, l->idx_knorm_b.w, (size_t)c->index_head_dim * 4);
         }
+        if (i >= c->first_dense) {
+            if (l->latent_norm.w) memcpy(a + d->o_lat, l->latent_norm.w, (size_t)c->moe_latent * 4);
+            memcpy(a + d->o_eb, l->e_bias.w, (size_t)c->n_routed * 4);
+            memcpy(a + d->o_eb + c->n_routed, l->e_scale.w, (size_t)c->n_routed * 4);
+        }
     }
     const int ok = vkc_begin() && vkc_write(ch->prm, 0, a, n * sizeof(float)) && vkc_submit(1);
     free(a);
@@ -385,6 +447,9 @@ static int e55c_params(E55Chain *ch, Model *m) {
 static void e55c_start(Model *m) {
     const Cfg *c = &m->c;
     if (!g_vk_ready) return;
+    /* chain_mhcd's hyper-connections unless COLI_VK_MHC_DEC says otherwise: the same bits, and a decode step 158 ms
+     * against 168 on a Radeon RX 6900 XT (the split's Sinkhorn rounds, 86 a step, in registers) */
+    setenv("COLI_VK_MHC_DEC", "7", 0);
     const int on = coli_vk_chain_decide("ernie55", vkt_wanted() && c->n_routed > 0, COLI_VK_CHAIN_UNMEASURED);
     const char *why = e55c_unsupported(m);
     if (on && why) fprintf(stderr, "[VK] ernie55 chain: %s; the CPU runs the layers\n", why);
@@ -448,15 +513,26 @@ static void e55c_start(Model *m) {
     ch->ok = 1;
     g_e55c = ch;
     g_e55c_on = on;
+    /* the routed experts in the frame (COLI_VK_CHAIN_MOE=0: the host's step a layer); chain_moe's pipeline made
+     * now, before the tier fills the device */
+    ch->dmoe = vkc_dmoe_wanted() && n > c->first_dense && c->n_routed <= VKC_ROUTE_EMAX &&
+               c->n_activated <= VKC_ROUTE_KMAX && vkc_route_ready() && vkc_moe_ready() && vkc_ev_ready();
+    if (ch->dmoe) {
+        VkcPrewarm pw = {0};
+        pw.moe = 1;
+        pw.moe_d = c->moe_latent;
+        pw.moe_i = c->moe_inter;
+        vkc_prewarm(&pw);
+    }
     int dsa = 0;
     for (int i = 0; i < n; i++) dsa += m->L[i].dsa;
     size_t bytes = 0, tensors = 0;
     coli_vk_mem_info(&bytes, &tensors);
     fprintf(stderr,
             "[VK] ernie55 chain: %d of %d layers on the device (%d HCA, %d DSA), %d streams, prompt chunks of "
-            "%d rows, the head %s; %zu matrices (%.1f MiB)\n",
-            n, c->n_layers, n - dsa, dsa, c->hc_mult, ch->rows, ch->head ? "on the device" : "on the CPU", tensors,
-            bytes / 1048576.0);
+            "%d rows, the head %s, the routed experts %s; %zu matrices (%.1f MiB)\n",
+            n, c->n_layers, n - dsa, dsa, c->hc_mult, ch->rows, ch->head ? "on the device" : "on the CPU",
+            ch->dmoe ? "in the frame" : "a host step a layer", tensors, bytes / 1048576.0);
 }
 
 /* ---- one layer's pieces --------------------------------------------------------------------------------------- */
@@ -595,6 +671,154 @@ static int e55c_glu(E55Chain *ch, const Cfg *c, ColiVkTensor *wg, ColiVkTensor *
     VkcSitu sp = {nr * inter, 0, 0, 0, c->situ_beta, c->situ_lbeta};
     return vkc_matmul(wg, ch->nrm, 0, ch->gs, 0, nr) && vkc_matmul(wu, ch->nrm, 0, ch->us, 0, nr) &&
            vkc_situ(ch->gs, ch->us, ch->hs, &sp) && vkc_matmul(wd, ch->hs, 0, out, 0, nr);
+}
+
+/* ---- the routed experts in the frame ----------------------------------------------------------------------------- */
+/* A step of up to VKC_DMOE_ROWS rows (decode) keeps each MoE layer in the frame: the routers' logits, the routing
+ * (chain_route's kind 3), fc1, the tier's residents through chain_moe (vk_dmoe.h's table, partial: a zero entry is
+ * an expert the device does not hold) and the shared expert, while the host computes the other experts from its
+ * cache between the device's event and its own (e55c_moe_host); then the two sums, latent_norm and fc2 on the
+ * device. The frames go off a layer apart and nothing waits for one: the host records layer i + 1 while the device
+ * runs layer i. The tier's books and promotions wait for the step's end (Model.note_hold), since its frames read the
+ * residents by address and a promotion may evict one. */
+
+/* The step's table, read again or patched when the tier's residents changed. 0: the host's step a layer. */
+static int e55c_moe_ready(E55Chain *ch, Model *m, int rows) {
+    const Cfg *c = &m->c;
+    VkcDmoe *d = &ch->dm;
+    if (!ch->dmoe || d->off || rows > VKC_DMOE_ROWS || !vkt_ready() || vkc_device_now() != 0) return 0;
+    if (!d->tab) {
+        const size_t K = (size_t)c->n_activated, lat = (size_t)c->moe_latent, R = VKC_DMOE_ROWS;
+        d->partial = 1;
+        d->lo = c->first_dense;
+        d->L = ch->n - c->first_dense;
+        d->E = c->n_routed;
+        d->K = c->n_activated;
+        d->D = c->moe_latent;
+        d->I = c->moe_inter;
+        ch->sids = malloc((size_t)c->n_layers * R * K * sizeof(int));
+        ch->swt = malloc(R * K * sizeof(float));
+        ch->contrib = malloc(R * K * lat * sizeof(float));
+        ch->ysum = malloc(R * lat * sizeof(float));
+        if (!ch->sids || !ch->swt || !ch->contrib || !ch->ysum ||
+            !(d->tab = vkc_buf((size_t)d->L * d->E * COLI_VK_XB_ENTRY * sizeof(uint32_t), VKC_DEV))) {
+            d->off = 1;
+            return 0;
+        }
+    }
+    vkt_settle();
+    return vkc_dmoe_read(d);
+}
+
+/* Layer i's FFN branch for nr rows, from the FFN site's norm to its mHC post; step g's events around the host's
+ * experts. A barrier before each event: an event's own barrier orders the device's work against the host only, and
+ * the chain's tracking starts over after it, so chain_moe's reads of the route and the sum's read of its rows would
+ * otherwise not wait for their writers. */
+static int e55c_moe_record(E55Chain *ch, const Cfg *c, int i, int nr, uint64_t g) {
+    E55cLayer *d = &ch->L[i];
+    const int E = c->n_routed, K = c->n_activated, lat = c->moe_latent, li = i - ch->dm.lo;
+    VkcRoute rt = {nr, E, K, 3, 0, 2 * E, (int)d->o_eb, 1, 0, K, 0, K, 1, 1, 1, 1.f, 1.f, 0.f, 0};
+    VkcMoe mp = {0};
+    mp.S = nr;
+    mp.K = K;
+    mp.D = lat;
+    mp.I = c->moe_inter;
+    mp.act = 1;
+    mp.a = c->situ_beta;
+    mp.b = c->situ_lbeta;
+    mp.t_off = li * E;
+    mp.x_row = mp.y_row = lat;
+    mp.i_row = mp.w_row = K;
+    mp.gfmt = vkc_dmoe_fmt(&ch->dm, li, 12);
+    mp.dfmt = vkc_dmoe_fmt(&ch->dm, li, 15);
+    VkcEw add = {VKC_EW_ADD, nr * lat, lat, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    return vkc_matmul(d->router, ch->nrm, 0, ch->rl, 0, nr) && vkc_route(ch->rl, ch->prm, ch->rid, ch->rw, &rt) &&
+           vkc_matmul(d->fc1, ch->nrm, 0, ch->zl, 0, nr) && vkc_copy(ch->zd, 0, ch->zl, 0, (size_t)nr * lat) &&
+           vkc_barrier() && vkc_ev_signal(g) &&
+           e55c_glu(ch, c, d->sh_w1, d->sh_w3, d->sh_w2, c->moe_inter, nr, ch->ds) &&
+           vkc_moe(ch->zl, ch->rid, ch->rw, ch->dm.tab, ch->hid, ch->ym, &mp) && vkc_barrier() && vkc_ev_wait(g) &&
+           vkc_ew(ch->ym, ch->ym, ch->zs, NULL, NULL, &add) &&
+           (c->latent_norm ? e55c_norm(ch, ch->ym, 0, lat, d->o_lat, ch->ys, 0, lat, nr, lat, c->norm_eps)
+                           : vkc_copy(ch->ys, 0, ch->ym, 0, (size_t)nr * lat)) &&
+           vkc_matmul(d->fc2, ch->ys, 0, ch->fo, 0, nr) && e55c_post(ch, c, ch->hpf, nr, 1);
+}
+
+/* The host's part of step g at `layer`: once the device's event is set, the experts its table lacks, their weighted
+ * sum in rank order up for the device, the host's event. run 0: only the event (the frame that would set the
+ * device's never went, or is dropped); the event is set whatever happened, since a frame may wait for it. 0: not
+ * run, the device's event never came (20 s), or the host's could not be set. */
+static int e55c_moe_host(E55Chain *ch, Model *m, int layer, int nr, uint64_t g, int run) {
+    const Cfg *c = &m->c;
+    const int E = c->n_routed, K = c->n_activated, lat = c->moe_latent, draws = nr * K;
+    const double t0 = now_s(), e0 = m->t_expert, k0 = m->es.t_disk;
+    int r = 0;
+    while (run && !(r = vkc_ev_host_done(g)) && now_s() - t0 <= 20.0) {
+    }
+    const int got = r > 0;
+    const double t1 = now_s();
+    ch->mpoll_ms += (t1 - t0) * 1e3;
+    if (got) {
+        int *ids = ch->sids + (size_t)layer * VKC_DMOE_ROWS * K;
+        const uint32_t *tab = ch->dm.tabh + (size_t)(layer - ch->dm.lo) * E * COLI_VK_XB_ENTRY;
+        uint8_t want[VKC_DMOE_ROWS * VKC_ROUTE_KMAX];
+        int host = 0, dev = 0;
+        memcpy(ids, vkc_ptr(ch->rid), (size_t)draws * sizeof(int));
+        memcpy(ch->swt, vkc_ptr(ch->rw), (size_t)draws * sizeof(float));
+        for (int d = 0; d < draws; d++) {
+            const int e = ids[d];
+            want[d] = e >= 0 && e < E && !tab[(size_t)e * COLI_VK_XB_ENTRY + 18];
+            host += want[d];
+            if (e >= 0 && e < E && !want[d]) {
+                dev++;
+                mes_mark(&m->es, layer, e);
+            }
+        }
+        for (int r = 0; r < nr; r++) rt_count(layer, ids + (size_t)r * K, K);
+        if (nr == 1) {
+            m->dec_routes += (uint64_t)K;
+            m->dec_dev += (uint64_t)dev;
+        }
+        ch->mdev += (unsigned long long)dev;
+        ch->mhost += (unsigned long long)host;
+        /* the sum in cached RAM, then one copy into the device's write-combined upload memory */
+        float *ys = ch->ysum;
+        memset(ys, 0, (size_t)nr * lat * sizeof(float));
+        if (host) {
+            experts_cpu(m, layer, vkc_ptr(ch->zd), nr, ids, ch->swt, want, ch->contrib);
+            for (int d = 0; d < draws; d++)
+                if (want[d]) {
+                    float *y = ys + (size_t)(d / K) * lat;
+                    const float *s = ch->contrib + (size_t)d * lat;
+                    for (int j = 0; j < lat; j++) y[j] += s[j];
+                }
+        }
+        memcpy(vkc_ptr(ch->zs), ys, (size_t)nr * lat * sizeof(float));
+        /* the upload memory may be the card's own behind the BAR, the event in system RAM: after the write-combined
+         * copy is out (the fences), a read back of its last word lands only after the posted writes before it, which
+         * the event's write does not wait for (a Radeon RX 6900 XT summed the layer before's rows when the host set
+         * its event right after the copy) */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_sfence();
+#endif
+        (void)((volatile const float *)vkc_ptr(ch->zs))[(size_t)nr * lat - 1];
+        const double spent = now_s() - t1;
+        m->t_dense += spent - (m->t_expert - e0) - (m->es.t_disk - k0);
+        if (nr == 1) ch->host_ms += spent * 1e3;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the sum before the event (the mapping may be write-combined) */
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#endif
+    return vkc_ev_host_set(g) && got;
+}
+
+/* After an in-frame step's last frame: the tier's books of the routes (heat, served), then the promotions held. */
+static void e55c_moe_books(E55Chain *ch, Model *m, int nr, int ok) {
+    const int K = m->c.n_activated;
+    for (int i = ch->dm.lo; ok && i < ch->n; i++) vkt_dev_count(i, nr, K, ch->sids + (size_t)i * VKC_DMOE_ROWS * K);
+    m->note_hold = 0;
+    e55_notes_flush(m);
 }
 
 /* ---- the forward ------------------------------------------------------------------------------------------------ */
@@ -888,13 +1112,18 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
         const int nr = n - c0 < rows ? n - c0 : rows, last = c0 + nr == n;
         f.pb = start + c0;
         f.nr = nr;
+        const int inf = e55c_moe_ready(ch, m, nr); /* the routed experts in the frame */
+        m->note_hold = inf;
         ok = vkc_begin() && vkc_write(ch->xs, 0, h + (size_t)c0 * HD, (size_t)nr * HD * 4) && e55c_tables(ch, m, &f) &&
-             (c0 > 0 || e55c_sync(ch, m, start));
-        int pending = 0;
+             (c0 > 0 || e55c_sync(ch, m, start)) && (!inf || vkc_dmoe_upload(&ch->dm));
+        int pending = 0, hp = -1; /* hp: the in-frame layer whose host part is still to run, at step hg */
+        uint64_t hg = 0;
         for (int i = 0; ok && i < L; i++) {
             const Layer *l = &m->L[i];
             E55cLayer *d = &ch->L[i];
             if (i > 0 && prompt && coli_prompt_break()) {
+                if (hp >= 0) e55c_moe_host(ch, m, hp, nr, hg, 0); /* the frames waiting for it are dropped */
+                hp = -1;
                 vkc_finish();
                 stopped = 1;
                 break;
@@ -913,18 +1142,35 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
                 m->t_attn += now_s() - ta;
                 continue;
             }
+            if (inf) { /* this layer recorded, then the frame with layer hp's wait goes and its host part runs */
+                const uint64_t g = ++g_vkc_hyb_seq;
+                ok = ok && e55c_moe_record(ch, c, i, nr, g);
+                m->t_attn += now_s() - ta;
+                if (hp >= 0) {
+                    const int sent = ok && vkc_submit(0);
+                    ok = e55c_moe_host(ch, m, hp, nr, hg, sent) && sent && vkc_begin();
+                }
+                hp = i;
+                hg = g;
+                if (!ok) { /* nothing waits for layer i's event now */
+                    e55c_moe_host(ch, m, hp, nr, hg, 0);
+                    hp = -1;
+                }
+                ch->msteps++;
+                continue;
+            }
             /* A1 through: the routers' logits and the latent down */
-            ok = ok && vkc_matmul(d->router0, ch->nrm, 0, ch->l0d, 0, nr) &&
-                 vkc_matmul(d->router1, ch->nrm, 0, ch->l1d, 0, nr) && vkc_matmul(d->fc1, ch->nrm, 0, ch->zd, 0, nr) &&
-                 vkc_submit(1);
+            ok = ok && vkc_matmul(d->router, ch->nrm, 0, ch->l0d, 0, nr) &&
+                 vkc_matmul(d->fc1, ch->nrm, 0, ch->zd, 0, nr) && vkc_submit(1);
             m->t_attn += now_s() - ta;
             /* A2: the shared expert while the host computes the routed experts */
             ok = ok && vkc_begin() && e55c_glu(ch, c, d->sh_w1, d->sh_w3, d->sh_w2, c->moe_inter, nr, ch->ds) &&
                  vkc_submit(0);
             if (!ok) break;
             const double t1 = now_s(), e0 = m->t_expert, k0 = m->es.t_disk, w0 = m->t_tier;
+            const float *lg = vkc_ptr(ch->l0d);
             if (nr == 1) m->dec_routes += (uint64_t)c->n_activated;
-            moe_route_rows(c, l, vkc_ptr(ch->l0d), vkc_ptr(ch->l1d), nr, chosen, weights);
+            moe_route_rows(c, l, lg, lg + c->n_routed, 2 * c->n_routed, nr, chosen, weights);
             moe_latent(m, i, vkc_ptr(ch->zd), nr, chosen, weights, NULL, NULL, zsum);
             memcpy(vkc_ptr(ch->zs), zsum, (size_t)nr * c->moe_latent * sizeof(float));
             const double spent = now_s() - t1;
@@ -933,12 +1179,18 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
             ok = vkc_begin();
             pending = 1;
         }
-        if (stopped) break;
-        if (ok && pending)
+        if (ok && !stopped && pending)
             ok = vkc_matmul(ch->L[L - 1].fc2, ch->zs, 0, ch->fo, 0, nr) && e55c_post(ch, c, ch->hpf, nr, 1);
-        ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && (!last || e55c_pull(ch, m, start, E, pl)) &&
-             vkc_submit(1);
-        if (!ok) break;
+        if (!stopped) {
+            ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && (!last || e55c_pull(ch, m, start, E, pl));
+            if (hp >= 0) { /* the last layer's host part, with its frame and the copies off */
+                const int sent = ok && vkc_submit(0);
+                ok = e55c_moe_host(ch, m, hp, nr, hg, sent) && sent && vkc_finish();
+            } else
+                ok = ok && vkc_submit(1);
+        }
+        if (inf) e55c_moe_books(ch, m, nr, ok && !stopped);
+        if (stopped || !ok) break;
         const float *xd = vkc_ptr(ch->xd);
         if (all) memcpy(outs + (size_t)c0 * HD, xd, (size_t)nr * HD * 4);
         else if (last) memcpy(outs, xd + (size_t)(nr - 1) * HD, (size_t)HD * 4);
@@ -1029,6 +1281,12 @@ static void e55c_report(void) {
             "frame %.1f ms; the head on the device %llu times; %llu forwards declined\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, st.dev_bytes / 1048576.0, st.slices,
             st.frame_max_ms, ch->head_runs, ch->declined);
+    if (ch->msteps)
+        fprintf(stderr,
+                "[VK] ernie55 chain: %llu MoE layer steps with the routed experts in the frame: %llu routes on the "
+                "device, %llu merged from the host; %.1f ms polling for the device's events\n",
+                ch->msteps, ch->mdev, ch->mhost, ch->mpoll_ms);
+    vkc_dmoe_hyb_report("ernie55", &ch->dm);
     vkc_prof_print();
 }
 /* After the tier's start: at exit the report, then the chain goes, then the device (atexit runs the last

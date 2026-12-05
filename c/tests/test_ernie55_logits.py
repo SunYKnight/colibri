@@ -141,11 +141,16 @@ class Ernie55Vulkan(unittest.TestCase):
         ids, tokens, want = reference(FIXTURE, 40, 8)
         with tempfile.TemporaryDirectory() as tmp:
             cpu, _, _ = engine(FIXTURE, ids, tokens, tmp)
-            for chunk in ("", "1", "7"):
-                got, out, err = self.device(FIXTURE, ids, tokens, tmp, E55_PREFILL_CHUNK=chunk)
+            # the last run starts the tier empty: a decode step's routed experts mostly the host's, merged into the
+            # device's frame
+            for chunk, cold in (("", False), ("1", False), ("7", False), ("1", True)):
+                warm = {"COLI_VK_TIER_WARM": "0"} if cold else {}
+                got, out, err = self.device(FIXTURE, ids, tokens, tmp, E55_PREFILL_CHUNK=chunk, **warm)
                 self.assertEqual(out, tokens, err[-2000:])
-                compare(self, got, want, f"device, prompt chunks of {chunk or 40} vs reference")
-                close_to_cpu(self, got, cpu, f"device, prompt chunks of {chunk or 40} vs the CPU")
+                if cold:
+                    self.assertRegex(err, r"in the frame: [0-9]+ routes on the device, [1-9][0-9]* merged", err[-3000:])
+                compare(self, got, want, f"device, prompt chunks of {chunk or 40}{', cold' * cold} vs reference")
+                close_to_cpu(self, got, cpu, f"device, prompt chunks of {chunk or 40}{', cold' * cold} vs the CPU")
 
     def test_chain_past_index_topk(self):
         with tempfile.TemporaryDirectory() as tmp:

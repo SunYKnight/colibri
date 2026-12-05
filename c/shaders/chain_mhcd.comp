@@ -2,7 +2,7 @@
 // chain_mhc.comp's hyper-connection arithmetic laid out for a decode step (vk_chain.c:
 // COLI_VK_MHC_DEC), the same operations in the same order on every value: the same bits.
 //
-// mode 0, the split of four streams (chain_mhc.comp mode 0): one workgroup per row s.
+// mode 0, the split of four streams (chain_mhc.comp mode 0, ERNIE's factor with n & 1 too): one workgroup per row s.
 // There one thread runs the Sinkhorn rounds on hp[] in its buffer, every value stored and
 // loaded again a round (2000 loads each waiting for the store before it: 164 us a row of
 // 4 streams and 20 rounds on a Radeon RX 6900 XT). Here the rounds run on the thread's own
@@ -76,7 +76,7 @@ void split() {
         if (tid < off) red[tid] += red[tid + off];
         barrier();
     }
-    float r = 1.0 / sqrt(red[0] / float(HD) + p.eps);
+    float r = (p.n & 1) != 0 ? 1.0 / (sqrt(red[0] / float(HD)) + p.eps) : 1.0 / sqrt(red[0] / float(HD) + p.eps);
     for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
     barrier();
     if (tid != 0) return;

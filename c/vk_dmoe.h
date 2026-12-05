@@ -92,9 +92,13 @@ static double vkc_hyb_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONO
 
 typedef struct VkcDmoe_ {
     int lo, L, E, K;               /* the chain's layers lo..lo+L-1, E experts each, top K */
-    uint8_t *on;                   /* per layer: the tier holds all of its experts here */
+    uint8_t *on;                   /* per layer: the tier holds all of its experts here (partial: every layer) */
     uint32_t *tabh;                /* their entries, as the tier gave them at `epoch` */
     unsigned epoch; int read, dirty, off;
+    /* partial: the engine computes on the host the experts whose entries are zero and merges
+     * them into the frame itself (ernie55_chain.h), so every layer is on and its table patched
+     * as the tier moves experts; the engine reads and uploads the table, its own ops run */
+    int partial;
     VkcBuf *tab, *rid, *rwt, *hid, *y;   /* the table, ids [L][cap][K] (down), weights, hidden rows, the routed sum */
     unsigned long long steps;      /* layer steps that ran so */
     /* big: the engine takes a step of more than VKC_DMOE_ROWS rows too (a prompt chunk),
@@ -319,7 +323,7 @@ static int vkc_dmoe_patch(VkcDmoe *d) {
         int had = d->hybrid && d->hx && d->hx[j].g;
         uint8_t host = 0;
         int r = vkt_dev_entry(l, e, d->tabh + j * ent, d->hybrid ? d->tabhh + j * ent : NULL, d->hybrid ? d->hx + j : NULL, &host);
-        if (r <= 0) return 0;
+        if (r < 0 || (r == 0 && !d->partial)) return 0;   /* partial: a zero entry is the host's expert */
         if (d->hybrid && d->hx_n) d->hx_n[i] += (d->hx[j].g != NULL) - had;
         if (d->hostm) d->hostm[j] = host;
         if (d->keep_valid) vkc_keep_entry(d, j);
@@ -341,7 +345,7 @@ static int vkc_dmoe_read(VkcDmoe *d) {
     for (int i = 0; i < L; i++) {
         int n = vkt_dev_table(d->lo + i, d->tabh + (size_t)i * E * COLI_VK_XB_ENTRY);
         if (n < 0) { d->off = 1; return 0; }
-        d->on[i] = n == E;
+        d->on[i] = n == E || d->partial;
     }
     if (d->hybrid) {
         if (!d->tabhh) d->tabhh = malloc((size_t)L * E * COLI_VK_XB_ENTRY * sizeof(uint32_t));
