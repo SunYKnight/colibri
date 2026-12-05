@@ -40,9 +40,9 @@ class AlignedFreeSourceTests(unittest.TestCase):
         self.assertEqual(bad, [], "posix_memalign'd memory freed with free() (use compat_aligned_free)")
 
     def test_the_slots_the_tier_takes_back(self):
-        # DeepSeek V4.1's slot windows come from a local posix_memalign, so the rule above
-        # does not see them: the host pool's ram_given hook gives them back
-        src = (C / "deepseek_v41.c").read_text()
+        # The expert store's slot windows (moe_expert_store.h) come from a local posix_memalign, so the rule
+        # above does not see them: mes_ram_given, behind DeepSeek V4.1's ram_given hook, gives them back
+        src = (C / "moe_expert_store.h").read_text()
         self.assertIn("compat_aligned_free(lc->slot[k].base[part])", src)
         self.assertNotIn("free(lc->slot[k].base[part])", src.replace("compat_aligned_free(lc->slot[k].base[part])", ""))
 

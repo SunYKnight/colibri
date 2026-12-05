@@ -107,7 +107,7 @@ typedef struct {
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate blocks and the index list, down */
     VkcBuf *hx, *lg;                           /* the head's rows up and its logits down (v41c_head) */
     VkcBuf *lac, *lan, *lsc;                   /* the lookahead's collapse, norm and gate scores (v41c_look) */
-    VkcBuf *lsd[V41_LOOK_DEEP];                /* and the scores of the lnd layers after it (V41_LOOKAHEAD_DEPTH) */
+    VkcBuf *lsd[MES_LOOK_DEEP];                /* and the scores of the lnd layers after it (V41_LOOKAHEAD_DEPTH) */
     int lnd;
     VkcBuf *rsc;                               /* the router's scores, down for moe_run_at (v41c_router) */
     VkcBuf *dsd;                               /* a chunk's shared expert rows down (v41c_lw) */
@@ -1164,7 +1164,7 @@ static int v41c_look(V41Chain *ch, Model *m, int i, int merge, unsigned long lon
         !v41c_res(&ch->lsc, c->n_routed, VKC_DOWN)) return 0;
     /* V41_LOOKAHEAD_DEPTH: the chain's layers after it that have their router and scores' room here */
     int nd = 0;
-    while (nd < v41_lookahead_depth() && i + nd + 1 < ch->lo + ch->n && i + nd + 1 < V41_MAX_LAYERS &&
+    while (nd < m->es.look_depth && i + nd + 1 < ch->lo + ch->n && i + nd + 1 < V41_MAX_LAYERS &&
            v41c_wb(&m->L[i + nd + 1].gate_w) && v41c_res(&ch->lsd[nd], c->n_routed, VKC_DOWN)) nd++;
     ch->lnd = nd;
     VkcMhc co = {1, H, D, c->hc_iters, 0, HD, 0, nm, 0, hr, 0, D, 0, 0, c->norm_eps, c->hc_eps, 0.f};
@@ -1559,7 +1559,7 @@ static int v41c_lw_on(void) {
 /* V41_STREAM_AHEAD, layer by layer: the rows of a chunk whose frame is back (their router scores) counted into
  * cnt[n_routed], the layer's routes so far. With more chunks of the layer to come, the experts those routes
  * already take past the tier's streaming threshold, the most routed first, are the layer's plan from here
- * (sa_plan): the reader pool reads them while the other chunks' frames run. Each of them is streamed whatever
+ * (mes_plan): the reader pool reads them while the other chunks' frames run. Each of them is streamed whatever
  * the later rows route, so no read is for nothing. The routing is moe_run_at's own (moe_gate on a copy of the
  * scores); the step routes again over every row. */
 static void v41c_ahead(Model *m, Layer *l, int layer, const float *scores, int nr, int *cnt, int more) {
@@ -1581,7 +1581,7 @@ static void v41c_ahead(Model *m, Layer *l, int layer, const float *scores, int n
             while (at > 0 && cnt[ids[at - 1]] < cnt[e]) { ids[at] = ids[at - 1]; at--; }
             ids[at] = e;
         }
-        if (more) sa_plan(m, layer, ids, n);
+        if (more) mes_plan(&m->es, layer, ids, n);
     }
     free(sc); free(w); free(pick);
     pp_out(pw);
@@ -1706,7 +1706,8 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
             /* while the layer's last chunk runs, the tier loads the experts it will likely stream */
             if (ok && run && k == last) {
                 pw = pp_in(PP_PF); pp_tier_in();
-                if (g_sa.layer == i && g_sa.n > 0) vkt_stream_prefetch_ids(i, g_sa.want, g_sa.n);
+                const MesPlan *plan = &m->es.plan;
+                if (plan->layer == i && plan->n > 0) vkt_stream_prefetch_ids(i, plan->want, plan->n);
                 else vkt_stream_prefetch(i, n - (a < 0 ? c0 : a));
                 pp_tier_out(1); pp_out(pw);
             }
@@ -1741,14 +1742,14 @@ static int v41c_lw(Model *m, V41Chain *ch, const float *h, const float *pre_mix,
         }
         if (ret == 1 && l && a >= 0) {   /* the routed experts, once for the layer's rows */
             double t1 = now_s(), pt = prof_t(n - a);
-            moe_run_at(m, l, &m->cache[i], "layers", i, NR, c->n_activated, x2 + (size_t)a * D, n - a, rtd + (size_t)a * D, 0,
+            moe_run_at(m, l, "layers", i, NR, c->n_activated, x2 + (size_t)a * D, n - a, rtd + (size_t)a * D, 0,
                        rt ? rs + (size_t)a * NR : NULL);
             prof_add(P_MOE, pt);
             ch->host_ms += (now_s() - t1) * 1e3;
         }
     }
     pp_layer(-1);
-    if (ac) sa_end(m);   /* a forward stopped between two chunks leaves a plan */
+    if (ac) mes_plan_end(&m->es);   /* a forward stopped between two chunks leaves a plan */
     if (ret == 1 && keep) {   /* the rows the caller takes, from the device: all of them, or the last */
         const size_t r0 = sg->all ? 0 : (size_t)n - 1;
         const int pw = pp_in(PP_DOWN);
@@ -1831,7 +1832,7 @@ static void v41c_host(void *u) {
     if (h->ok && !h->r.at) h->ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);   /* A2 */
     if (!h->ok) return;
     double t1 = now_s(), pt = prof_t(nr);
-    moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
+    moe_run_at(m, l, "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
                ch->host_routed, 0, h->r.rt ? (const float *)vkc_ptr(ch->rsc) : NULL);
     prof_add(P_MOE, pt);
     memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * c->dim * sizeof(float));
@@ -2082,7 +2083,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     }
     if (prompt) { vkc_frame_peak(1); vkt_peak_ms(1); }   /* a decode step's go to its turn's line (v41c_turn) */
     double fwd0 = now_s();
-    unsigned long long eb0 = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
+    unsigned long long eb0 = __atomic_load_n(&m->es.expert_bytes, __ATOMIC_RELAXED), sb0 = vkt_stream_bytes();
     VktRawStats rs0;
     vkt_raw_stats(&rs0);
     pp_out(pq);
@@ -2172,7 +2173,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);
             double t1 = now_s();
             pt = prof_t(nr);
-            moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
+            moe_run_at(m, l, "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
                        ch->host_routed, 0, rt ? (const float *)vkc_ptr(ch->rsc) : NULL);
             prof_add(P_MOE, pt);
             memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
@@ -2262,7 +2263,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         vkc_stats(&st1);
         /* the experts this forward fetched: read from the files into the expert cache (the
          * expert I/O line's count), and the tier's uploads of streamed ones */
-        unsigned long long eb = __atomic_load_n(&m->expert_bytes, __ATOMIC_RELAXED) - eb0, sb = vkt_stream_bytes() - sb0;
+        unsigned long long eb = __atomic_load_n(&m->es.expert_bytes, __ATOMIC_RELAXED) - eb0;
+        unsigned long long sb = vkt_stream_bytes() - sb0;
         VktRawStats rs;
         vkt_raw_stats(&rs);
         fprintf(stderr, "[VK] %s chain: a prompt of %d rows at positions %d..%d in chunks of up to %d%s: %llu submissions "

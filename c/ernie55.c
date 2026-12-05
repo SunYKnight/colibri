@@ -1,9 +1,9 @@
 /* ernie55.c — Baidu ERNIE 5.5 Flash (`ernie5_5_moe`) on the CPU.
  *
  * ERNIE 5.5 is a DeepSeek-V4 hybrid, so what it shares with deepseek_v41.c (the safetensors reader, the FP8 trunk
- * read as the checkpoint stores it, the MXFP4 experts streamed into an LRU of slots and multiplied by quant.h's
- * matmul_mxfp4, the window ring and the compressor of the HCA layers, the indexer's top-k, mHC's Sinkhorn) is
- * that engine's code. What differs is ERNIE's, and docs/ernie55-port-notes.md lists it:
+ * read as the checkpoint stores it, the MXFP4 experts streamed through moe_expert_store.h's cache and multiplied by
+ * quant.h's matmul_mxfp4, the window ring and the compressor of the HCA layers, the indexer's top-k, mHC's
+ * Sinkhorn) is that engine's code. What differs is ERNIE's, and docs/ernie55-port-notes.md lists it:
  *
  *   HCA layers     q-LoRA MQA with a 512-wide K=V head, per-head query RMS, a sliding window and every
  *                  compressed latent (ratio 128, with APE); one YaRN table at compress_rope_theta; a sigmoid
@@ -42,6 +42,7 @@
 #include "sparse_attn.h"
 #include "omp_tune.h"
 #include "hyper_connections.h"
+#include "moe_expert_store.h"   /* the routed experts' cache, reads, replicas and RAM guard */
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -456,30 +457,11 @@ static void situ_into(const Cfg *c, float *gate, const float *up, int64_t count)
 
 /* --------------------------------------------------------- expert cache ---- */
 
+/* One routed expert is six tensors: three matrices in the checkpoint's MXFP4 packing and their UE8M0 group scales,
+ * which matmul_mxfp4 reads as they are. e55_locate names them in this order, their place in a slot (MesSlot.part);
+ * the cache, its reads and the replicas they are split over are moe_expert_store.h's (Model.es). */
 #define E55_EXPERT_TENSORS 6
-
-/* One routed expert in a cache slot, in the checkpoint's MXFP4 packing and UE8M0 group scales, which
- * matmul_mxfp4 reads as they are. base[] are the windows the six pointers are carved from: an O_DIRECT read
- * lands at the tensor's offset within its first block, so a payload begins some way into its window. */
-typedef struct {
-    int eid;
-    uint8_t *w1, *w3, *w2, *s1, *s3, *s2;
-    uint8_t *base[E55_EXPERT_TENSORS];
-    uint64_t used;
-} Slot;
-
-static uint8_t **slot_part(Slot *s, int part) {
-    switch (part) {
-    case 0: return &s->w1;
-    case 1: return &s->s1;
-    case 2: return &s->w3;
-    case 3: return &s->s3;
-    case 4: return &s->w2;
-    default: return &s->s2;
-    }
-}
-
-typedef struct { Slot *slot; int n, cap; } LCache;
+enum { EW1, ES1, EW3, ES3, EW2, ES2 };
 
 /* ------------------------------------------------------------- the model -- */
 
@@ -517,10 +499,8 @@ typedef struct {
     Layer *L;
     WM embed, head;
     WF norm, hc_head_fn, hc_head_base, hc_head_scale, mm_ranges, mm_ts;
-    LCache *cache;
-    int ecap;
-    uint64_t clock, hits, miss, expert_bytes;
-    double t_disk, t_expert, t_attn;
+    MesStore es;                /* the routed experts: caches and reads */
+    double t_expert, t_attn;
     float *rope_hca, *rope_mla;
     int pos;
 } Model;
@@ -536,135 +516,52 @@ static int64_t expert_part_bytes(const Cfg *c, int part) {
     }
 }
 
-typedef struct { const st_tensor *t; Slot *slot; int part; } ExpertRead;
-
-/* How many expert tensors are in flight at once (E55_READ_DEPTH, default 8): one blocking pread at a time
- * leaves most of an NVMe drive idle. */
-static int expert_read_depth(void) {
-    static int depth = -1;
-    if (depth < 0) {
-        const char *env = getenv("E55_READ_DEPTH");
-        depth = env ? atoi(env) : 8;
-        if (depth < 1) depth = 1;
-    }
-    return depth;
-}
-
-/* O_DIRECT for the expert reads (E55_DIRECT=0: buffered): an expert is read once and dropped from the page
- * cache after, so a buffered read pays for its bytes twice. */
-static int expert_direct(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("E55_DIRECT") ? atoi(getenv("E55_DIRECT")) : 1;
-    return on != 0;
-}
-
-static int expert_read_list(Model *m, int layer, int eid, Slot *s, ExpertRead *out) {
+/* MesStore.locate: the six tensors of one expert, each with the part of the slot it lands in. A part's window is
+ * sized from the config (moe_intermediate_size x moe_latent_size in MXFP4): a tensor that declares other bytes is
+ * refused. must = 0: 0 when one is missing. */
+static int e55_locate(void *ctx, int layer, int eid, MesRead *out, int must) {
     static const char *const mat[3] = {"w1", "w3", "w2"};
     static const char *const leaf[2] = {"weight", "weight_scale_inv"};
+    Model *m = ctx;
     char name[192];
-    int n = 0;
-    for (int i = 0; i < 3; i++)
-        for (int f = 0; f < 2; f++) {
+    int n = 0, ok = 1;
+    for (int i = 0; ok && i < 3; i++)
+        for (int f = 0; ok && f < 2; f++) {
             snprintf(name, sizeof(name), "model.layers.%d.block_sparse_moe.experts.%d.%s.%s", layer, eid, mat[i],
                      leaf[f]);
             const st_tensor *t = st_find(&m->S, name);
-            if (!t) st_die_missing(&m->S, name);
-            const int part = 2 * i + f;
-            /* the slot's window is sized from the config: a tensor that declares other bytes is refused */
-            if (t->nbytes != expert_part_bytes(&m->c, part)) {
-                fprintf(stderr, "%s: %lld bytes, the slot holds %lld (moe_intermediate_size x moe_latent_size "
-                                "in MXFP4) -- refusing\n", name, (long long)t->nbytes,
-                        (long long)expert_part_bytes(&m->c, part));
-                exit(1);
+            if (!t && must) st_die_missing(&m->S, name);
+            ok = t != NULL;
+            if (ok) {
+                out[n] = (MesRead){.t = t, .part = 2 * i + f, .cap = expert_part_bytes(&m->c, 2 * i + f), .exact = 1,
+                                   .tag = -1};
+                n++;
             }
-            out[n].t = t; out[n].slot = s; out[n].part = part;
-            n++;
         }
-    return n;
+    return ok ? n : 0;
 }
 
-/* Read n reserved experts together; the slots name their experts only once every read has landed. */
-static void expert_fetch(Model *m, int layer, Slot *const *slot, const int *eid, int n) {
-    if (n <= 0) return;
-    ExpertRead *list = xmalloc((size_t)n * E55_EXPERT_TENSORS * sizeof(ExpertRead), "expert read list");
-    int total = 0;
-    for (int i = 0; i < n; i++) total += expert_read_list(m, layer, eid[i], slot[i], list + total);
-    double started = now_s();
-    int threads = expert_read_depth() < total ? expert_read_depth() : total;
-    uint64_t bytes = 0;
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(threads) reduction(+:bytes)
-    for (int i = 0; i < total; i++) {
-        const ExpertRead *r = &list[i];
-        int64_t pad = r->t->off % ST_DIRECT_ALIGN;
-        st_read_range_rep(&m->S, r->t->fd, 0, r->t->off, r->t->nbytes, r->slot->base[r->part] + pad,
-                          r->t->nbytes, 1, expert_direct(), "pread expert");
-        bytes += (uint64_t)r->t->nbytes;
-    }
-    for (int i = 0; i < total; i++)
-        *slot_part(list[i].slot, list[i].part) = list[i].slot->base[list[i].part] + list[i].t->off % ST_DIRECT_ALIGN;
-    for (int i = 0; i < n; i++) slot[i]->eid = eid[i];
-    m->expert_bytes += bytes;
-    m->t_disk += now_s() - started;
-    free(list);
+/* The store for this checkpoint (E55_* settings): every layer's cache, the replicas (COLI_MODEL_MIRROR, before the
+ * first expert read, so nothing is pulled from the primary by the time they exist), the readers, which route by
+ * the replicas' split, and the heat. */
+static void e55_store_open(Model *m, const char *snap) {
+    MesStore *st = &m->es;
+    st->env = "E55"; st->tag = "[ernie55]"; st->S = &m->S; st->ctx = m;
+    st->n_layers = st->n_main = m->c.n_layers;
+    st->n_experts = m->c.n_routed; st->topk = m->c.n_activated;
+    for (int part = 0; part < E55_EXPERT_TENSORS; part++) st->part_bytes[part] = expert_part_bytes(&m->c, part);
+    st->locate = e55_locate;
+    mes_init(st);
+    mes_mirror_setup(st, snap);
+    mes_readers_start(st);
+    mes_heat_alloc(st);
 }
 
-/* The least recently used slot this step has not touched (used <= step0). */
-static Slot *take_slot(Model *m, LCache *cache, uint64_t step0) {
-    Slot *s = NULL;
-    if (cache->n < cache->cap) s = &cache->slot[cache->n++];
-    else {
-        for (int i = 0; i < cache->n; i++) {
-            Slot *c = &cache->slot[i];
-            if (c->used <= step0 && (!s || c->used < s->used)) s = c;
-        }
-        if (!s) { fprintf(stderr, "[ernie55] expert cache: no slot left for a step\n"); exit(1); }
-    }
-    s->used = ++m->clock;
-    s->eid = -1;
-    return s;
-}
-
-/* Slots for k distinct experts (k <= the cache's cap): hits first, so a miss reserved earlier cannot evict an
- * expert a later one of this step finds, then the misses read in one batch. */
-static void expert_slots(Model *m, LCache *cache, int layer, const int *eids, int k, Slot **out) {
-    Slot *miss_slot[MOE_TOPK_MAX];
-    int miss_eid[MOE_TOPK_MAX], misses = 0;
-    uint64_t step0 = m->clock;
-    for (int j = 0; j < k; j++) {
-        out[j] = NULL;
-        for (int i = 0; i < cache->n && !out[j]; i++)
-            if (cache->slot[i].eid == eids[j]) out[j] = &cache->slot[i];
-        if (out[j]) { out[j]->used = ++m->clock; m->hits++; }
-    }
-    for (int j = 0; j < k; j++) {
-        if (out[j]) continue;
-        m->miss++;
-        out[j] = take_slot(m, cache, step0);
-        miss_slot[misses] = out[j];
-        miss_eid[misses++] = eids[j];
-    }
-    expert_fetch(m, layer, miss_slot, miss_eid, misses);
-}
-
-static void *expert_window(size_t bytes) {
-    void *window = NULL;
-    if (posix_memalign(&window, ST_DIRECT_ALIGN, bytes) != 0) {
-        fprintf(stderr, "OOM allocating an expert window (%zu bytes)\n", bytes); exit(1); }
-    return window;
-}
-
-static void cache_init(Model *m, LCache *cache, int ecap) {
-    cache->cap = ecap; cache->n = 0;
-    cache->slot = xcalloc((size_t)ecap, sizeof(Slot), "expert slots");
-    for (int k = 0; k < ecap; k++) {
-        Slot *s = &cache->slot[k];
-        s->eid = -1;
-        /* ST_DIRECT_ALIGN of slack past the payload: st_read_range_rep reads from the enclosing block boundary */
-        for (int part = 0; part < E55_EXPERT_TENSORS; part++) {
-            s->base[part] = expert_window((size_t)expert_part_bytes(&m->c, part) + 2 * ST_DIRECT_ALIGN);
-            *slot_part(s, part) = s->base[part];
-        }
-    }
+/* The host RAM a forward of n rows takes beside the weights and the cache: its own buffers a row (the streams and
+ * their copy, a sublayer's input and output, the hc mixes); the sublayers' scratch is not counted. */
+static double e55_forward_bytes(const Cfg *c, int n) {
+    const size_t hc = (size_t)c->hc_mult, row = 2 * hc * (size_t)c->dim + 2 * (size_t)c->dim + hc + hc * hc;
+    return (double)n * (double)(row * sizeof(float));
 }
 
 /* ------------------------------------------------------------- loading ----- */
@@ -721,6 +618,7 @@ static void model_load(Model *m, const char *snap, int ecap) {
     cfg_load(c, snap);
     const char *extra_dirs = getenv("COLI_MODEL_DIRS");
     st_init_multi(&m->S, snap, (extra_dirs && *extra_dirs) ? extra_dirs : NULL);
+    e55_store_open(m, snap);
     {   /* the DSpark head is not ported: its tensors are left on disk */
         int mtp = 0;
         for (int i = 0; i < m->S.n; i++) mtp += !strncmp(m->S.t[i].name, "model.mtp.", 10);
@@ -844,9 +742,11 @@ static void model_load(Model *m, const char *snap, int ecap) {
     #undef NAME0
     #undef NAME
 
-    m->ecap = ecap;
-    m->cache = xcalloc((size_t)c->n_layers, sizeof(LCache), "expert caches");
-    for (int i = c->first_dense; i < c->n_layers; i++) cache_init(m, &m->cache[i], ecap);
+    /* E55_CAP_DECODE: the slots past ecap are decode's (mes_cap_grow, at the first decode step) */
+    for (int i = c->first_dense; i < c->n_layers; i++) {
+        mes_cache_init(&m->es, i, mes_cap_top(&m->es, ecap), m->es.part_bytes);
+        m->es.cache[i].cap = m->es.cache[i].base = ecap;
+    }
     m->rope_hca = rope_table(c->rope_dim, c->max_positions, c->compress_rope_theta, c->hca_yarn, c->rope_factor,
                              c->original_seq_len, c->beta_fast, c->beta_slow);
     m->rope_mla = rope_table(c->mla_rope, c->max_positions, c->rope_theta, 0, 1.0f, 0, 0, 0);
@@ -1363,16 +1263,16 @@ static void moe_route(const Cfg *c, const Layer *l, const float *l0, const float
 }
 
 /* One routed expert over `rows` latent rows: situ(w1 z, w3 z) through w2, all in the latent space. */
-static void expert_rows(Model *m, const Slot *s, const float *z, int rows, float *down) {
+static void expert_rows(Model *m, const MesSlot *s, const float *z, int rows, float *down) {
     const Cfg *c = &m->c;
     const int inter = c->moe_inter, lat = c->moe_latent;
     float *g = xmalloc((size_t)rows * inter * sizeof(float), "expert gate");
     float *u = xmalloc((size_t)rows * inter * sizeof(float), "expert up");
     double started = now_s();
-    matmul_mxfp4(g, z, s->w1, s->s1, rows, lat, inter);
-    matmul_mxfp4(u, z, s->w3, s->s3, rows, lat, inter);
+    matmul_mxfp4(g, z, s->part[EW1], s->part[ES1], rows, lat, inter);
+    matmul_mxfp4(u, z, s->part[EW3], s->part[ES3], rows, lat, inter);
     situ_into(c, g, u, (int64_t)rows * inter);
-    matmul_mxfp4(down, g, s->w2, s->s2, rows, inter, lat);
+    matmul_mxfp4(down, g, s->part[EW2], s->part[ES2], rows, inter, lat);
     m->t_expert += now_s() - started;
     free(u); free(g);
 }
@@ -1386,7 +1286,6 @@ static void expert_rows(Model *m, const Slot *s, const float *z, int rows, float
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
     const Cfg *c = &m->c;
     Layer *l = &m->L[layer];
-    LCache *cache = &m->cache[layer];
     const int dim = c->dim, E = c->n_routed, K = c->n_activated, lat = c->moe_latent;
     for (int r0 = 0; r0 < n; r0 += MOE_ROW_CHUNK) {
         const int rows = n - r0 < MOE_ROW_CHUNK ? n - r0 : MOE_ROW_CHUNK, draws = rows * K;
@@ -1428,12 +1327,21 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
         for (int u = 0; u < n_uniq; u++) if (count[u] > most) most = count[u];
         float *gathered = xmalloc((size_t)most * lat * sizeof(float), "expert inputs");
         float *down = xmalloc((size_t)most * lat * sizeof(float), "expert outputs");
-        const int step = cache->cap < MOE_EXPERT_BATCH ? cache->cap : MOE_EXPERT_BATCH;
+        /* at most the cache's slots a batch, so it never evicts itself; the resident first, then the misses as
+         * they land: only the wait moves, each draw's contribution is the same */
+        const int step = m->es.cache[layer].cap < MOE_EXPERT_BATCH ? m->es.cache[layer].cap : MOE_EXPERT_BATCH;
+        const int async = mes_async(&m->es);
         for (int u0 = 0; u0 < n_uniq; u0 += step) {
             const int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
-            Slot *slot[MOE_EXPERT_BATCH];
-            expert_slots(m, cache, layer, uniq + u0, ne, slot);
-            for (int u = 0; u < ne; u++) {
+            MesSlot *slot[MOE_EXPERT_BATCH];
+            int pend[MOE_EXPERT_BATCH], state[MOE_EXPERT_BATCH], order[MOE_EXPERT_BATCH], no = 0;
+            mes_slots(&m->es, layer, uniq + u0, ne, slot, async ? pend : NULL, state);
+            for (int want = 0; want < 3; want += 2)
+                for (int u = 0; u < ne; u++)
+                    if ((async ? state[u] : 0) == want) order[no++] = u;
+            for (int j = 0; j < ne; j++) {
+                const int u = order[j];
+                if (async && state[u] == 2) mes_wait(&m->es, pend, u);
                 int at = 0;
                 for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
                     memcpy(gathered + (size_t)at * lat, z + (size_t)(d / K) * lat, (size_t)lat * sizeof(float));
@@ -1445,7 +1353,7 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
                     for (int i = 0; i < lat; i++) dst[i] = w * src[i];
                 }
                 /* the draws after an expert's first found it resident */
-                m->hits += (uint64_t)(count[u0 + u] - 1);
+                m->es.hits += (uint64_t)(count[u0 + u] - 1);
             }
         }
         /* each position's draws summed in rank order, then latent_norm */
@@ -1501,6 +1409,10 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     const int dim = c->dim, hc = c->hc_mult, start_pos = m->pos;
     if (start_pos + n > c->max_positions) {
         fprintf(stderr, "CONTEXT_EXCEEDED %d %d\n", start_pos + n, c->max_positions); exit(1); }
+    /* E55_CAP_DECODE, E55_RAM_FREE_GB: a prompt's forward takes its host RAM from the expert cache's slots, a decode
+     * step gives them back when other programs need the RAM, and the first step after either grows them again */
+    if (n > 1) mes_cap_give(&m->es, e55_forward_bytes(c, n), n);
+    else mes_decode_step(&m->es);
     float *h = xmalloc((size_t)n * hc * dim * sizeof(float), "residual streams");
     float *residual = xmalloc((size_t)n * hc * dim * sizeof(float), "residual copy");
     float *branch_in = xmalloc((size_t)n * dim * sizeof(float), "sublayer input");
@@ -1653,8 +1565,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Matching tokens: %d/%d\n", matched, n_expected);
     fprintf(stderr, "[ernie55] prefill %d tokens in %.2fs | decode %d in %.2fs | experts: %llu hits, %llu misses, "
                     "%.1f MB read | disk %.2fs, expert matmul %.2fs, attention %.2fs\n", n_prompt, prefill,
-            n_expected, decode, (unsigned long long)m.hits, (unsigned long long)m.miss, m.expert_bytes / 1e6,
-            m.t_disk, m.t_expert, m.t_attn);
+            n_expected, decode, (unsigned long long)m.es.hits, (unsigned long long)m.es.miss, m.es.expert_bytes / 1e6,
+            m.es.t_disk, m.t_expert, m.t_attn);
+    mes_mirror_report(&m.es, NULL, NULL);
     free(logits); free(prompt); free(expected); json_free(root); free(arena); free(text);
     return matched == n_expected ? 0 : 1;
 }
