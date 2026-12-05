@@ -1561,6 +1561,26 @@ static void test_mhc(int H, int D, int iters) {
     free(hp); free(col); free(out); free(mean); free(ga); free(ua); free(rr); free(yy);
 }
 
+/* An mHC site's mix on chain_mixk (a prompt's rows; vkc_matmul's mixk path): against the CPU's sums, and
+ * a row's bits the same in a step of 37 rows and of 9 (its input slices never depend on the rows beside it) */
+static void test_mixk(int I, int O) {
+    test_matmul(10, 37, I, O, 4, 3);
+    test_matmul(10, 9, I + 4, O, 0, 0);
+    float *x = fvec((size_t)37 * I, 1.f), *w = fvec((size_t)O * I, 0.05f);
+    ColiVkTensor *t = NULL;
+    if (!coli_vk_tensor_ensure(&t, w, NULL, 10, I, O, 0)) { CHECK(0, "mixk: upload"); free(x); free(w); return; }
+    VkcBuf *xb = up(x, (size_t)37 * I), *ya = vkc_buf((size_t)37 * O * 4, VKC_DOWN);
+    VkcBuf *yb = vkc_buf((size_t)9 * O * 4, VKC_DOWN);
+    VkcStats s0, s1;
+    vkc_stats(&s0);
+    int ok = vkc_begin() && vkc_matmul(t, xb, 0, ya, 0, 37) && vkc_matmul(t, xb, 0, yb, 0, 9) && vkc_submit(1);
+    vkc_stats(&s1);
+    CHECK(ok && s1.mixk - s0.mixk == 2 && !memcmp(vkc_ptr(ya), vkc_ptr(yb), (size_t)9 * O * 4),
+          "mixk I %d O %d: 9 rows' bits = 37 rows': ok %d, %llu on chain_mixk", I, O, ok, s1.mixk - s0.mixk);
+    vkc_free(xb); vkc_free(ya); vkc_free(yb); coli_vk_tensor_free(t);
+    free(x); free(w);
+}
+
 /* COLI_VK_MHC_DEC: chain_mhcd.comp's split, collapse with its norm and write back with a summed
  * branch, each bit for bit the ops it stands for (chain_mhc.comp's, chain_norm.comp's and
  * chain_ew.comp's add), on rows inside wider ones at offsets; and COLI_VK_MHC_DEC unset records
@@ -2682,6 +2702,35 @@ static void test_ds_score_spread(int S, int pos_base, int ratio, int IH, int ID,
     vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(mb);
     free(q); free(k); free(w); free(fill); free(mask); free(got[0]); free(got[1]); free(got[2]);
 }
+/* chain_dsscore.comp (vkc_dsv4_score_tiled) against mode 10's scores: the same -inf columns, the scored ones within
+ * the summation order's rounding; rows past a workgroup's heads, keys past a tile, inputs off its steps */
+static void test_ds_score_tiled(int S, int pos_base, int ratio, int IH, int ID, int width) {
+    int krow = ID + 3, qrow = IH * ID + 1, wrow = IH + 2, scrow = width + 5;
+    size_t nq = (size_t)S * qrow + 1, nk = (size_t)width * krow + 3, nw = (size_t)S * wrow + 2, ns = (size_t)S * scrow;
+    float *q = fvec(nq, 1.f), *k = fvec(nk, 1.f), *w = fvec(nw, 1.f), *fill = malloc(ns * 4);
+    for (size_t i = 0; i < ns; i++) fill[i] = 7.f;
+    VkcBuf *qb = up(q, nq), *kb = up(k, nk), *wb = up(w, nw), *ra = up(fill, ns), *rb = up(fill, ns);
+    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, 0, scrow, 0.125f, 0, 0, 0, 0};
+    VkcStats s0, s1;
+    vkc_stats(&s0);
+    int ok = vkc_begin() && vkc_dsv4_score(qb, wb, kb, NULL, ra, &sp) && vkc_dsv4_score_tiled(qb, wb, kb, rb, &sp) &&
+             vkc_submit(1);
+    vkc_stats(&s1);
+    float *a = down(ra, 0, ns), *b = down(rb, 0, ns);
+    double e = 0, mx = 0;
+    int inf_same = 1, scored = 0;
+    for (size_t i = 0; i < ns; i++) {
+        if (isinf(a[i]) || isinf(b[i]) || a[i] == 7.f || b[i] == 7.f) { inf_same &= a[i] == b[i]; continue; }
+        scored++;
+        if (fabs(a[i] - b[i]) > e) e = fabs(a[i] - b[i]);
+        if (fabs(a[i]) > mx) mx = fabs(a[i]);
+    }
+    CHECK(ok && s1.ds_score_tiled > s0.ds_score_tiled && inf_same && scored > 0 && e <= 1e-5 * (mx > 1 ? mx : 1),
+          "dsv4 score tiled S %d pos %d ratio %d IH %d ID %d width %d: ok %d, -inf and untouched the same %d, "
+          "%d scored, max |diff| %.2e of %.2e", S, pos_base, ratio, IH, ID, width, ok, inf_same, scored, e, mx);
+    vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(ra); vkc_free(rb);
+    free(q); free(k); free(w); free(fill); free(a); free(b);
+}
 /* deepseek_v41.c's engram_run gate, in place on the streams */
 static void test_ds_engram(int S, int H, int D) {
     int kvrow = (H + 1) * D + 2, xrow = H * D + 3;
@@ -3575,6 +3624,50 @@ static void bench_gemv(void) {
         for (int j = 0; j < nm; j++) coli_vk_tensor_free(t[j]);
         vkc_free(xb); vkc_free(yb); free(t); free(w); free(sc); free(x);
     }
+}
+/* COLI_VK_CHAIN_BENCH=gemm: a prompt chunk's tiled GEMMs back to back in one frame, ERNIE 5.5 Flash's fp8 trunk
+ * shapes (e4m3, a scale per 128 inputs) at COLI_VK_BENCH_S rows (256 unless set), in TFLOPS. COLI_VK_BENCH_SHAPE
+ * "O I" and COLI_VK_BENCH_FMTS as bench_gemv's; COLI_VK_GEMM_TILE picks the tile (backend_vulkan.c). */
+static void bench_gemm(void) {
+    int shapes[8][2] = {{8192, 4096}, {2048, 4096}, {4096, 2048}, {1024, 32768}, {16384, 4096}, {4096, 1024},
+                        {4096, 512}, {1024, 8192}}, nsh = 8;
+    const char *she = getenv("COLI_VK_BENCH_SHAPE"), *fe = getenv("COLI_VK_BENCH_FMTS");
+    const char *se = getenv("COLI_VK_BENCH_S");
+    int o = 0, i = 0;
+    if (she && *she && sscanf(she, "%d %d", &o, &i) == 2 && o > 0 && i > 0) {
+        shapes[0][0] = i;
+        shapes[0][1] = o;
+        nsh = 1;
+    }
+    const int fmt = fe && *fe ? atoi(fe) : 12, S = se && *se ? atoi(se) : 256;
+    double tot_f = 0, tot_t = 0;
+    for (int k = 0; k < nsh && S > 0; k++) {
+        const int I = shapes[k][0], O = shapes[k][1], gs = fmt == 12 ? 128 : fmt == 4 ? 64 : 0, nm = 8;
+        const size_t rb = fmt == 12 || fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4
+                        : (size_t)I * 2;
+        ColiVkTensor **t = calloc(nm, sizeof *t);
+        uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 32 + 1) * sizeof(float));
+        for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
+        if (fmt == 12) for (size_t i = 0; i < rb * O; i++) if ((w[i] & 0x7f) == 0x7f) w[i] ^= 1;
+        for (size_t i = 0; i < (size_t)O * (I / 32 + 1); i++) sc[i] = 0.01f;
+        for (int j = 0; j < nm; j++) coli_vk_tensor_ensure(&t[j], w, sc, fmt, I, O, gs);
+        float *x = fvec((size_t)I * S, 1.f);
+        VkcBuf *xb = up(x, (size_t)I * S), *yb = vkc_buf((size_t)O * 4 * S, VKC_DEV);
+        double best = 1e9;
+        for (int r = 0; r < 4; r++) {
+            vkc_begin();
+            for (int j = 0; j < nm; j++) vkc_matmul(t[j], xb, 0, yb, 0, S);
+            double t0 = bnow(); vkc_submit(1); double dt = bnow() - t0;
+            if (dt < best) best = dt;
+        }
+        const double fl = 2.0 * S * I * (double)O * nm;
+        tot_f += fl; tot_t += best;
+        printf("bench gemm fmt %2d [%5d x %5d] S %d: %.3f ms a matrix, %.2f TFLOPS\n", fmt, O, I, S, best * 1e3 / nm,
+               fl / best / 1e12);
+        for (int j = 0; j < nm; j++) coli_vk_tensor_free(t[j]);
+        vkc_free(xb); vkc_free(yb); free(t); free(w); free(sc); free(x);
+    }
+    printf("bench gemm: %.2f TFLOPS over the shapes\n", tot_t > 0 ? tot_f / tot_t / 1e12 : 0.0);
 }
 
 /* A speculative verify's rows (vkc_gemm_rows 0: the decode GEMV, never the tiled GEMM): each
@@ -4993,6 +5086,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "adec")) bench_adec();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "disp")) bench_disp();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsdec")) bench_dsdec();
+        else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "gemm")) bench_gemm();
         else bench_gemv();
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
@@ -5269,6 +5363,7 @@ int main(int argc, char **argv) {
         test_kda(2, 16, 4, 0.002f);
         printf("kda done\n");
         test_mhc(2, 64, 3); test_mhc(4, 96, 20); test_mhc(3, 40, 1);
+        test_mixk(16384, 24); test_mixk(28672, 24); test_mixk(10000, 32); test_mixk(4096, 3);
         /* chain_mhcd.comp (COLI_VK_MHC_DEC): V4.1 Flash's site, the tiny model's, streams and
          * widths off the fast paths, a row past a thread's registers */
         test_mhc_dec(1, 4, 5120, 20, 64); test_mhc_dec(3, 4, 64, 20, 27); test_mhc_dec(2, 4, 300, 7, 2);
@@ -5463,6 +5558,11 @@ int main(int argc, char **argv) {
                 test_ds_score_spread(5, 1800, 4, sh[c][0], sh[c][1], 1001, m);
                 test_ds_score_spread(70, 470, 1, sh[c][0], sh[c][1], 517, m);
             }
+        /* S pos ratio IH ID width: ERNIE 5.5's 64 heads of 128 (a chunk's rows past and inside a key tile), the
+         * window's offset (a negative base), a ratio, heads and inputs off the tile's steps */
+        test_ds_score_tiled(37, 300, 1, 64, 128, 330); test_ds_score_tiled(256, -128, 1, 64, 128, 200);
+        test_ds_score_tiled(9, 1800, 4, 32, 40, 455); test_ds_score_tiled(70, 63, 1, 8, 24, 140);
+        test_ds_score_tiled(3, 5, 1, 128, 16, 70);
         rng = seed;
         printf("dsv4 done\n");
         int in;

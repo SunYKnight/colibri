@@ -749,6 +749,10 @@ VK_SPV   += shaders/chain_gemv2.spv
 # it (optional at run time)
 VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsattn.spv shaders/chain_hgemm.spv shaders/chain_dsattd.spv shaders/chain_dsattd_v.spv
 VK_SPV   += shaders/chain_mqattn.spv shaders/chain_mqattn_mla.spv
+# a few long f32 rows (an mHC site's mix) with the inputs split too (vk_chain.c: vkc_matmul)
+VK_SPV   += shaders/chain_mixk.spv
+# the indexer's scores of a prompt chunk as a tiled GEMM (vk_chain.h: vkc_dsv4_score_tiled)
+VK_SPV   += shaders/chain_dsscore.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
 # the router's pick on the device, every MoE engine's kind (vk_chain.h: vkc_route)

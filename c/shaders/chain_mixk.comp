@@ -1,0 +1,70 @@
+#version 450
+// y[s][o] = x[s][:] . W[o][:] for a matrix of few long f32 rows (vk_chain.c, vkc_matmul's
+// mixk path): an mHC site's mix, 24 rows of 16384 (ERNIE 5.5) or 28672 (DeepSeek V4.1).
+// The tiled GEMM's tiles hold 64 outputs and 64 rows, so a prompt chunk of 256 rows made
+// four workgroups of 16384 steps each: 1.7 ms a call on a Radeon RX 6900 XT, a tenth of
+// a prompt's device time. Here the inputs are split as well. Two modes:
+// mode 0: workgroup (b, k) takes rows 4b..4b+3 and inputs [k*KC, (k+1)*KC), each lane a
+//   float4 of x and of every W row per 256 float4s; the lanes' sums go through
+//   subgroupAdd and then the subgroups in order, into part[(k*S + s)*O + o].
+// mode 1: y[y_off + s*O + o] = the KS slices' sums added in slice order.
+// KC is fixed by the caller, so a row's bits never depend on the rows beside it.
+// Offsets, I and w_row (a W row's floats) are multiples of 4; O <= 32.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XB { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer WB { vec4 w4[]; };
+layout(std430, binding = 2) buffer PB { float part[]; };
+layout(std430, binding = 3) writeonly buffer YB { float y[]; };
+
+layout(push_constant) uniform PC { int mode, S, I, O, KC, KS, x_off, y_off, w_row; } p;
+
+const int RB = 4;   // rows a workgroup
+const int OG = 8;   // outputs a pass
+shared float red[64 * RB * OG];   // a subgroup's sums: subgroups of 4 lanes or more
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    if (p.mode == 1) {
+        const int i = int(gl_WorkGroupID.x) * 256 + lane;
+        if (i >= p.S * p.O) return;
+        float sum = 0.0;
+        for (int k = 0; k < p.KS; k++) sum += part[k * p.S * p.O + i];
+        y[p.y_off + i] = sum;
+        return;
+    }
+    const int s0 = int(gl_WorkGroupID.x) * RB, ks = int(gl_WorkGroupID.y);
+    const int k0 = ks * p.KC / 4, k1 = min(p.I, (ks + 1) * p.KC) / 4;
+    const int sg = int(gl_SubgroupID), nsg = int(gl_NumSubgroups);
+    for (int og = 0; og < p.O; og += OG) {
+        float acc[RB][OG];
+        [[unroll]] for (int r = 0; r < RB; r++) [[unroll]] for (int j = 0; j < OG; j++) acc[r][j] = 0.0;
+        for (int k = k0 + lane; k < k1; k += 256) {
+            vec4 xv[RB];
+            [[unroll]] for (int r = 0; r < RB; r++)
+                xv[r] = s0 + r < p.S ? x4[(p.x_off + (s0 + r) * p.I) / 4 + k] : vec4(0.0);
+            [[unroll]] for (int j = 0; j < OG; j++) {
+                if (og + j < p.O) {
+                    const vec4 wv = w4[((og + j) * p.w_row) / 4 + k];
+                    [[unroll]] for (int r = 0; r < RB; r++) acc[r][j] += dot(xv[r], wv);
+                }
+            }
+        }
+        [[unroll]] for (int r = 0; r < RB; r++)
+            [[unroll]] for (int j = 0; j < OG; j++) {
+                const float v = subgroupAdd(acc[r][j]);
+                if (subgroupElect()) red[sg * RB * OG + r * OG + j] = v;
+            }
+        barrier();
+        if (lane < RB * OG) {
+            const int r = lane / OG, j = lane % OG;
+            float sum = 0.0;
+            for (int g = 0; g < nsg; g++) sum += red[g * RB * OG + lane];
+            if (s0 + r < p.S && og + j < p.O) part[(ks * p.S + s0 + r) * p.O + og + j] = sum;
+        }
+        barrier();
+    }
+}

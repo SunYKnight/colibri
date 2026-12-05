@@ -231,7 +231,7 @@ static struct {
     int raw, raw_bad;
     size_t raw_slot, raw_align, raw_wb[2], raw_ns[2];
     VktRawStats rs, rs_rep;
-    unsigned long long raw_noplan, raw_misfit, raw_failed;
+    unsigned long long raw_noplan, raw_misfit, raw_failed, raw_held;
 } T;
 
 /* "2.31 GiB", "35.0 MiB", "9.5 KiB": the budget lines read on a 24 GB card and a tiny fixture alike */
@@ -1359,16 +1359,24 @@ static int raw_plan_fits(const VktRawPlan *p) {
              p->scales[k] + T.raw_ns[k == 2] <= T.raw_slot;
     return ok;
 }
-/* An expert from RAM into raw slot `slot`, its six tensors a block boundary each; *p says where. */
-static uint8_t raw_put_ram(int slot, const VktExpertSrc *src, VktRawPlan *p) {
-    const uint8_t *codes[3] = {src->g, src->u, src->d}, *sc[3] = {src->gs, src->us, src->ds};
+/* An expert from RAM into raw slot `slot`, its six tensors a block boundary each; *p says where. par: the copies
+ * in pieces over the threads (one expert at a time: a thread's writes through the mapping do not fill the bus). */
+static uint8_t raw_put_ram(int slot, const VktExpertSrc *src, VktRawPlan *p, int par) {
+    const uint8_t *from[6] = {src->g, src->gs, src->u, src->us, src->d, src->ds};
     uint8_t *to = coli_vk_raw_map() + (size_t)slot * T.raw_slot;
-    size_t at = 0;
+    size_t at = 0, off[6], len[6];
     int ok = src->g && src->u && src->d && src->gs && src->us && src->ds;
     p->nread = 0;
-    for (int k = 0; ok && k < 3; k++) {
-        p->rows[k] = at; memcpy(to + at, codes[k], T.raw_wb[k == 2]); at += raw_up(T.raw_wb[k == 2]);
-        p->scales[k] = at; memcpy(to + at, sc[k], T.raw_ns[k == 2]); at += raw_up(T.raw_ns[k == 2]);
+    for (int k = 0; k < 3; k++) {
+        p->rows[k] = off[2 * k] = at; len[2 * k] = T.raw_wb[k == 2]; at += raw_up(T.raw_wb[k == 2]);
+        p->scales[k] = off[2 * k + 1] = at; len[2 * k + 1] = T.raw_ns[k == 2]; at += raw_up(T.raw_ns[k == 2]);
+    }
+    const size_t piece = (size_t)1 << 18;
+    #pragma omp parallel for schedule(dynamic, 1) if (ok && par)
+    for (int q = 0; q < 6 * 64; q++) {   /* part q / 64, its pieces from q % 64 on, every 64th */
+        const int k = q / 64;
+        for (size_t a = (size_t)(q % 64) * piece; ok && a < len[k]; a += 64 * piece)
+            memcpy(to + off[k] + a, from[k] + a, len[k] - a < piece ? len[k] - a : piece);
     }
     return (uint8_t)ok;
 }
@@ -1388,24 +1396,34 @@ static void raw_fill_ram(int layer, const int *eids, const int *slots, const int
         #pragma omp parallel for schedule(dynamic, 1) if (T.st_par && got > 1)
         for (int j = 0; j < got; j++) {
             const int i = idx[base + j];
-            ok[i] = raw_put_ram(slots[i], &srcs[j], &pl[i]);
+            ok[i] = raw_put_ram(slots[i], &srcs[j], &pl[i], T.st_par && got == 1);
         }
         for (int j = 0; j < got; j++) T.c.release(T.c.load_ctx, hs[j]);
         T.rs.fallbacks += (unsigned long long)got;
         base += got ? got : 1;   /* one that is not to be had stays with the CPU */
     }
 }
-/* st_fill_group with raw slots: the plans' reads to the drives' threads, the experts without one through RAM
- * meanwhile, then each slot told where its bytes are (the device expands the scales in its next batch). */
+/* COLI_VK_VRAMIO_RAM (1 unless 0): an expert the engine's RAM cache holds (VktConfig.in_ram) goes into its raw slot
+ * from RAM, through the arena's mapping, while the drives read the others: a 1.8k-token prompt read 59.7 GB of
+ * experts from two drives at 6.9 GB/s, the RAM cache's copies among them. */
+static int raw_ram_first(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_VRAMIO_RAM"); on = !(e && *e == '0'); }
+    return on;
+}
+/* st_fill_group with raw slots: the plans' reads to the drives' threads, the experts without one (or held in RAM)
+ * through RAM meanwhile, then each slot told where its bytes are (the device expands the scales in its next batch). */
 static void st_fill_raw(int layer, const int *eids, const int *slots, int n, uint8_t *ok) {
     VktRawPlan pl[64];
     int err[64], ram[64], nram = 0, nq = 0, done = 0;
     rd_reset();                       /* the slots are a prompt's again: decode's reads land first */
     const double t0 = vkt_now_ms();
+    const int held = raw_ram_first() && T.c.in_ram;
     for (int i = 0; i < n; i++) {
         int direct = 0;
         err[i] = 0; ok[i] = 0;
-        if (!T.raw_bad) {
+        if (held && T.c.in_ram(T.c.ram_ctx, layer, eids[i])) T.raw_held++;
+        else if (!T.raw_bad) {
             if (!T.c.raw_plan(T.c.load_ctx, layer, eids[i], &pl[i])) T.raw_noplan++;
             else if (!raw_plan_fits(&pl[i])) T.raw_misfit++;
             else if (!vr_queue(&pl[i], (uint64_t)slots[i] * T.raw_slot, &err[i], NULL)) T.raw_failed++;
@@ -4332,12 +4350,12 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                                T.rs.fallbacks - T.rs_rep.fallbacks, T.rs.ms - T.rs_rep.ms};
         T.rs_rep = T.rs;
         fprintf(stderr, " | raw slots: this %s %llu experts, %.1f MB from the drives into VRAM in %.3f s (%.2f GB/s), "
-                "%llu through RAM; the run %llu experts, %.1f MB (%.2f GB/s), %llu through RAM (%llu without a plan, "
-                "%llu at an offset the device cannot bind, %llu after a failed read)",
+                "%llu through RAM; the run %llu experts, %.1f MB (%.2f GB/s), %llu through RAM (%llu held there, "
+                "%llu without a plan, %llu at an offset the device cannot bind, %llu after a failed read)",
                 scope, d.experts, (double)d.bytes / 1e6, d.ms / 1e3, d.ms > 0 ? (double)d.bytes / d.ms / 1e6 : 0.0,
                 d.fallbacks, T.rs.experts, (double)T.rs.bytes / 1e6,
-                T.rs.ms > 0 ? (double)T.rs.bytes / T.rs.ms / 1e6 : 0.0, T.rs.fallbacks, T.raw_noplan, T.raw_misfit,
-                T.raw_failed);
+                T.rs.ms > 0 ? (double)T.rs.bytes / T.rs.ms / 1e6 : 0.0, T.rs.fallbacks, T.raw_held, T.raw_noplan,
+                T.raw_misfit, T.raw_failed);
     }
     rd_report(scope);
     if (T.dmax[2]) {

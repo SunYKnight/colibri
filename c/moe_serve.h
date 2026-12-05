@@ -21,7 +21,8 @@
  *     request, the turn's own statistics and profile, and the KV_SLOTS pair (bind a slot, a step over several)
  *
  * Environment, <env> being the store's prefix (V41, E55): PREFIX_CACHE (1: the checkpoints), CKPT_MIN (512, the
- * smallest system prefix kept), CKPT_ROLL (1: the state at the last prompt's end), IDLE_REPLY (0), IDLE_REPLY_MAX
+ * smallest system prefix kept, and a turn-end state no shorter prompt replaces), CKPT_ROLL (1: the state at the
+ * last prompt's end), IDLE_REPLY (0), IDLE_REPLY_MAX
  * (4096 rows), PREFIX_LOG (logs the checkpoints), STATE_FILE (the checkpoints across a restart); the shared
  * COLI_PREFIX_LOG, COLI_PIN_SLOTS, SEED and KV_SLOTS (read by the engine, which passes MsEngine.slots).
  *
@@ -408,7 +409,10 @@ static int ms_prefix_log(void) {
     return on;
 }
 
-/* <env>_CKPT_ROLL (default 1): also keep the state at the end of the last prompt (g_ms.roll). */
+/* <env>_CKPT_ROLL (default 1): also keep the state at the end of the last prompt (g_ms.roll), whatever its length:
+ * a short conversation reads its whole transcript again each turn without it (a 94-token prompt at 18 tok/s is 5 s
+ * before the first token). <env>_CKPT_MIN guards only a held roll of that length or more, which a shorter prompt
+ * (a title, a side request) does not replace (ms_roll_takes). */
 static int ms_ckpt_roll(void) {
     static int on = -1;
     if (on < 0) on = ms_env("CKPT_ROLL") ? atoi(ms_env("CKPT_ROLL")) != 0 : 1;
@@ -445,6 +449,13 @@ static int ms_ckpt_min(void) {
         if (n < 64) n = 64;
     }
     return n;
+}
+
+/* Whether the prompt that just ran replaces the turn-end state: not a short request parked beside the
+ * conversation, nor a prompt shorter than <env>_CKPT_MIN in place of a roll at least that long. */
+static int ms_roll_takes(int n_prompt, int parked) {
+    return ms_ckpt_roll() && !parked &&
+           (n_prompt >= ms_ckpt_min() || !g_ms.roll.valid || g_ms.roll.len < ms_ckpt_min());
 }
 
 /* Allocates once so stores are memcpys; returns 0 when unaffordable, which disables the feature. */
@@ -765,9 +776,10 @@ static int ms_start(const MsEngine *e, Tok *tokenizer, ColiServeCommand *cmd, in
         g_ms.log_tok = tokenizer;
         kv_prefix_miss_log(e->kvp, ids, n_prompt, ms_decode_one);
     }
+    int parked = 0;
     if (!reuse) {
         /* a short request keeps the conversation (unpark): only the rows it reaches start over */
-        int parked = lone && !image->data && e->park ? e->park(e->ctx, n_prompt, cmd->max_tokens) : 0;
+        parked = lone && !image->data && e->park ? e->park(e->ctx, n_prompt, cmd->max_tokens) : 0;
         e->reset(e->ctx, parked ? parked : -1);
         if (n_prompt >= 1 && !image->data) {
             /* plan() also records this prompt, so it always runs; the hint covers a first turn. */
@@ -820,7 +832,7 @@ static int ms_start(const MsEngine *e, Tok *tokenizer, ColiServeCommand *cmd, in
         if (lone) g_coli_prompt_break = &brk;
         if (!imaged) {
             e->prefill(e->ctx, ids + reuse, n_prompt - reuse, logits);
-            if (!brk.control && ms_ckpt_roll() && n_prompt >= ms_ckpt_min()) {
+            if (!brk.control && ms_roll_takes(n_prompt, parked)) {
                 pw = ms_prof_in(e, MS_PROF_CKPT);
                 ms_ckpt_store(&g_ms.roll, ids, n_prompt);
                 ms_prof_out(e, pw);
@@ -880,7 +892,7 @@ static void ms_idle_prefill(const MsEngine *e, Tok *tokenizer, ColiServeCommand 
     MsCkpt *base = n <= e->max_positions ? ms_ckpt_longest(ids, n) : NULL;
     const char *skip = NULL;
     if (e->parked && e->parked(e->ctx)) skip = "a short request holds the state";
-    else if (n < ms_ckpt_min() || n > e->max_positions) skip = "outside what a checkpoint holds";
+    else if (n > e->max_positions) skip = "outside what a checkpoint holds";
     else if (g_ms.idle.valid && g_ms.idle.len == n && !memcmp(g_ms.idle.ids, ids, (size_t)n * sizeof(int)))
         skip = "already held";
     else if (!base) skip = "no checkpoint starts this text";

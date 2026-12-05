@@ -1,0 +1,82 @@
+#version 450
+// The indexer's scores of a prompt chunk as a tiled GEMM (vk_chain.c, vkc_dsv4_score_tiled): chain_dsv4.comp's
+// mode 10 takes a key's dot products one thread a (key, head), each query and key read again for every pair, 0.3
+// TFLOPS on a Radeon RX 6900 XT: 9 of a 7.3k-token ERNIE 5.5 prompt's 30 s of device time. Here a workgroup
+// takes 128 / IH rows' IH heads (128 query rows of ID) against 64 keys, both staged in shared memory 16 inputs at
+// a time, each thread 8 query rows by 4 keys, then the heads summed in their order:
+//   sc[sc_off + s*sc_row + j] = sum_h [d > 0] d * hw[w_off + s*w_row + h] * wscale,  d = q[s][h] . key[j]
+// for j < lens = (pos_base + s + 1) / ratio, -inf for the other j below width (mode 9's scores; a dot's terms
+// and the heads' sum in another order). q[s][h] at q_off + s*q_row + h*ID, key j at k_off + j*k_row.
+// Workgroup (x, y): keys 64x.., rows y*(128/IH)... IH divides 128.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer QB { float q[]; };
+layout(std430, binding = 1) readonly buffer WB { float hw[]; };
+layout(std430, binding = 2) readonly buffer KB { float k[]; };
+layout(std430, binding = 3) writeonly buffer SB { float sc[]; };
+
+layout(push_constant) uniform PC {
+    int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_row, k_off, k_row, sc_off, sc_row;
+    float wscale;
+} p;
+
+const int BM = 128, BN = 64, BK = 16, TM = 8, TN = 4, KP = BK + 1, RP = BN / 2 + 1;
+const float NEG_INF = uintBitsToFloat(0xff800000u);
+// the K loop's tiles (query rows, then keys), then the epilogue's rows of half the keys
+shared float sh[BM * RP];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x), tm = tid / 16, tn = tid % 16;
+    const int RS = BM / p.IH, s0 = int(gl_WorkGroupID.y) * RS, j0 = int(gl_WorkGroupID.x) * BN;
+    const int last = min(s0 + RS, p.S) - 1, reach = (p.pos_base + last + 1) / p.ratio;
+    if (j0 >= reach) {   // no row of the tile reaches its keys
+        for (int e = tid; e < RS * BN; e += 256) {
+            const int s = s0 + e / BN, j = j0 + e % BN;
+            if (s < p.S && j < p.width) sc[p.sc_off + s * p.sc_row + j] = NEG_INF;
+        }
+        return;
+    }
+    float acc[TM][TN];
+    [[unroll]] for (int i = 0; i < TM; i++) [[unroll]] for (int c = 0; c < TN; c++) acc[i][c] = 0.0;
+    for (int k0 = 0; k0 < p.ID; k0 += BK) {
+        for (int e = tid; e < BM * BK; e += 256) {   // query row m = (s, h), inputs k0..k0+15
+            const int m = e / BK, c = e % BK, s = s0 + m / p.IH, h = m % p.IH;
+            sh[m * KP + c] = s < p.S && k0 + c < p.ID ? q[p.q_off + s * p.q_row + h * p.ID + k0 + c] : 0.0;
+        }
+        for (int e = tid; e < BN * BK; e += 256) {
+            const int n = e / BK, c = e % BK, j = j0 + n;
+            sh[BM * KP + n * KP + c] = j < p.width && k0 + c < p.ID ? k[p.k_off + j * p.k_row + k0 + c] : 0.0;
+        }
+        barrier();
+        [[unroll]] for (int c = 0; c < BK; c++) {
+            float a[TM], b[TN];
+            [[unroll]] for (int i = 0; i < TM; i++) a[i] = sh[(tm + 16 * i) * KP + c];
+            [[unroll]] for (int t = 0; t < TN; t++) b[t] = sh[BM * KP + (tn + 16 * t) * KP + c];
+            [[unroll]] for (int i = 0; i < TM; i++) [[unroll]] for (int t = 0; t < TN; t++) acc[i][t] += a[i] * b[t];
+        }
+        barrier();
+    }
+    // each half of the keys: a row's weighted positive dots into shared memory, then a (row, key) a thread sums
+    // its heads in order
+    [[unroll]] for (int part = 0; part < 2; part++) {
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            const int m = tm + 16 * i, s = s0 + m / p.IH, h = m % p.IH;
+            const float w = s < p.S ? hw[p.w_off + s * p.w_row + h] * p.wscale : 0.0;
+            [[unroll]] for (int t = 0; t < TN; t++) {
+                const int n = tn + 16 * t;
+                if (n / (BN / 2) == part) sh[m * RP + n % (BN / 2)] = acc[i][t] > 0.0 ? acc[i][t] * w : 0.0;
+            }
+        }
+        barrier();
+        for (int e = tid; e < RS * (BN / 2); e += 256) {
+            const int r = e / (BN / 2), n = e % (BN / 2), s = s0 + r, j = j0 + part * (BN / 2) + n;
+            if (s < p.S && j < p.width) {
+                float tot = 0.0;
+                for (int h = 0; h < p.IH; h++) tot += sh[(r * p.IH + h) * RP + n];
+                sc[p.sc_off + s * p.sc_row + j] = j < (p.pos_base + s + 1) / p.ratio ? tot : NEG_INF;
+            }
+        }
+        barrier();
+    }
+}

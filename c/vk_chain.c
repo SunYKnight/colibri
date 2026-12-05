@@ -17,6 +17,7 @@
 #include "vk_alloc.h"
 #include "vk_load.h"
 #include "shaders/chain_qsa.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -486,6 +487,8 @@ static int coop_on(const char *env) {
 
 static void dsv4_init(void);       /* chain_dsv4.comp (DeepSeek V4.1 / V4), below */
 static void dsv4_shutdown(void);
+static void mixk_init(void);       /* chain_mixk.comp (a few long f32 rows), below */
+static void mixk_shutdown(void);
 static void kvs_shutdown(void);    /* chain_kvs.comp (the split KV cache), below */
 /* The compute shared memory a workgroup may declare: the device's
  * maxComputeSharedMemorySize, or COLI_VK_SHARED_LIMIT (tests: Lavapipe reports 32 KiB of
@@ -694,6 +697,7 @@ int vkc_init(void) {
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
     dsv4_init();
+    mixk_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
      * four subgroups of 64, or eight of 32 as NVIDIA's cooperative matrices run);
      * COLI_VK_CHAIN_GEMM=0 leaves those formats to the GEMMs below */
@@ -1705,6 +1709,8 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     return ok;
 }
 static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+static int mixk_take(const ColiVkTensorInfo *ti, int S, size_t xo);
+static int mixk_rec(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     ColiVkTensorInfo ti;
     if (KC.prof == 2 && vkc_tensor_info(t, &ti))
@@ -1735,6 +1741,7 @@ static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_
     if (!open_frame() || KC.lost || S < 1 || S > 65535 || !vkc_tensor_info(t, &ti)) return 0;
     size_t xn = (size_t)S * ti.I * 4, yn = (size_t)S * ti.O * 4;
     if (xo * 4 + xn > x->bytes || yo * 4 + yn > y->bytes) { fprintf(stderr, "[VK] chain: matmul out of range\n"); return 0; }
+    if (mixk_take(&ti, S, xo)) return mixk_rec(&ti, x, xo, y, yo, S);
     int gemm = ti.fmt >= 100 ? S > 4 && KC.gemm_rows != 0 : matmul_path(&ti, S) >= 0;
     double per = (double)ti.I * ti.O * (gemm ? VKC_W_GEMM : VKC_W_GEMV);
     for (int r0 = 0; r0 < S; ) {
@@ -2407,11 +2414,22 @@ static int hgemv_run(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const 
     }
     return 1;
 }
+/* COLI_VK_CHAIN_PROF=2's shape of a per-head block matmul: fmt's bit 7 set, bit 6 its trans (vkc_prof_print) */
+static int hgemv_prof(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p, int tile) {
+    ColiVkTensorInfo ti;
+    if (KC.prof == 2 && vkc_tensor_info(t, &ti))
+        g_prof_shape = (uint64_t)(0x80 | (p->trans ? 0x40 : 0) | (ti.fmt & 0x3f)) << 56 |
+                       (uint64_t)(p->S > 255 ? 255 : p->S) << 48 | (uint64_t)(((int64_t)p->H * p->n) & 0xffffff) << 24 |
+                       (uint64_t)(ti.I & 0xffffff);
+    const int ok = hgemv_run(t, x, y, gate, p, tile);
+    g_prof_shape = 0;
+    return ok;
+}
 int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
-    return hgemv_run(t, x, y, gate, p, 0);
+    return hgemv_prof(t, x, y, gate, p, 0);
 }
 int vkc_mla_hgemm(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
-    return hgemv_run(t, x, y, gate, p, 1);
+    return hgemv_prof(t, x, y, gate, p, 1);
 }
 
 #define VKC_DSA_GRID 32   /* positions (pools, columns) from which the indexers score on a grid */
@@ -3772,9 +3790,12 @@ void vkc_prof_print(void) {
         for (int k = 0; k < KC.prof_shapes; k++) if (KC.prof_sh_n[k] && (b < 0 || KC.prof_sh_ms[k] > KC.prof_sh_ms[b])) b = k;
         if (b < 0) break;
         uint64_t key = KC.prof_key[b];
-        fprintf(stderr, "[VK] chain profile: matmul fmt %d S %d [%d x %d]: %.1f ms over %llu, %.1f us each\n",
-                (int)(key >> 56), (int)((key >> 48) & 0xff), (int)((key >> 24) & 0xffffff), (int)(key & 0xffffff),
-                KC.prof_sh_ms[b], KC.prof_sh_n[b], KC.prof_sh_ms[b] * 1e3 / (double)KC.prof_sh_n[b]);
+        const int fb = (int)(key >> 56);
+        fprintf(stderr, "[VK] chain profile: %s fmt %d S %d [%d x %d]: %.1f ms over %llu, %.1f us each\n",
+                fb & 0x80 ? (fb & 0x40 ? "per-head matmul (transposed)" : "per-head matmul") : "matmul",
+                fb & 0x80 ? fb & 0x3f : fb, (int)((key >> 48) & 0xff), (int)((key >> 24) & 0xffffff),
+                (int)(key & 0xffffff), KC.prof_sh_ms[b], KC.prof_sh_n[b],
+                KC.prof_sh_ms[b] * 1e3 / (double)KC.prof_sh_n[b]);
         KC.prof_sh_n[b] = 0;   /* printed (the report runs once, at the end) */
     }
 }
@@ -3907,6 +3928,7 @@ void vkc_shutdown(void) {
     if (KC.pl) vkDestroyPipelineLayout(KC.dev, KC.pl, NULL);
     if (KC.dsl) vkDestroyDescriptorSetLayout(KC.dev, KC.dsl, NULL);
     dsv4_shutdown();
+    mixk_shutdown();
     kvs_shutdown();
     memset(&KC, 0, sizeof KC);
     KC.cur = -1; KC.gemm_rows = -1;
@@ -3917,10 +3939,11 @@ void vkc_shutdown(void) {
  * optional ones: chain_dsattn.comp (the coalesced sparse attention, KSZ vec4s of shared
  * memory), chain_hgemm.comp (vkc_mla_hgemv's tiled form) and chain_mqattn.comp
  * (vkc_mqa_attn: subgroups of 32 or more, about 60 KiB of shared memory; its MLA_VALUES
- * form chain_mqattn_mla.spv, vkc_mqa_attn_mla, on the same terms). */
+ * form chain_mqattn_mla.spv, vkc_mqa_attn_mla, on the same terms), and chain_dsscore.comp
+ * (vkc_dsv4_score_tiled, 17 KiB of shared memory). */
 static struct {
-    VkShaderModule mod, amod, hmod, dmod, dvmod, qmod, qmmod;
-    VkPipeline pipe, apipe, hpipe, dpipe, dvpipe, qpipe, qmpipe;
+    VkShaderModule mod, amod, hmod, dmod, dvmod, qmod, qmmod, smod;
+    VkPipeline pipe, apipe, hpipe, dpipe, dvpipe, qpipe, qmpipe, spipe;
     int ksz;
 } g_d4[2];
 #define D4 (g_d4[g_kd])
@@ -3959,6 +3982,7 @@ static void dsv4_init(void) {
             D4.dvpipe = make_pipe(D4.dvmod, NULL);
     }
     if ((D4.hmod = opt_module("chain_hgemm.spv"))) D4.hpipe = make_pipe(D4.hmod, NULL);
+    if ((D4.smod = opt_module("chain_dsscore.spv"))) D4.spipe = make_pipe(D4.smod, NULL);
     if ((sgp.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) &&
         (sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && sg >= 32 &&
         p2.properties.limits.maxComputeSharedMemorySize >= 65536) {
@@ -3967,15 +3991,70 @@ static void dsv4_init(void) {
     }
 }
 static void dsv4_shutdown(void) {
-    VkPipeline pp[7] = {D4.pipe, D4.apipe, D4.hpipe, D4.dpipe, D4.dvpipe, D4.qpipe, D4.qmpipe};
-    VkShaderModule mm[7] = {D4.mod, D4.amod, D4.hmod, D4.dmod, D4.dvmod, D4.qmod, D4.qmmod};
-    for (int i = 0; i < 7; i++) {
+    VkPipeline pp[8] = {D4.pipe, D4.apipe, D4.hpipe, D4.dpipe, D4.dvpipe, D4.qpipe, D4.qmpipe, D4.spipe};
+    VkShaderModule mm[8] = {D4.mod, D4.amod, D4.hmod, D4.dmod, D4.dvmod, D4.qmod, D4.qmmod, D4.smod};
+    for (int i = 0; i < 8; i++) {
         if (pp[i]) vkDestroyPipeline(KC.dev, pp[i], NULL);
         if (mm[i]) vkDestroyShaderModule(KC.dev, mm[i], NULL);
     }
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
+
+/* ---- a few long f32 rows on chain_mixk.comp (vkc_matmul) ----------------------------
+ * An mHC site's mix (24 rows of 16384 floats in ERNIE 5.5, of 28672 in DeepSeek V4.1)
+ * on the tiled GEMM: 1.7 ms for a 256-row prompt chunk on a Radeon RX 6900 XT, four
+ * workgroups of 64 x 64 outputs, 1 s of a 1.7k-token prompt's 8.6 s of device time.
+ * chain_mixk splits the inputs as well, in slices of MIXK_KC whatever the rows, so a
+ * row's bits do not depend on its chunk. Taken for a step of MIXK_ROWS rows or more, as
+ * the prompt attention's tiled form: a decode step (several conversations' rows too) and an
+ * MTP verify (vkc_gemm_rows(0)) keep the GEMV's bits; COLI_VK_CHAIN_MIXK=0: never. */
+#define MIXK_ROWS 8
+#define MIXK_KC 2048
+static struct {
+    VkShaderModule mod;
+    VkPipeline pipe;
+    VkcBuf *part;   /* the slices' sums, [KS][S][O] */
+} g_mk[2];
+#define MK (g_mk[g_kd])
+static void mixk_init(void) {
+    const char *e = getenv("COLI_VK_CHAIN_MIXK");
+    if (!(e && *e == '0') && (MK.mod = opt_module("chain_mixk.spv"))) MK.pipe = make_pipe(MK.mod, NULL);
+}
+static void mixk_shutdown(void) {
+    if (MK.part) buf_release(MK.part);
+    if (MK.pipe) vkDestroyPipeline(KC.dev, MK.pipe, NULL);
+    if (MK.mod) vkDestroyShaderModule(KC.dev, MK.mod, NULL);
+    memset(&MK, 0, sizeof MK);
+}
+static int mixk_take(const ColiVkTensorInfo *ti, int S, size_t xo) {
+    return MK.pipe && ti->fmt == 10 && ti->O >= 1 && ti->O <= 32 && ti->I >= 2 * MIXK_KC && ti->I % 4 == 0 &&
+           ti->rowWords % 4 == 0 && xo % 4 == 0 && xo + (size_t)S * ti->I <= INT_MAX && S >= MIXK_ROWS &&
+           KC.gemm_rows != 0;
+}
+static int mixk_rec(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
+    const int KS = (ti->I + MIXK_KC - 1) / MIXK_KC;
+    const double per = (double)ti->I * ti->O * VKC_W_GEMM;
+    if (yo + (size_t)S * ti->O > INT_MAX || !vkc_reserve(&MK.part, (size_t)KS * S * ti->O * 4, VKC_DEV)) return 0;
+    KC.kind = PK_GEMM;
+    for (int r0 = 0; r0 < S; ) {
+        const int n = slice_rows(per, S - r0);
+        if (n < 1) return 0;
+        int v[9] = {0, n, ti->I, ti->O, MIXK_KC, KS, (int)(xo + (size_t)r0 * ti->I), (int)(yo + (size_t)r0 * ti->O),
+                    ti->rowWords};
+        VkcBind bd[4] = {B(x, 0), {(VkBuffer)ti->wbuf, 0, 0, 0}, B(MK.part, 1), B(NULL, 0)};
+        if (!record(MK.pipe, bd, 4, v, sizeof v, (uint32_t)((n + 3) / 4), (uint32_t)KS, 1)) return 0;
+        v[0] = 1;
+        VkcBind b1[4] = {B(NULL, 0), B(NULL, 0), B(MK.part, 0), B(y, 1)};
+        if (!record(MK.pipe, b1, 4, v, sizeof v, (uint32_t)((n * ti->O + 255) / 256), 1, 1)) return 0;
+        KC.st.matmuls++;
+        KC.st.gemms++;
+        KC.st.mixk++;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
+}
 static VkPipeline hgemm_pipe(void) { return D4.hpipe; }
 
 /* the shader reads one block of 32 words: the mode, then the op's fields */
@@ -4179,6 +4258,32 @@ static int score_rec(void *u, int r0, int n, int x0, int m) {
     memcpy(&v[14], &p->wscale, sizeof(float));
     KC.st.ds_score++;
     return dsv4_rec(PK_DSA, 10, v, sizeof v, s->bd, 6, (uint32_t)m, (uint32_t)n);
+}
+int vkc_dsv4_score_tiled(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *sc, const VkcDsScore *p) {
+    if (!D4.spipe || !open_frame() || KC.lost || p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 128 ||
+        128 % p->IH || p->ID < 1 || p->ratio < 1 || p->width < 0 || p->mask_row || p->blk || p->c0 ||
+        p->sc_row < p->width)
+        return 0;
+    if (p->width == 0) return 1;
+    const int RS = 128 / p->IH;
+    const double per = (double)p->width * p->IH * p->ID * VKC_W_GEMM;
+    KC.kind = PK_DSA;
+    for (int r0 = 0; r0 < p->S; ) {
+        const int n = slice_rows(per, p->S - r0);
+        if (n < 1) return 0;
+        struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_row, k_off, k_row, sc_off, sc_row;
+                 float wscale; } pc = {n, p->pos_base + r0, p->ratio, p->IH, p->ID, p->width, p->q_off + r0 * p->q_row,
+                                       p->q_row, p->w_off + r0 * p->w_row, p->w_row, p->k_off, p->k_row,
+                                       p->sc_off + r0 * p->sc_row, p->sc_row, p->wscale};
+        VkcBind bd[4] = {B(iq, 0), B(hw, 0), B(keys, 0), B(sc, 1)};
+        if (!record(D4.spipe, bd, 4, &pc, sizeof pc, (uint32_t)((p->width + 63) / 64), (uint32_t)((n + RS - 1) / RS),
+                    1))
+            return 0;
+        KC.st.ds_score_tiled++;
+        slice_used(per * n);
+        r0 += n;
+    }
+    return 1;
 }
 int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) {
     /* IH <= 256: spread over the keys (mode 10), the queries staged when they fit (IH <= 64,

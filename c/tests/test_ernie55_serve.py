@@ -121,23 +121,59 @@ class Ernie55CheckpointServeTest(unittest.TestCase):
         for p, got in zip(prompts, warm):
             self.assertEqual(got, cold(p))
 
-    def test_idle_reply_then_next_turn_matches_a_cold_prefill(self):
-        first = SYSTEM + turn("question one")
-        engine = spawn(COLI_KV_PREFIX="0", E55_IDLE_REPLY="1")
-        engine.ask("1", first, max_tok=6)
-        idle = first + "the reply as the template renders it<|ernie:im_end|>\n".encode()
-        engine.p.stdin.write(f"SUBMIT i 0 {len(idle)} 1 0 1 idle=1\n".encode() + idle + b"\n")
+    def idle_submit(self, engine, text):
+        engine.p.stdin.write(f"SUBMIT i 0 {len(text)} 1 0 1 idle=1\n".encode() + text + b"\n")
         engine.p.stdin.flush()
         line = engine.p.stdout.readline()
         while line and not line.startswith((b"DONE i ", b"ERROR i ")):   # the last turn's PROF, HITS, EMAP
             line = engine.p.stdout.readline()
         self.assertTrue(line.startswith(b"DONE i "), line)
+
+    def test_idle_reply_then_next_turn_matches_a_cold_prefill(self):
+        first = SYSTEM + turn("question one")
+        engine = spawn(COLI_KV_PREFIX="0", E55_IDLE_REPLY="1")
+        engine.ask("1", first, max_tok=6)
+        idle = first + "the reply as the template renders it<|ernie:im_end|>\n".encode()
+        self.idle_submit(engine, idle)
         second = idle + turn("question two " * 30)
         warm = engine.ask("2", second, max_tok=8)
         log = finish(engine)
         self.assertIn("idle reply: prefilled", log)
         self.assertEqual([k for _, _, k in restored(log)], [" (idle reply)"], log)
         self.assertEqual(warm, cold(second))
+
+    def test_short_thinking_conversation_reuses_the_turn_end_and_the_idle_reply(self):
+        """A chat far below E55_CKPT_MIN as the gateway sends it (thinking on, the default minimum): the reply
+        comes back after '</ernie:think>' without its thinking, so the live state never matches. Turn 2 restores
+        turn 1's prompt end; with the idle reply it restores the rendered reply and reads only the new message."""
+        tpl = "<|ERNIE_MASK|><|ernie:im_start|>user\n{}<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>"
+        first = tpl.format("Wie viele Primzahlen gibt es zwischen 10 und 30? Nenne sie.").encode()
+        reply = first + "</ernie:think>Es gibt 6 Primzahlen: 11, 13, 17, 19, 23, 29.<|ernie:im_end|>\n".encode()
+        second = reply + tpl.format("Und zwischen 30 und 50?").encode()[len("<|ERNIE_MASK|>"):]
+        for idle in (False, True):
+            with self.subTest(idle_reply=idle):
+                engine = spawn(COLI_KV_PREFIX="1", E55_CKPT_MIN="512", E55_IDLE_REPLY="1" if idle else "0")
+                engine.ask("1", first, max_tok=6)
+                if idle:
+                    self.idle_submit(engine, reply)
+                warm = engine.ask("2", second, max_tok=8)
+                log = finish(engine)
+                rolls = [int(n) for n in re.findall(r"\[PREFIX\] stored (\d+) tokens \(turn end\)", log)]
+                self.assertTrue(rolls and rolls[0] < 512, log)
+                # turn 2's start: restored from a checkpoint, or the live state the idle prefill left
+                got = restored(log) + [(int(a), int(b), " (live)")
+                                       for a, b in re.findall(r"\[PREFIX\] reusing (\d+) of (\d+)", log)]
+                self.assertEqual(len(got), 1, log)
+                if idle:
+                    held = re.search(r"idle reply: prefilled (\d+) rows on (\d+) restored .* starts from (\d+) tokens",
+                                     log)
+                    self.assertIsNotNone(held, log)
+                    self.assertEqual(int(held.group(2)), rolls[0], log)
+                    self.assertEqual(got[0][0], int(held.group(3)), log)
+                    self.assertIn(got[0][2], (" (idle reply)", " (live)"), log)
+                else:
+                    self.assertEqual((got[0][0], got[0][2]), (rolls[0], " (turn end)"), log)
+                self.assertEqual(warm, cold(second))
 
     def test_state_file_resumes_after_a_restart(self):
         with tempfile.TemporaryDirectory() as tmp:

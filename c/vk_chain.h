@@ -689,6 +689,10 @@ int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf 
 typedef struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_row, k_off, k_row, mask_row, sc_row;
                  float wscale; int sc_off, mask_off, c0, blk; } VkcDsScore;
 int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p);
+/* vkc_dsv4_score_tiled: the same scores of a prompt chunk as a tiled GEMM (chain_dsscore.comp: 128 / IH rows'
+ * heads against 64 keys a workgroup), the dots' terms and the heads' sum in another order; for IH dividing 128,
+ * without a mask, a block list or a first column. 0: not taken (vkc_dsv4_score's terms then). */
+int vkc_dsv4_score_tiled(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *sc, const VkcDsScore *p);
 typedef struct { int S, pos_base, ratio, width, block, c0, cw, sc_off, sc_row, bm_off, bm_row; } VkcDsBlockMax;
 int vkc_dsv4_blockmax(VkcBuf *sc, VkcBuf *bm, const VkcDsBlockMax *p);
 typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order, sc_off; } VkcDsTopk;
@@ -1007,8 +1011,10 @@ typedef struct {
     unsigned long long ds_attn_dec;    /* of them, a step's few rows through chain_dsattd.comp (COLI_VK_DSV41_ATTN_DEC) */
     unsigned long long mq_attn;        /* DeepSeek prompt attentions through chain_mqattn.comp (tiled) */
     unsigned long long ds_score;       /* indexer scores spread over the keys (chain_dsv4 mode 10) */
+    unsigned long long ds_score_tiled; /* indexer scores of a prompt chunk tiled (chain_dsscore.comp) */
     unsigned long long hgemms;         /* per-head block matmuls through chain_hgemm.comp (tiled) */
     unsigned long long mhc_dec;        /* hyper-connection ops through chain_mhcd.comp (COLI_VK_MHC_DEC) */
+    unsigned long long mixk;           /* matmuls of a few long f32 rows through chain_mixk.comp (a prompt's mHC mix) */
     unsigned long long slices;         /* extra submissions that cut a prompt frame (vkc_slice) */
     unsigned long long marks;          /* points the host waited for inside a frame (vkc_mark) */
     unsigned long long mark_misses;    /* of them, those whose event showed only with the frame's end */

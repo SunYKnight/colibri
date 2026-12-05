@@ -108,6 +108,35 @@ class Dsv41IdleReplyTest(unittest.TestCase):
         self.assertEqual(warm, cold(second))
         self.assertEqual(warm3, cold(third))
 
+    def test_a_short_conversation_below_the_minimum_keeps_its_turn_end_and_idle_reply(self):
+        """Prompts far below V41_CKPT_MIN (the default 512): the turn end is kept and the idle reply prefilled, so
+        the next turn reads only its new message."""
+        first = b"short question one"
+        engine = spawn(V41_CKPT_MIN="512")
+        reply = engine.ask("1", first, max_tok=6)
+        held = first + reply + ENDING
+        frame = idle(engine, "i1", held)
+        second = held + b" question two"
+        warm = engine.ask("2", second, max_tok=6)
+        log = finish(engine)
+        self.assertTrue(frame.startswith("DONE i1 STAT 0 "), frame)
+        self.assertIn(f"[PREFIX] stored {len(first)} tokens (turn end)", log)
+        self.assertIn(f"[v41] idle reply: prefilled {len(held) - len(first)} rows on {len(first)} restored", log)
+        self.assertIn(f"[PREFIX] restored {len(held)} of {len(second)} prompt tokens (idle reply)", log)
+        self.assertEqual(warm, cold(second))
+
+    def test_a_short_side_request_keeps_a_turn_end_past_the_minimum(self):
+        engine = spawn(V41_IDLE_REPLY="0")
+        reply = engine.ask("1", FIRST, max_tok=6)
+        engine.ask("side", b"a title, please", max_tok=4)
+        second = FIRST + reply + ENDING + b" question two"
+        warm = engine.ask("2", second, max_tok=6)
+        log = finish(engine)
+        self.assertEqual(re.findall(r"\[PREFIX\] stored (\d+) tokens \(turn end\)", log)[:2],
+                         [str(len(FIRST)), str(len(second))], log)
+        self.assertIn(f"[PREFIX] restored {len(FIRST)} of {len(second)} prompt tokens (turn end)", log)
+        self.assertEqual(warm, cold(second, V41_IDLE_REPLY="0"))
+
     def test_a_request_that_already_waits_stops_it_before_it_starts(self):
         engine = spawn()
         reply = engine.ask("1", FIRST, max_tok=6)
