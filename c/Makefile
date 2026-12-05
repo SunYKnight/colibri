@@ -1555,14 +1555,15 @@ endif
 deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
 
-# Baidu ERNIE 5.5 Flash: deepseek_v41.c's sibling (the same hybrid family), CPU only for
-# now, so it links neither backend's objects; a VK=1 or CUDA build says so at startup.
+# Baidu ERNIE 5.5 Flash: deepseek_v41.c's sibling (the same hybrid family). A VK=1 build
+# runs its routed experts on the Vulkan tier and its dense layers on the chain
+# (ernie55_chain.h); a CUDA-only build runs on the CPU and says so at startup.
 ifneq ($(EXE),)
 .PHONY: ernie55
 ernie55: ernie55$(EXE)
 endif
-ernie55$(EXE): ernie55.c .build-config
-	$(CC) $(CFLAGS) ernie55.c -o ernie55$(EXE) $(LDFLAGS)
+ernie55$(EXE): ernie55.c $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) ernie55.c $(VK_OBJ) -o ernie55$(EXE) $(LDFLAGS)
 
 # Xiaomi MiMo-V2.6 (Flash 309B, Pro 1.02T): one file plus its ViT header, reading the
 # release as it is -- MXFP4 experts streamed per layer, FP8/BF16 dense resident.

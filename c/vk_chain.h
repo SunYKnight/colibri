@@ -233,6 +233,8 @@ int  vkc_dnrec(int KD, VkcBuf *cv, VkcBuf *ab, VkcBuf *z, VkcBuf *st, VkcBuf *pr
 #define VKC_EW_HEADGATE 12   /* y = a * sigmoid(b[b_off + i / D]): a gate per head of D values (LFM3) */
 #define VKC_EW_SSMAX    13   /* y = a * (e[e_off + h] * c[c_off + r] + e[e_off + C + h]), h = (i / D) % C, r = i / (D * C):
                               * Mistral-Large-4's SSMax (c the rows' log(pos + 1), e the heads' s, then b) */
+#define VKC_EW_HEADMIX  14   /* y[r][h][d] = sum_g e[e_off + h*C + g] * a[r][g][d]: C heads of D values a row mixed
+                              * by a [C][C] matrix (ERNIE 5.5's VHA); y apart from a */
 typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_off; float fc; } VkcEw;
 int  vkc_ew(VkcBuf *y, VkcBuf *a, VkcBuf *b, VkcBuf *c, VkcBuf *e, const VkcEw *p);
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: the selection of S rows, run as two dispatches that write the
@@ -421,7 +423,8 @@ int vkc_kda_rec_flags(int KD, VkcBuf *m, VkcBuf *f, VkcBuf *b, VkcBuf *g, VkcBuf
  * hyper_connections.h for S rows of H <= 8 streams of D floats ([S][H*D] at x_off,
  * x_row apart), GLM-5.3's (and DeepSeek V4's) residual:
  *   VKC_MHC_SPLIT     m: the raw mix products hc_fn . x ([S][(2+H)*H], from a matmul),
- *                     scaled by the rows' 1/rms (eps); pre, post and the Sinkhorn-projected
+ *                     scaled by the rows' 1/rms (eps; n & 1: 1 / (rms + eps), ERNIE 5.5's);
+ *                     pre, post and the Sinkhorn-projected
  *                     comb (iters, hc_eps; scale[3] and base at prm_off in prm) into
  *                     hp[hp_off + s*hp_row]: H pre, H post, H*H comb
  *   VKC_MHC_COLLAPSE  y[s][d] = sum_i pre[i] x[s][i*D + d]

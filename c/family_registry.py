@@ -1728,14 +1728,16 @@ FAMILIES = (
         planner_geometry=None,
         planner_unsupported_reason=(
             "the planner has no ERNIE 5.5 geometry yet (its DSA layers keep a latent row a position); "
-            "--cap sets the expert cache"),
-        # CPU only: the engine links no backend object (a GPU build runs it on the CPU and says so)
-        supports_accelerator=False,
+            "the engine sizes its expert cache from the free RAM, --cap sets it"),
+        # a VK=1 build runs the routed experts on the Vulkan tier and the dense layers on the chain
+        # (COLI_VULKAN=1); a CUDA-only build runs on the CPU and says so
+        supports_accelerator=True,
         expert_inventory=_individual_expert_inventory(_ERNIE55_EXPERT),
         config_section="root",
         # one conversation at a time (moe_serve.h's KV_SLOTS needs a step over several, which
-        # ernie55.c does not have); 16 slots a layer is the engine's own default
-        limits=FamilyLimits(4096, 1048576, 1024, 16384, 1, 16, "CTX"),
+        # ernie55.c does not have); implicit_cap 0: the engine sizes its expert cache from the
+        # free RAM once the trunk is resident (RAM_GB caps it), as the GLM engines and OLMoE do
+        limits=FamilyLimits(4096, 1048576, 1024, 16384, 1, 0, "CTX"),
         # tools (<ernie:tool_call>, parse_ernie55_tool_calls) and thinking (on unless told
         # otherwise, as encoding_ernie.py has it); no grammars, audio or pictures
         capabilities=FamilyCapabilities(True, False, False, True),

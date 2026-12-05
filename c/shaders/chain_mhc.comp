@@ -4,7 +4,8 @@
 // floats ([S][H*D]), and a clamped SwiGLU. Five modes:
 //
 // mode 0, the split: one workgroup per row s. r = 1 / sqrt(mean(x^2) + eps) over the
-// row's H*D stream values; the mix logits are mix[s][i] * r (mix = the raw products
+// row's H*D stream values (n & 1: r = 1 / (sqrt(mean(x^2)) + eps), ERNIE 5.5's pre-norm
+// factor); the mix logits are mix[s][i] * r (mix = the raw products
 // hc_fn . x, from a matmul); then, by one thread in the CPU's order:
 //   pre[i]  = sigmoid(m[i] * scale[0] + base[i]) + hc_eps
 //   post[i] = 2 * sigmoid(m[H+i] * scale[1] + base[H+i])
@@ -54,7 +55,7 @@ void split() {
         if (tid < off) red[tid] += red[tid + off];
         barrier();
     }
-    float r = 1.0 / sqrt(red[0] / float(HD) + p.eps);
+    float r = (p.n & 1) != 0 ? 1.0 / (sqrt(red[0] / float(HD)) + p.eps) : 1.0 / sqrt(red[0] / float(HD) + p.eps);
     for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
     barrier();
     if (tid != 0) return;

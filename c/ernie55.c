@@ -43,6 +43,15 @@
 #include "sparse_attn.h"
 #include "omp_tune.h"
 #include "hyper_connections.h"
+#include "vk_tier.h"           /* the routed experts on the device (vk_tier.c); its inline stubs without VK=1 */
+#ifdef COLI_VULKAN
+#include "backend_vulkan.h"
+#include "vk_chain.h"
+#include "route_trace.h"       /* the tier's expert history (.coli_usage), kept while it is on */
+#endif
+#if defined(COLI_VULKAN) && defined(__linux__)
+#define MES_VRAMIO 1   /* the tier's reads from a drive into the device's memory (mes_raw_*, e55_tier_start) */
+#endif
 #include "moe_expert_store.h"   /* the routed experts' cache, reads, replicas and RAM guard */
 #include "moe_serve.h"         /* the serve protocol, its checkpoints and the idle reply */
 #if defined(__AVX2__)
@@ -503,7 +512,11 @@ typedef struct {
     WF norm, hc_head_fn, hc_head_base, hc_head_scale, mm_ranges, mm_ts;
     MesStore es;                /* the routed experts: caches and reads */
     double t_expert, t_attn;
+    /* disjoint from t_expert, t_attn and the store's t_disk: the FFN's dense matrices and mHC (t_dense), the final
+     * collapse, norm, lm_head and multimax (t_head), the wait for the device tier's batch (t_tier) */
+    double t_dense, t_head, t_tier;
     uint64_t forwards;
+    uint64_t dec_routes, dec_dev;   /* a decode step's routed experts, and those the device tier computed */
     float *rope_hca, *rope_mla;
     int pos;
     int kv_hw;                  /* the highest position the caches were written for since a reset */
@@ -546,6 +559,14 @@ static int e55_locate(void *ctx, int layer, int eid, MesRead *out, int must) {
     return ok ? n : 0;
 }
 
+/* The store's view of the device tier (vk_tier.h's stubs without VK=1): a slot whose expert the device holds goes
+ * first, a guess the device computes is not read into RAM, and lazy reads wait while reads into the device's
+ * memory are out. */
+static int e55_ram_first(void *ctx, int layer, int eid) { (void)ctx; return vkt_ram_first(layer, eid); }
+static void e55_ram_gave(void *ctx) { (void)ctx; vkt_ram_gave(); }
+static int e55_tier_holds(void *ctx, int layer, int eid) { (void)ctx; return vkt_ready() && vkt_resident(layer, eid); }
+static int e55_device_reads(void *ctx) { (void)ctx; return vkt_rd_busy(); }
+
 /* The store for this checkpoint (E55_* settings): every layer's cache, the replicas (COLI_MODEL_MIRROR, before the
  * first expert read, so nothing is pulled from the primary by the time they exist), the readers, which route by
  * the replicas' split, and the heat. */
@@ -556,6 +577,8 @@ static void e55_store_open(Model *m, const char *snap) {
     st->n_experts = m->c.n_routed; st->topk = m->c.n_activated;
     for (int part = 0; part < E55_EXPERT_TENSORS; part++) st->part_bytes[part] = expert_part_bytes(&m->c, part);
     st->locate = e55_locate;
+    st->ram_first = e55_ram_first; st->ram_gave = e55_ram_gave; st->elsewhere = e55_tier_holds;
+    st->device_reads = e55_device_reads;
     mes_init(st);
     mes_mirror_setup(st, snap);
     mes_readers_start(st);
@@ -567,6 +590,30 @@ static void e55_store_open(Model *m, const char *snap) {
 static double e55_forward_bytes(const Cfg *c, int n) {
     const size_t hc = (size_t)c->hc_mult, row = 2 * hc * (size_t)c->dim + 2 * (size_t)c->dim + hc + hc * hc;
     return (double)n * (double)(row * sizeof(float));
+}
+
+/* The expert cache's slots a layer when the command line leaves it to the engine (0): the host RAM free once the
+ * trunk is loaded (MemAvailable; with RAM_GB at most RAM_GB less what the process holds, mes_cap_room), less what
+ * the engine still takes beside the cache (a prompt forward of E55_AUTO_ROWS rows with its sublayers' scratch,
+ * about four times e55_forward_bytes, and E55_RAM_KEEP_GB for the rest: the KV caches as a context fills them, the
+ * device's staging, other programs), into slots of every MoE layer; one token's route at least, every expert at
+ * most. */
+#define E55_AUTO_ROWS 2048
+static int e55_cap_auto(Model *m) {
+    const Cfg *c = &m->c;
+    const char *e = getenv("E55_RAM_KEEP_GB");
+    const double keep = (e && atof(e) >= 0 ? atof(e) : 4.0) * 1073741824.0;
+    const double scratch = 4.0 * e55_forward_bytes(c, E55_AUTO_ROWS) + MES_CAP_KEEP;
+    const double room = mes_cap_room(&m->es) - keep - scratch;
+    const double per = (double)mes_slot_bytes(&m->es) * (double)(c->n_layers - c->first_dense);
+    int cap = room > per ? (int)(room / per) : 0;
+    if (cap < c->n_activated) cap = c->n_activated;
+    if (cap > c->n_routed) cap = c->n_routed;
+    fprintf(stderr, "[ernie55] expert cache sized from the free RAM: %d slots a layer (%.1f GiB free beside the "
+                    "trunk, %.1f kept for a prompt's forward and E55_RAM_KEEP_GB=%.1f); a cap on the command line "
+                    "overrides\n", cap, (room + keep + scratch) / 1073741824.0, scratch / 1073741824.0,
+            keep / 1073741824.0);
+    return cap;
 }
 
 /* ------------------------------------------------------------- loading ----- */
@@ -618,7 +665,8 @@ static void hc_site_load(shards *S, const Cfg *c, const char *prefix, WF *fn, WF
     }
 }
 
-static void model_load(Model *m, const char *snap, int ecap) {
+/* Returns the expert cache's slots a layer: ecap, or the free RAM's (e55_cap_auto) when ecap is 0. */
+static int model_load(Model *m, const char *snap, int ecap) {
     Cfg *c = &m->c;
     cfg_load(c, snap);
     const char *extra_dirs = getenv("COLI_MODEL_DIRS");
@@ -747,16 +795,18 @@ static void model_load(Model *m, const char *snap, int ecap) {
     #undef NAME0
     #undef NAME
 
-    /* E55_CAP_DECODE: the slots past ecap are decode's (mes_cap_grow, at the first decode step) */
-    for (int i = c->first_dense; i < c->n_layers; i++) {
-        mes_cache_init(&m->es, i, mes_cap_top(&m->es, ecap), m->es.part_bytes);
-        m->es.cache[i].cap = m->es.cache[i].base = ecap;
-    }
     m->rope_hca = rope_table(c->rope_dim, c->max_positions, c->compress_rope_theta, c->hca_yarn, c->rope_factor,
                              c->original_seq_len, c->beta_fast, c->beta_slow);
     m->rope_mla = rope_table(c->mla_rope, c->max_positions, c->rope_theta, 0, 1.0f, 0, 0, 0);
     m->pos = 0;
     kv_prefix_alloc(&m->kvp, c->max_positions);
+    if (ecap <= 0) ecap = e55_cap_auto(m);
+    /* E55_CAP_DECODE: the slots past ecap are decode's (mes_cap_grow, at the first decode step) */
+    for (int i = c->first_dense; i < c->n_layers; i++) {
+        mes_cache_init(&m->es, i, mes_cap_top(&m->es, ecap), m->es.part_bytes);
+        m->es.cache[i].cap = m->es.cache[i].base = ecap;
+    }
+    return ecap;
 }
 
 /* ---------------------------------------------------------------- mHC ------ */
@@ -1287,101 +1337,236 @@ static void expert_rows(Model *m, const MesSlot *s, const float *z, int rows, fl
 #define MOE_EXPERT_BATCH 32
 #define MOE_ROW_CHUNK 1024
 
+/* ------------------------------------------------- the device expert tier --
+ * The routed experts on the Vulkan device (COLI_VULKAN=1 in a VK=1 build; vk_tier.h, the inline stubs without it):
+ * the hottest experts resident in the device's memory, warm-started from the expert history (.coli_usage beside
+ * the checkpoint, or COLI_USAGE), a big prompt step's cold ones streamed through its slots, and with COLI_VK_VRAMIO
+ * read from the drives straight into them. An expert is the checkpoint's MXFP4 rows and UE8M0 scales as the cache
+ * slot holds them (VKT_SRC_MXFP4_E8M0), in the 2048-wide latent space, with ERNIE's SiTU-GLU (VKT_ACT_SITU). */
+static int g_vk_ready;              /* COLI_VULKAN=1 opened a device */
+#ifdef COLI_VULKAN
+static char g_e55_usage[2100];      /* the tier's history file; empty: none kept */
+static void e55_usage_save(void) { if (g_e55_usage[0]) rt_save(g_e55_usage, 1); }
+#endif
+
+static VktExpertSrc e55_slot_src(const MesSlot *s) {
+    return (VktExpertSrc){s->part[EW1], s->part[EW3], s->part[EW2], s->part[ES1], s->part[ES3], s->part[ES2]};
+}
+
+/* The draws want[d] (NULL: every one) of `rows` latent rows z, expert-major from the cache's slots: contrib[d] =
+ * weights[d] x expert(z row). Every expert the CPU computed passes its slot to the tier, which may take it. */
+static void experts_cpu(Model *m, int layer, const float *z, int rows, const int *chosen, const float *weights,
+                        const uint8_t *want, float *contrib) {
+    const int K = m->c.n_activated, lat = m->c.moe_latent, draws = rows * K;
+    /* the distinct experts, each with the draws that chose it */
+    int *uniq = xmalloc((size_t)draws * 5 * sizeof(int), "routed expert set");
+    int *head = uniq + draws, *tail = head + draws, *count = tail + draws, *next = count + draws;
+    int n_uniq = 0;
+    for (int d = 0; d < draws; d++) {
+        int at = -1;
+        if (want && !want[d]) continue;
+        for (int u = 0; u < n_uniq && at < 0; u++) if (uniq[u] == chosen[d]) at = u;
+        next[d] = -1;
+        if (at < 0) { at = n_uniq++; uniq[at] = chosen[d]; head[at] = d; count[at] = 0; }
+        else next[tail[at]] = d;
+        tail[at] = d;
+        count[at]++;
+    }
+    int most = 1;
+    for (int u = 0; u < n_uniq; u++) if (count[u] > most) most = count[u];
+    float *gathered = xmalloc((size_t)most * lat * sizeof(float), "expert inputs");
+    float *down = xmalloc((size_t)most * lat * sizeof(float), "expert outputs");
+    /* at most the cache's slots a batch, so it never evicts itself; the resident first, then the misses as
+     * they land: only the wait moves, each draw's contribution is the same */
+    const int step = m->es.cache[layer].cap < MOE_EXPERT_BATCH ? m->es.cache[layer].cap : MOE_EXPERT_BATCH;
+    const int async = mes_async(&m->es), tier = vkt_ready();
+    for (int u0 = 0; u0 < n_uniq; u0 += step) {
+        const int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
+        MesSlot *slot[MOE_EXPERT_BATCH];
+        int pend[MOE_EXPERT_BATCH], state[MOE_EXPERT_BATCH], order[MOE_EXPERT_BATCH], no = 0;
+        mes_slots(&m->es, layer, uniq + u0, ne, slot, async ? pend : NULL, state);
+        for (int ready = 0; ready < 3; ready += 2)
+            for (int u = 0; u < ne; u++)
+                if ((async ? state[u] : 0) == ready) order[no++] = u;
+        for (int j = 0; j < ne; j++) {
+            const int u = order[j];
+            if (async && state[u] == 2) mes_wait(&m->es, pend, u);
+            int at = 0;
+            for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
+                memcpy(gathered + (size_t)at * lat, z + (size_t)(d / K) * lat, (size_t)lat * sizeof(float));
+            expert_rows(m, slot[u], gathered, count[u0 + u], down);
+            at = 0;
+            for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
+                const float w = weights[d], *src = down + (size_t)at * lat;
+                float *dst = contrib + (size_t)d * lat;
+                for (int i = 0; i < lat; i++) dst[i] = w * src[i];
+            }
+            /* the draws after an expert's first found it resident */
+            m->es.hits += (uint64_t)(count[u0 + u] - 1);
+            if (tier) {
+                VktExpertSrc src = e55_slot_src(slot[u]);
+                vkt_note(layer, uniq[u0 + u], &src);
+            }
+        }
+    }
+    free(down); free(gathered); free(uniq);
+}
+
+/* COLI_VK_VRAMIO_KEEP (default 1), with COLI_VK_VRAMIO_DECODE, as deepseek_v41.c reads it: an expert the tier read
+ * into a raw slot for a decode step is read into the RAM cache too, lazily behind the device's reads (1), at once
+ * (2), only when the cache would keep it (3), or not at all (0); 4: one read an expert, the cache's when it would
+ * keep it (the CPU computes it), else the device's alone. */
+static int e55_rd_keep(void) {
+    static int k = -1;
+    if (k < 0) {
+        const char *e = getenv("COLI_VK_VRAMIO_KEEP");
+        k = !e || !*e ? 1 : *e >= '0' && *e <= '4' ? *e - '0' : 1;
+    }
+    return k;
+}
+
+/* The routed experts of `rows` latent rows z (draw d = r*K + k: chosen[d], weights[d]), summed per row in rank
+ * order into zs, then latent_norm. The device tier takes the experts it holds (and a prompt step's it streams, a
+ * decode step's it reads into raw slots) as one batch while the CPU computes the others; the shared expert of x
+ * (when given) runs on the CPU meanwhile. The sum's order is the ranks' whoever computed a draw. */
+static void moe_latent(Model *m, int layer, const float *z, int rows, const int *chosen, const float *weights,
+                       const float *x, float *shared, float *zs) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[layer];
+    const int K = c->n_activated, lat = c->moe_latent, draws = rows * K;
+    uint8_t *taken = xcalloc((size_t)draws * 3, 1, "device draws"), *want = taken + draws, *raw = want + draws;
+    const float **dev = xcalloc((size_t)draws, sizeof(*dev), "device rows");
+    float *contrib = xmalloc((size_t)draws * lat * sizeof(float), "expert contributions");
+    const int tier = vkt_ready(), rd = tier && rows == 1 && vkt_rd_on();
+    int ndev = 0;
+    if (tier) {
+        double t0 = now_s();
+#ifdef COLI_VULKAN
+        for (int r = 0; r < rows; r++) rt_count(layer, chosen + (size_t)r * K, K);
+#endif
+        ndev = vkt_issue(layer, z, rows, K, chosen, taken);
+        m->t_tier += now_s() - t0;
+        for (int d = 0; d < draws; d++) if (taken[d]) mes_mark(&m->es, layer, chosen[d]);
+    }
+    for (int d = 0; d < draws; d++) want[d] = !taken[d];
+    if (rd && vkt_rd_take(layer, z, rows, K, chosen, NULL, want, raw)) {
+        /* the cache's heat as after the CPU's route: its copy is not the coldest slot at the next eviction */
+        for (int d = 0; d < draws; d++)
+            if (raw[d]) {
+                want[d] = 0; taken[d] = 1;
+                mes_mark(&m->es, layer, chosen[d]); mes_heat_note(&m->es, layer, chosen[d]);
+            }
+    }
+    experts_cpu(m, layer, z, rows, chosen, weights, want, contrib);
+    if (rd) {   /* the second batch beside the shared expert when its reads are whole already */
+        vkt_rd_cpu_done();
+        if (vkt_rd_poll()) vkt_rd_issue(taken, 0);
+    }
+    if (shared) {
+        double t0 = now_s();
+        glu_rows(c, &l->sh_w1, &l->sh_w3, &l->sh_w2, x, rows, shared);
+        m->t_dense += now_s() - t0;
+    }
+    if (rd) {
+        int keep[MOE_TOPK_MAX], nkeep = 0, back = 0;
+        const int how = e55_rd_keep();
+        double t0 = now_s();
+        vkt_rd_issue(taken, 1);
+        m->t_tier += now_s() - t0;
+        for (int d = 0; d < draws; d++) {
+            if (raw[d] && taken[d] &&
+                (how == 1 || how == 2 || (how == 3 && mes_ram_keeps(&m->es, layer, chosen[d], 1))))
+                keep[nkeep++] = chosen[d];
+            raw[d] = raw[d] && !taken[d];   /* its read failed: the CPU's */
+            back += raw[d];
+        }
+        if (back) experts_cpu(m, layer, z, rows, chosen, weights, raw, contrib);
+        if (nkeep) mes_prefetch(&m->es, layer, keep, nkeep, 0, how != 2);
+    }
+    ndev = 0;
+    for (int d = 0; d < draws; d++) ndev += taken[d];
+    if (rows == 1) m->dec_dev += (uint64_t)ndev;
+    if (ndev) {
+        double t0 = now_s();
+        const int joined = vkt_join(dev);
+        m->t_tier += now_s() - t0;
+        if (!joined) {   /* a batch failed (the tier stops): those draws here */
+            experts_cpu(m, layer, z, rows, chosen, weights, taken, contrib);
+            memset(taken, 0, (size_t)draws);
+        }
+    }
+    #pragma omp parallel for schedule(static) if (rows > 1)
+    for (int r = 0; r < rows; r++) {
+        float *zr = zs + (size_t)r * lat;
+        for (int i = 0; i < lat; i++) zr[i] = 0.0f;
+        for (int k = 0; k < K; k++) {
+            const int d = r * K + k;
+            if (taken[d]) {
+                const float w = weights[d], *src = dev[d];
+                for (int i = 0; i < lat; i++) { const float v = w * src[i]; zr[i] += v; }
+            } else {
+                const float *src = contrib + (size_t)d * lat;
+                for (int i = 0; i < lat; i++) zr[i] += src[i];
+            }
+        }
+        if (c->latent_norm) rms_into(zr, zr, l->latent_norm.w, lat, c->norm_eps);
+    }
+    free(contrib); free(dev); free(taken);
+}
+
+/* The routing of `rows` rows from the two routers' logits l0, l1 ([rows][E] each). */
+static void moe_route_rows(const Cfg *c, const Layer *l, const float *l0, const float *l1, int rows, int *chosen,
+                           float *weights) {
+    const int E = c->n_routed, K = c->n_activated;
+    float *scores = xmalloc((size_t)rows * E * sizeof(float), "router scores");
+    #pragma omp parallel for schedule(static) if (rows > 1)
+    for (int r = 0; r < rows; r++)
+        moe_route(c, l, l0 + (size_t)r * E, l1 + (size_t)r * E, scores + (size_t)r * E, chosen + (size_t)r * K,
+                  weights + (size_t)r * K);
+    free(scores);
+}
+
 /* Ernie5_5MoE: routing, fc1 into the latent space, the routed experts weighted and summed there, latent_norm
- * and fc2 after the sum (non-linear, so never per expert), plus the shared expert on the original hidden. */
+ * and fc2 after the sum (non-linear, so never per expert), plus the shared expert on the original hidden. With
+ * the tier streaming a prompt step's cold experts, the whole step is one block, so each expert's rows meet in one
+ * GEMM. */
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
     const Cfg *c = &m->c;
     Layer *l = &m->L[layer];
     const int dim = c->dim, E = c->n_routed, K = c->n_activated, lat = c->moe_latent;
-    for (int r0 = 0; r0 < n; r0 += MOE_ROW_CHUNK) {
-        const int rows = n - r0 < MOE_ROW_CHUNK ? n - r0 : MOE_ROW_CHUNK, draws = rows * K;
+    const double wall0 = now_s(), expert0 = m->t_expert, disk0 = m->es.t_disk, tier0 = m->t_tier;
+    const double dense0 = m->t_dense;
+    const int block = vkt_ready() ? vkt_step_rows(n, MOE_ROW_CHUNK) : MOE_ROW_CHUNK;
+    if (n == 1) m->dec_routes += (uint64_t)K;
+    for (int r0 = 0; r0 < n; r0 += block) {
+        const int rows = n - r0 < block ? n - r0 : block, draws = rows * K;
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
         float *l0 = xmalloc((size_t)rows * E * sizeof(float), "router logits");
         float *l1 = xmalloc((size_t)rows * E * sizeof(float), "router logits");
-        float *scores = xmalloc((size_t)rows * E * sizeof(float), "router scores");
         int *chosen = xmalloc((size_t)draws * sizeof(int), "routed experts");
         float *weights = xmalloc((size_t)draws * sizeof(float), "routing weights");
         wm_mul(l0, &l->router0, xc, rows);
         wm_mul(l1, &l->router1, xc, rows);
-        #pragma omp parallel for schedule(static) if (rows > 1)
-        for (int r = 0; r < rows; r++)
-            moe_route(c, l, l0 + (size_t)r * E, l1 + (size_t)r * E, scores + (size_t)r * E, chosen + (size_t)r * K,
-                      weights + (size_t)r * K);
-        free(scores); free(l1); free(l0);
+        moe_route_rows(c, l, l0, l1, rows, chosen, weights);
+        free(l1); free(l0);
         float *z = xmalloc((size_t)rows * lat * sizeof(float), "latent input");
-        wm_mul(z, &l->fc1, xc, rows);
-
-        /* the distinct experts of the chunk, each with the draws that chose it */
-        int *uniq = xmalloc((size_t)draws * sizeof(int), "routed expert set");
-        int *head = xmalloc((size_t)draws * sizeof(int), "expert draw list");
-        int *tail = xmalloc((size_t)draws * sizeof(int), "expert draw tail");
-        int *count = xmalloc((size_t)draws * sizeof(int), "expert draw count");
-        int *next = xmalloc((size_t)draws * sizeof(int), "expert draw chain");
-        int n_uniq = 0;
-        for (int d = 0; d < draws; d++) {
-            int at = -1;
-            for (int u = 0; u < n_uniq && at < 0; u++) if (uniq[u] == chosen[d]) at = u;
-            next[d] = -1;
-            if (at < 0) { at = n_uniq++; uniq[at] = chosen[d]; head[at] = d; count[at] = 0; }
-            else next[tail[at]] = d;
-            tail[at] = d;
-            count[at]++;
-        }
-        float *contrib = xmalloc((size_t)draws * lat * sizeof(float), "expert contributions");
-        int most = 1;
-        for (int u = 0; u < n_uniq; u++) if (count[u] > most) most = count[u];
-        float *gathered = xmalloc((size_t)most * lat * sizeof(float), "expert inputs");
-        float *down = xmalloc((size_t)most * lat * sizeof(float), "expert outputs");
-        /* at most the cache's slots a batch, so it never evicts itself; the resident first, then the misses as
-         * they land: only the wait moves, each draw's contribution is the same */
-        const int step = m->es.cache[layer].cap < MOE_EXPERT_BATCH ? m->es.cache[layer].cap : MOE_EXPERT_BATCH;
-        const int async = mes_async(&m->es);
-        for (int u0 = 0; u0 < n_uniq; u0 += step) {
-            const int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
-            MesSlot *slot[MOE_EXPERT_BATCH];
-            int pend[MOE_EXPERT_BATCH], state[MOE_EXPERT_BATCH], order[MOE_EXPERT_BATCH], no = 0;
-            mes_slots(&m->es, layer, uniq + u0, ne, slot, async ? pend : NULL, state);
-            for (int want = 0; want < 3; want += 2)
-                for (int u = 0; u < ne; u++)
-                    if ((async ? state[u] : 0) == want) order[no++] = u;
-            for (int j = 0; j < ne; j++) {
-                const int u = order[j];
-                if (async && state[u] == 2) mes_wait(&m->es, pend, u);
-                int at = 0;
-                for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
-                    memcpy(gathered + (size_t)at * lat, z + (size_t)(d / K) * lat, (size_t)lat * sizeof(float));
-                expert_rows(m, slot[u], gathered, count[u0 + u], down);
-                at = 0;
-                for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
-                    const float w = weights[d], *src = down + (size_t)at * lat;
-                    float *dst = contrib + (size_t)d * lat;
-                    for (int i = 0; i < lat; i++) dst[i] = w * src[i];
-                }
-                /* the draws after an expert's first found it resident */
-                m->es.hits += (uint64_t)(count[u0 + u] - 1);
-            }
-        }
-        /* each position's draws summed in rank order, then latent_norm */
-        #pragma omp parallel for schedule(static) if (rows > 1)
-        for (int r = 0; r < rows; r++) {
-            float *zr = z + (size_t)r * lat;
-            for (int i = 0; i < lat; i++) zr[i] = 0.0f;
-            for (int k = 0; k < K; k++) {
-                const float *src = contrib + ((size_t)r * K + k) * lat;
-                for (int i = 0; i < lat; i++) zr[i] += src[i];
-            }
-            if (c->latent_norm) rms_into(zr, zr, l->latent_norm.w, lat, c->norm_eps);
-        }
-        wm_mul(outc, &l->fc2, z, rows);
+        float *zs = xmalloc((size_t)rows * lat * sizeof(float), "latent sum");
         float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
-        glu_rows(c, &l->sh_w1, &l->sh_w3, &l->sh_w2, xc, rows, shared);
+        wm_mul(z, &l->fc1, xc, rows);
+        moe_latent(m, layer, z, rows, chosen, weights, xc, shared, zs);
+        wm_mul(outc, &l->fc2, zs, rows);
         for (int64_t i = 0; i < (int64_t)rows * dim; i++) outc[i] += shared[i];
-        free(shared); free(down); free(gathered); free(contrib);
-        free(next); free(count); free(tail); free(head); free(uniq);
-        free(z); free(weights); free(chosen);
+        free(shared); free(zs); free(z); free(weights); free(chosen);
     }
+    /* the shared expert counted itself (moe_latent) */
+    m->t_dense += (now_s() - wall0) - (m->t_expert - expert0) - (m->es.t_disk - disk0) - (m->t_tier - tier0) -
+                  (m->t_dense - dense0);
 }
+
+#ifdef COLI_VULKAN
+#include "ernie55_chain.h"   /* the layers on the device: e55c_forward, e55c_head */
+#endif
 
 /* ---------------------------------------------------------------- forward -- */
 
@@ -1435,25 +1620,38 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         wm_row_f32(&m->embed, ids[t], row);
         for (int j = 1; j < hc; j++) memcpy(row + (size_t)j * dim, row, (size_t)dim * sizeof(float));
     }
-    int stopped = 0;
-    for (int layer = 0; layer < c->n_layers; layer++) {
+    /* the dense chain runs the layers it holds (all of them, or the first ones), the CPU the rest */
+    int stopped = 0, first = 0;
+#ifdef COLI_VULKAN
+    first = e55c_forward(m, h, n, start_pos, all_rows);
+    if (first < 0) { stopped = 1; first = c->n_layers; }
+    else if (!first) e55c_lower(m, start_pos);   /* the CPU writes the state from start_pos */
+#endif
+    for (int layer = first; layer < c->n_layers; layer++) {
         if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
         float *swap = residual; residual = h; h = swap;
+        double started = now_s();
         hc_pre_rows(c, &l->hc_attn_fn, &l->hc_attn_base, l->hc_attn_scale, &l->attn_norm, residual, post, comb,
                     branch_in, n);
-        double started = now_s();
+        double mid = now_s();
+        m->t_dense += mid - started;
         if (l->dsa) dsa_run(m, layer, branch_in, n, start_pos, branch_out);
         else hca_run(m, layer, branch_in, n, start_pos, branch_out);
-        m->t_attn += now_s() - started;
+        started = now_s();
+        m->t_attn += started - mid;
         hc_post_rows(c, h, branch_out, residual, post, comb, n);
         swap = residual; residual = h; h = swap;
         hc_pre_rows(c, &l->hc_ffn_fn, &l->hc_ffn_base, l->hc_ffn_scale, &l->ffn_norm, residual, post, comb,
                     branch_in, n);
         if (layer < c->first_dense) glu_rows(c, &l->mlp_gate, &l->mlp_up, &l->mlp_down, branch_in, n, branch_out);
-        else moe_run(m, layer, branch_in, n, branch_out);
+        m->t_dense += now_s() - started;
+        if (layer >= c->first_dense) moe_run(m, layer, branch_in, n, branch_out);
+        started = now_s();
         hc_post_rows(c, h, branch_out, residual, post, comb, n);
+        m->t_dense += now_s() - started;
     }
+    double head_started = now_s();
     const int t0 = all_rows ? 0 : n - 1, rows = stopped ? 0 : n - t0;
     #pragma omp parallel for schedule(static) if (rows > 1)
     for (int t = t0; t < t0 + rows; t++) {
@@ -1461,9 +1659,14 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         hc_head_row(m, h + (size_t)t * hc * dim, dst);
         rms_into(dst, dst, m->norm.w, dim, c->norm_eps);
     }
-    if (rows) wm_mul(logits, &m->head, branch_in, rows);
+    int on_device = 0;
+#ifdef COLI_VULKAN
+    on_device = rows && e55c_head(m, branch_in, rows, logits);
+#endif
+    if (rows && !on_device) wm_mul(logits, &m->head, branch_in, rows);
     #pragma omp parallel for schedule(static) if (rows > 1)
     for (int t = 0; t < rows; t++) multimax_row(m, logits + (size_t)t * c->vocab, c->vocab);
+    m->t_head += now_s() - head_started;
     {   /* DUMP=<path>: every logits row this forward computed */
         static FILE *dump;
         static int dump_init;
@@ -1474,6 +1677,9 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         kv_prefix_record(&m->kvp, ids, start_pos, n);
         m->pos += n;
         m->forwards++;
+#ifdef COLI_VULKAN
+        if (n == 1) e55c_tier_step();
+#endif
     }
     free(comb); free(post); free(branch_out); free(branch_in); free(residual); free(h);
 }
@@ -1531,6 +1737,9 @@ static void e55_reset(void *ctx, int rows) {
     m->pos = 0;
     /* paired with the reset: whoever drops the state also forgets what it was built from */
     kv_prefix_clear(&m->kvp);
+#ifdef COLI_VULKAN
+    e55c_lower(m, 0);   /* the device's copies follow the host's */
+#endif
 }
 
 /* A checkpoint after `len` positions. An HCA layer: its window ring and the positions it holds, the latents of
@@ -1642,6 +1851,9 @@ static void e55_ckpt_restore(void *ctx, const void *k, int len) {
     }
     m->pos = len;
     m->kv_hw = len;
+#ifdef COLI_VULKAN
+    e55c_lower(m, len);
+#endif
 }
 
 static uint64_t e55_fingerprint(void *ctx, uint64_t h) {
@@ -1660,6 +1872,212 @@ static int e55_live_reuse(void) {
     return !v || *v != '0';
 }
 
+#ifdef COLI_VULKAN
+/* Is the expert in this layer's slots now (the tier's balance asks)? With decode's raw slots also one the cache is
+ * reading at once (a guess's read, not a lazy one): it stays the CPU's, and is not read twice. */
+static int e55_in_ram(void *ctx, int layer, int e) {
+    Model *m = ctx;
+    return layer >= m->c.first_dense && layer < m->c.n_layers && mes_holds(&m->es, layer, e, vkt_rd_on());
+}
+/* VktConfig.ram_takes (COLI_VK_VRAMIO_KEEP=4): the cache would keep this expert, so its one read is the cache's */
+static int e55_ram_takes(void *ctx, int layer, int e) {
+    Model *m = ctx;
+    return e55_rd_keep() == 4 && layer >= m->c.first_dense && layer < m->c.n_layers &&
+           mes_ram_keeps(&m->es, layer, e, 0);
+}
+/* The tier's host pool took `bytes` of the RAM the expert cache was sized from: fewer slots a layer, top-k at
+ * least (mes_ram_given). */
+static void e55_ram_given(void *ctx, size_t bytes) {
+    Model *m = ctx;
+    int was = 0, now = 0;
+    if (mes_ram_given(&m->es, bytes, mes_slot_bytes(&m->es), &was, &now))
+        fprintf(stderr, "[ernie55] the tier's host pool took %.1f GiB of the RAM the expert cache was sized from: %d "
+                        "slots a layer, not %d\n", bytes / 1073741824.0, now, was);
+}
+/* The tier's streaming (a big prompt step's cold experts on the device): a group of a layer's experts through its
+ * cache as experts_cpu reads them (the misses fetched together), at most the cache's slots, valid until the next
+ * read of the layer. */
+static int e55_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc *srcs, void **h) {
+    Model *m = ctx;
+    MesStore *st = &m->es;
+    if (n > st->cache[layer].cap) n = st->cache[layer].cap;
+    if (n > MES_STEP_MAX) n = MES_STEP_MAX;
+    MesSlot *slot[MES_STEP_MAX];
+    if (n > 0) mes_slots(st, layer, e, n, slot, NULL, NULL);
+    for (int u = 0; u < n; u++) { srcs[u] = e55_slot_src(slot[u]); h[u] = slot[u]; }
+    return n > 0 ? n : 0;
+}
+static int e55_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h) {
+    return e55_load_batch(ctx, layer, &e, 1, src, h) == 1;
+}
+/* A slot handed to the tier stays the cache's: it holds the expert's bytes until a later read of the layer takes
+ * it, after the tier has uploaded them, so there is nothing to give back. */
+static void e55_unhold(void *ctx, void *h) { (void)ctx; (void)h; }
+#ifdef MES_VRAMIO
+static int e55_raw_plan(void *ctx, int layer, int eid, VktRawPlan *p) {
+    return mes_raw_plan(&((Model *)ctx)->es, layer, eid, p);
+}
+static int e55_raw_stripe(void *ctx, int layer, int eid, VktRawPlan *p) {
+    return mes_raw_stripe(&((Model *)ctx)->es, layer, eid, p);
+}
+#endif
+
+/* The tier, after the dense chain placed the trunk (dense: device bytes the engine still puts there after it;
+ * chain: what the chain allocates at its first forward), with the cache's `cap` slots a layer: its history, its
+ * start, and the warm start (COLI_VK_TIER_WARM=0: none, the tier fills as experts pass by). */
+static void e55_tier_start(Model *m, const char *snap, int cap, size_t dense, size_t chain) {
+    const Cfg *c = &m->c;
+    if (!g_vk_ready || c->n_routed < 1 || !vkt_wanted()) return;
+    /* No host pool unless COLI_VK_TIER_HOST asks: this engine computes no routed expert in the chain's frame
+     * (vk_dmoe.h), so the pool's experts went over the bus a step while its RAM came out of the expert cache (10
+     * slots a layer, not 82, on 64 GB): 3.7-4.4 tok/s against 4.6-5.3 without it on a Radeon RX 6900 XT. */
+    setenv("COLI_VK_TIER_HOST", "0", 0);
+    if (c->situ_lbeta <= 0.0f) {
+        fprintf(stderr, "[VK] tier ernie55: activation_situ_linear_beta %g: the device's SiTU-GLU clamps the up "
+                        "projection always; the routed experts stay on the CPU\n", c->situ_lbeta);
+        return;
+    }
+    const VktFmt f = {VKT_SRC_MXFP4_E8M0, 32};
+    const size_t expert = mes_slot_bytes(&m->es), layers = (size_t)(c->n_layers - c->first_dense);
+    /* the DSA layers' caches as a 64k context fills them: zeroed pages the free RAM does not count yet */
+    size_t later = 0;
+    const size_t ctx = c->max_positions < 65536 ? (size_t)c->max_positions : 65536;
+    for (int i = 0; i < c->n_layers; i++)
+        if (m->L[i].dsa) later += ctx * (size_t)(c->mla_kv_lora + c->mla_rope + c->index_head_dim) * sizeof(float);
+    VktConfig vc = {.engine = "ernie55", .layers = c->n_layers, .experts = c->n_routed, .hidden = c->moe_latent,
+                    .inter = c->moe_inter, .topk = c->n_activated, .gate_up = f, .down = f,
+                    .act = VKT_ACT_SITU, .act_a = c->situ_beta, .act_b = c->situ_lbeta,
+                    .max_rows = MOE_ROW_CHUNK * c->n_activated,
+                    .ram_reserve = expert * (size_t)cap * layers, .ram_floor = expert * (size_t)c->n_activated * layers,
+                    .ram_given = e55_ram_given, .ram_later = later, .dense_bytes = dense, .chain_bytes = chain,
+                    .in_ram = e55_in_ram, .ram_takes = e55_ram_takes, .ram_ctx = m,
+                    .load = e55_load, .release = e55_unhold, .load_ctx = m, .load_batch = e55_load_batch};
+#ifdef MES_VRAMIO
+    if (mes_raw_start(&m->es)) {
+        vc.raw_slot = m->es.raw.slot; vc.raw_plan = e55_raw_plan; vc.raw_stripe = e55_raw_stripe;
+    }
+#endif
+    rt_init("ernie55", c->n_layers, c->n_routed);
+    for (int i = 0; i < c->first_dense; i++) rt_drop_row(i);   /* a dense layer routes nothing */
+    rt_drop_row(c->n_layers);
+    const char *up = getenv("COLI_USAGE");
+    if (up && *up) snprintf(g_e55_usage, sizeof g_e55_usage, "%s", up);
+    else snprintf(g_e55_usage, sizeof g_e55_usage, "%s/.coli_usage", snap);
+    int64_t h = rt_load(g_e55_usage);
+    if (h > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)h, g_e55_usage);
+    if (!vkt_init(&vc, rt_counts_all())) { rt_destroy(); g_e55_usage[0] = 0; return; }
+    atexit(vkt_shutdown);
+    const int all = c->n_layers * c->n_routed;
+    int *pl = malloc((size_t)all * sizeof(int)), *pe = malloc((size_t)all * sizeof(int));
+    const char *warm = getenv("COLI_VK_TIER_WARM");
+    const int n = pl && pe && !(warm && *warm == '0') ? vkt_plan(pl, pe, all) : 0;
+    if (n > 0) {
+        static const char *const mat[3] = {"w1", "w3", "w2"}, *const leaf[2] = {"weight", "weight_scale_inv"};
+        const double t0 = now_s();
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int i = 0; i < n; i++) {
+            uint8_t *buf = malloc(expert), *at = buf, *p[E55_EXPERT_TENSORS];
+            if (buf) {
+                for (int k = 0; k < E55_EXPERT_TENSORS; k++) {
+                    char name[192];
+                    snprintf(name, sizeof name, "model.layers.%d.block_sparse_moe.experts.%d.%s.%s", pl[i], pe[i],
+                             mat[k / 2], leaf[k % 2]);
+                    st_read_raw_cap(&m->S, name, at, expert_part_bytes(c, k), 0);
+                    p[k] = at; at += expert_part_bytes(c, k);
+                }
+                VktExpertSrc src = {p[EW1], p[EW3], p[EW2], p[ES1], p[ES3], p[ES2]};
+                vkt_put(pl[i], pe[i], &src);
+            } else vkt_put(pl[i], pe[i], NULL);   /* no memory: the planned slot is given back */
+            free(buf);
+        }
+        vkt_put_done();
+        vkt_warm_report("ernie55", n, now_s() - t0);
+    }
+    free(pl); free(pe);
+}
+#endif
+
+static void e55_turn_done(void *ctx, uint64_t hits, uint64_t miss) {
+    (void)ctx; (void)hits; (void)miss;
+#ifdef COLI_VULKAN
+    if (vkt_ready()) { vkt_report("turn", hits, miss); e55_usage_save(); }
+    e55c_turn();
+#endif
+}
+
+static int e55_on_device(void *ctx, int layer, int expert) {
+    (void)ctx;
+    return vkt_ready() && vkt_resident(layer, expert);
+}
+
+/* E55_STATS=1: a turn's time on stderr, split into what the engine waited for and what it computed, so the turn
+ * says whether the drives (disk), the CPU's experts, the attention or the rest bound it. The parts are disjoint
+ * and sum with `other` to the wall; decode's line is the steps after the prompt alone. */
+static int e55_stats(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("E55_STATS") ? atoi(getenv("E55_STATS")) : 0;
+    return on;
+}
+
+/* A turn's counters where its prompt began (p) and where its decode began (d). */
+static struct { double p_dense, p_head, p_tier, d_dense, d_head, d_tier; uint64_t routes0, dev0; } g_e55_turn;
+
+static void e55_prompt_begin(void *ctx) {
+    const Model *m = ctx;
+    g_e55_turn.p_dense = m->t_dense; g_e55_turn.p_head = m->t_head; g_e55_turn.p_tier = m->t_tier;
+}
+
+static void e55_turn_begin(void *ctx) {
+    const Model *m = ctx;
+    g_e55_turn.d_dense = m->t_dense; g_e55_turn.d_head = m->t_head; g_e55_turn.d_tier = m->t_tier;
+    g_e55_turn.routes0 = m->dec_routes; g_e55_turn.dev0 = m->dec_dev;
+}
+
+static void e55_turn_end(void *ctx, const MsTurn *t) {
+    Model *m = ctx;
+    const MsReq *rq = &t->rq;
+    if (!e55_stats()) return;
+    const uint64_t bytes = m->es.expert_bytes - rq->ebytes0;
+    mes_report_io(&m->es, m->es.miss - rq->miss0, bytes, m->es.t_disk - rq->disk0, t->prefill_bytes, t->prefill_disk,
+                  t->prefill_expert, t->prefill_wall, rq->mir_bytes0, rq->mir_reads0);
+    const double wall = now_s() - rq->turn_started, dk = m->es.t_disk - rq->disk0, ex = m->t_expert - rq->expert0;
+    const double at = m->t_attn - rq->attn0, dn = m->t_dense - g_e55_turn.p_dense, hd = m->t_head - g_e55_turn.p_head;
+    const double tw = m->t_tier - g_e55_turn.p_tier;
+    fprintf(stderr, "[ernie55] time: %.2fs wall | disk %.2f | expert matmul %.2f | attention %.2f | dense %.2f | "
+                    "head %.2f | tier wait %.2f | other %.2f\n", wall, dk, ex, at, dn, hd, tw,
+            wall - dk - ex - at - dn - hd - tw);
+    fprintf(stderr, "[ernie55] prefill: %d rows in %.2fs (%.1f tok/s, the first token after %.2fs)\n", rq->n_prompt,
+            t->prefill_wall, t->prefill_wall > 0 ? rq->n_prompt / t->prefill_wall : 0.0, t->prefill_wall);
+    const uint64_t steps = m->forwards - t->prefill_fwd;
+    const double d_wall = wall - t->prefill_wall, d_dk = dk - t->prefill_disk, d_ex = ex - t->prefill_expert;
+    const double d_at = at - t->prefill_attn, d_dn = m->t_dense - g_e55_turn.d_dense;
+    const double d_hd = m->t_head - g_e55_turn.d_head, d_tw = m->t_tier - g_e55_turn.d_tier;
+    if (steps)
+        fprintf(stderr, "[ernie55] decode: %llu forwards in %.2fs (%.1f ms each, %.2f tok/s) | disk %.2f | expert "
+                        "matmul %.2f | attention %.2f | dense %.2f | head %.2f | tier wait %.2f | other %.2f | %llu "
+                        "misses, %.1f MB\n", (unsigned long long)steps, d_wall, 1e3 * d_wall / (double)steps,
+                (double)steps / d_wall, d_dk, d_ex, d_at, d_dn, d_hd, d_tw,
+                d_wall - d_dk - d_ex - d_at - d_dn - d_hd - d_tw,
+                (unsigned long long)(m->es.miss - rq->miss0 - t->prefill_miss),
+                (double)(bytes - t->prefill_bytes) / 1e6);
+    if (m->dec_routes > g_e55_turn.routes0)
+        fprintf(stderr, "[ernie55] VRAM tier in decode: %llu of %llu routes (%.1f%%)\n",
+                (unsigned long long)(m->dec_dev - g_e55_turn.dev0),
+                (unsigned long long)(m->dec_routes - g_e55_turn.routes0),
+                100.0 * (double)(m->dec_dev - g_e55_turn.dev0) / (double)(m->dec_routes - g_e55_turn.routes0));
+    fprintf(stderr, "[ernie55] memory: RSS %.1f GB (peak %.1f GB)", mes_rss_now() / 1e9, ms_rss_gb());
+#ifdef COLI_VULKAN
+    static double peak;   /* the most the driver counted in use at a turn's end */
+    double used = 0, budget = 0;
+    if (coli_vk_mem_budget(&used, &budget)) {
+        if (used > peak) peak = used;
+        fprintf(stderr, ", device %.2f of %.2f GB in use (peak %.2f)", used, budget, peak);
+    }
+#endif
+    fprintf(stderr, "\n");
+    if (m->es.heat) mes_concentration(&m->es);
+}
+
 static void e55_serve(Model *m, Tok *tokenizer, const char *snap) {
     const Cfg *c = &m->c;
     MsEngine e = {
@@ -1670,41 +2088,65 @@ static void e55_serve(Model *m, Tok *tokenizer, const char *snap) {
         .forward = e55_forward, .prefill = e55_prefill, .prefill_rows = e55_prefill_rows, .reset = e55_reset,
         .ckpt_new = e55_ckpt_new, .ckpt_store = e55_ckpt_store, .ckpt_restore = e55_ckpt_restore,
         .ckpt_io = e55_ckpt_io, .fingerprint = e55_fingerprint, .live_reuse = e55_live_reuse,
+        .prompt_begin = e55_prompt_begin, .turn_begin = e55_turn_begin, .turn_end = e55_turn_end,
+        .turn_done = e55_turn_done, .on_device = e55_on_device,
     };
     ms_serve(&e, tokenizer, snap);
 }
 
 int main(int argc, char **argv) {
     coli_omp_tune_threads("ernie55");
-#if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    fprintf(stderr, "[ernie55] this build has a GPU backend, but ERNIE 5.5's device path is not ported yet: "
+#if defined(COLI_CUDA) && !defined(COLI_VULKAN)
+    fprintf(stderr, "[ernie55] this build has the CUDA backend only, and ERNIE 5.5's device path is Vulkan's (VK=1): "
                     "everything runs on the CPU\n");
 #endif
     const char *snap = getenv("SNAP");
     if (!snap) { fprintf(stderr, "SNAP=<checkpoint dir> is required\n"); return 2; }
     const int serve = getenv("SERVE") && atoi(getenv("SERVE"));
-    int cap = argc > 1 ? coli_arg_int(argv[1], "cache/layer") : 16;
+    int cap = argc > 1 ? coli_arg_int(argv[1], "cache/layer") : 0;
     const char *ref_path = argc > 2 ? argv[2] : NULL;
     if (!ref_path && !serve) {
         fprintf(stderr, "usage: SNAP=<dir> %s <cache slots per layer> <ref.json>   (or SERVE=1 for the serve "
                         "protocol)\n"
-                        "  ref.json: {\"prompt_ids\": [...], \"output_ids\": [...]}; the output ids are the greedy\n"
-                        "  tokens to match. DUMP=<file> writes every logits row computed (f32), E55_PREFILL_CHUNK=k\n"
-                        "  feeds the prompt k tokens a forward.\n", argv[0]);
+                        "  cache slots 0: as many as the free RAM holds (RAM_GB caps it, E55_RAM_KEEP_GB leaves\n"
+                        "  more free). ref.json: {\"prompt_ids\": [...], \"output_ids\": [...]}; the output ids are\n"
+                        "  the greedy tokens to match. DUMP=<file> writes every logits row computed (f32),\n"
+                        "  E55_PREFILL_CHUNK=k feeds the prompt k tokens a forward.\n", argv[0]);
         return 2;
     }
-    if (cap < 1) { fprintf(stderr, "cache/layer must be at least 1\n"); return 2; }
+    if (cap < 0) { fprintf(stderr, "cache/layer must be 0 (sized from the RAM) or more\n"); return 2; }
 
     Model m;
     memset(&m, 0, sizeof(m));
     double started = now_s();
-    model_load(&m, snap, cap);
+    cap = model_load(&m, snap, cap);
     Cfg *c = &m.c;
     int dsa = 0;
     for (int i = 0; i < c->n_layers; i++) dsa += m.L[i].dsa;
     fprintf(stderr, "[ernie55] %d layers (%d HCA, %d DSA), %d experts/layer (%d routed), dim %d, hc %d, window %d, "
                     "%d expert slots/layer — loaded in %.2fs\n", c->n_layers, c->n_layers - dsa, dsa, c->n_routed,
             c->n_activated, c->dim, c->hc_mult, c->window, cap, now_s() - started);
+#ifdef COLI_VULKAN
+    /* After the weights: the device is an option, never a requirement. The device goes before the drivers unload,
+     * after the tier's and the chain's teardown (atexit runs last-registered first). */
+    g_vk_ready = coli_vk_init_env_tier("ernie55", vkt_wanted() && c->n_routed > 0);
+    if (g_vk_ready) {
+        atexit(coli_vk_shutdown);
+        /* The backend's window probe (backend_vulkan.c, vk_window_decide) allocates and frees 9/10 of the heap; the
+         * driver's budget shows those blocks in use for a moment after (1.4 of 15.4 GB free right after the probe on
+         * a Radeon RX 6900 XT, 14.3 100 ms later, all of it after 600 ms), and the chain's fit and the tier's budget
+         * read it now: 700 ms, then until a reading grows by less than 1%, 2 s at most. */
+        size_t was = coli_vk_free_bytes(), now = was;
+        for (int i = 0; i < 20 && (i < 7 || now > was + was / 100); i++) {
+            usleep(100000);
+            was = now;
+            now = coli_vk_free_bytes();
+        }
+    }
+    e55c_start(&m);              /* the trunk on the device, before the tier sizes itself */
+    e55_tier_start(&m, snap, cap, 0, 0);
+    e55c_atexit();               /* after the tier's: the chain goes before the device */
+#endif
     if (serve) {
         const char *slots = getenv("KV_SLOTS");
         if (slots && atoi(slots) > 1)
@@ -1761,10 +2203,14 @@ int main(int argc, char **argv) {
     printf("\n");
     fprintf(stderr, "Matching tokens: %d/%d\n", matched, n_expected);
     fprintf(stderr, "[ernie55] prefill %d tokens in %.2fs | decode %d in %.2fs | experts: %llu hits, %llu misses, "
-                    "%.1f MB read | disk %.2fs, expert matmul %.2fs, attention %.2fs\n", n_prompt, prefill,
-            n_expected, decode, (unsigned long long)m.es.hits, (unsigned long long)m.es.miss, m.es.expert_bytes / 1e6,
-            m.es.t_disk, m.t_expert, m.t_attn);
+                    "%.1f MB read | disk %.2fs, expert matmul %.2fs, attention %.2fs, dense %.2fs, head %.2fs, tier "
+                    "wait %.2fs\n", n_prompt, prefill, n_expected, decode, (unsigned long long)m.es.hits,
+            (unsigned long long)m.es.miss, m.es.expert_bytes / 1e6, m.es.t_disk, m.t_expert, m.t_attn, m.t_dense,
+            m.t_head, m.t_tier);
     mes_mirror_report(&m.es, NULL, NULL);
+#ifdef COLI_VULKAN
+    if (vkt_ready()) { vkt_report("run", m.es.hits, m.es.miss); e55_usage_save(); }
+#endif
     free(logits); free(prompt); free(expected); json_free(root); free(arena); free(text);
     return matched == n_expected ? 0 : 1;
 }

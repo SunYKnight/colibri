@@ -11,6 +11,12 @@ logits row it computed: the prompt's, then one per decode step.
   while seq - window <= index_topk), so the indexer, its top-k and the window merge are exercised, as are the
   HCA window ring and the compressor (groups of 128).
 
+On the device (ERNIE55_VK=1, a VK=1 build and a Vulkan device): the same runs with the dense chain and the expert
+tier on (COLI_VULKAN=1, COLI_VK_CHAIN=1), against the reference within 1e-3 and against the CPU's run row for row
+within 1e-4 of the row's largest logit (the chain gate of tests/vulkan_engines.sh), the same greedy tokens; the
+600-token prompt also in chunks of 7 rows of the chain (its window ring wrapping inside a forward) and one token a
+forward.
+
 Needs torch (the uv line in tools/ernie55_ref.py's header) and a built ./ernie55.
 """
 import json
@@ -55,7 +61,8 @@ def engine(snap, ids, tokens, tmp, **env):
     ref = Path(tmp) / "ref.json"
     ref.write_text(json.dumps({"prompt_ids": ids, "output_ids": tokens}))
     dump = Path(tmp) / f"logits{len(list(Path(tmp).glob('logits*')))}.bin"
-    run_env = dict(os.environ, SNAP=str(snap), DUMP=str(dump), OMP_NUM_THREADS="2", COLI_VULKAN="0", **env)
+    run_env = dict(os.environ, SNAP=str(snap), DUMP=str(dump), OMP_NUM_THREADS="2", COLI_VULKAN="0")
+    run_env.update(env)
     p = subprocess.run([str(ENGINE), "16", str(ref)], env=run_env, capture_output=True, text=True, timeout=600)
     got = [int(t) for t in p.stdout.split()]
     data = np.fromfile(dump, dtype=np.float32)
@@ -108,6 +115,55 @@ class Ernie55Logits(unittest.TestCase):
                 inc, out, err = engine(snap, ids, tokens, tmp, E55_PREFILL_CHUNK=chunk)
                 self.assertEqual(out, tokens, err[-2000:])
                 compare(self, inc, got, f"600 tokens in chunks of {chunk} vs one forward")
+
+
+def close_to_cpu(test, vk, cpu, what):
+    """Every row within 1e-4 of the CPU row's largest |logit|."""
+    rows = min(len(vk), len(cpu))
+    test.assertEqual(len(vk), len(cpu), what)
+    rel = np.abs(vk[:rows] - cpu[:rows]).max(axis=1) / np.abs(cpu[:rows]).max(axis=1)
+    print(f"\n{what}: {rows} rows, max |dlogit| / max |logit| {rel.max():.2e} (row {rel.argmax()})", file=sys.stderr)
+    test.assertLessEqual(float(rel.max()), 1e-4, f"{what}: row {rel.argmax()}")
+
+
+@unittest.skipUnless(os.environ.get("ERNIE55_VK") == "1" and ENGINE.exists() and
+                     (FIXTURE / "model.safetensors").exists(),
+                     "ERNIE55_VK=1, a VK=1 build of ernie55, a Vulkan device and the tiny fixture required")
+class Ernie55Vulkan(unittest.TestCase):
+    def device(self, snap, ids, tokens, tmp, **env):
+        got, out, err = engine(snap, ids, tokens, tmp, COLI_VULKAN="1", COLI_VK_CHAIN="1", COLI_VK_TIER_SYNC="1",
+                               COLI_USAGE=str(Path(tmp) / "usage"), **env)
+        self.assertRegex(err, r"\[VK\] ernie55 chain: [1-9][0-9]* forwards", err[-3000:])
+        self.assertIn("[VK] tier ernie55 run: device", err, err[-3000:])
+        return got, out, err
+
+    def test_chain_and_tier_match_the_cpu_and_the_reference(self):
+        ids, tokens, want = reference(FIXTURE, 40, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu, _, _ = engine(FIXTURE, ids, tokens, tmp)
+            for chunk in ("", "1", "7"):
+                got, out, err = self.device(FIXTURE, ids, tokens, tmp, E55_PREFILL_CHUNK=chunk)
+                self.assertEqual(out, tokens, err[-2000:])
+                compare(self, got, want, f"device, prompt chunks of {chunk or 40} vs reference")
+                close_to_cpu(self, got, cpu, f"device, prompt chunks of {chunk or 40} vs the CPU")
+
+    def test_chain_past_index_topk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "k32"
+            snap.mkdir()
+            for f in FIXTURE.iterdir():
+                if f.name != "config.json":
+                    (snap / f.name).symlink_to(f.resolve())
+            config = json.loads((FIXTURE / "config.json").read_text())
+            config["index_topk"] = 32
+            (snap / "config.json").write_text(json.dumps(config))
+            ids, tokens, want = reference(snap, 600, 8)
+            cpu, _, _ = engine(snap, ids, tokens, tmp)
+            for env in ({}, {"COLI_VK_CHAIN_ROWS": "7"}, {"E55_PREFILL_CHUNK": "1"}):
+                got, out, err = self.device(snap, ids, tokens, tmp, **env)
+                self.assertEqual(out, tokens, err[-2000:])
+                compare(self, got, want, f"device {env}, 600 tokens vs reference")
+                close_to_cpu(self, got, cpu, f"device {env}, 600 tokens vs the CPU")
 
 
 if __name__ == "__main__":

@@ -2566,7 +2566,8 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
     struct { int mode; VkcMhc b; } pc = {mode, *p};
     VkcBind bd[5] = {B(x, 0), B(m, 0), B(hp, mode == 0), B(prm, 0), B(y, mode != 0)};
     uint64_t n = mode == 4 ? (uint64_t)p->n : mode == 2 ? (uint64_t)p->S * p->H * p->D : (uint64_t)p->S * p->D;
-    if (mode == 0 && p->S > 0 && p->H == 4 && mhcd_on(1)) {
+    /* chain_mhcd's split has DeepSeek's factor only (n & 1: ERNIE's goes through chain_mhc) */
+    if (mode == 0 && p->S > 0 && p->H == 4 && !(p->n & 1) && mhcd_on(1)) {
         MhcdPC dc = {0, *p, 0, 0, 0, 0.f, 0.f};
         int ok = record(KC.mhcd, bd, 5, &dc, sizeof dc, (uint32_t)p->S, 1, 1);
         KC.st.mhc_dec += ok;
