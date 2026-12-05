@@ -748,7 +748,7 @@ VK_SPV   += shaders/chain_gemv2.spv
 # sparse attention, the tiled per-head block matmul and the tiled prompt attention beside
 # it (optional at run time)
 VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsattn.spv shaders/chain_hgemm.spv shaders/chain_dsattd.spv shaders/chain_dsattd_v.spv
-VK_SPV   += shaders/chain_mqattn.spv
+VK_SPV   += shaders/chain_mqattn.spv shaders/chain_mqattn_mla.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
 # the router's pick on the device, every MoE engine's kind (vk_chain.h: vkc_route)
@@ -993,6 +993,10 @@ shaders/chain_kda_rows.spv: shaders/chain_kda.comp
 shaders/chain_dsattd_v.spv: shaders/chain_dsattd.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DVALUES $< -o $@
+# chain_mqattn.comp for an absorbed MLA's rows: the values through the latent's dims alone
+shaders/chain_mqattn_mla.spv: shaders/chain_mqattn.comp
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DMLA_VALUES $< -o $@
 shaders/qmatmul_grp_gate_up_qc.spv: shaders/qmatmul_grp_qc.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@

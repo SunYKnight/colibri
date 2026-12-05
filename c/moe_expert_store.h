@@ -883,25 +883,53 @@ static int mes_cap_top(MesStore *st, int ecap) {
     return st->cap_decode > ecap ? st->cap_decode : ecap;
 }
 
-/* A layer's cache of ecap slots, each part's window bytes[part] and ST_DIRECT_ALIGN of slack past it: the slack is
+/* A slot of the cache, empty: each part's window bytes[part] and ST_DIRECT_ALIGN of slack past it, the slack being
  * what lets st_read_range_rep turn an unaligned safetensors range into one aligned O_DIRECT pread instead of
  * bouncing every expert through a scratch buffer. */
+static void mes_slot_make(MesStore *st, const MesCache *cache, MesSlot *s) {
+    memset(s, 0, sizeof *s);
+    s->eid = -1; s->used = 0;
+    for (int i = 0; i < MES_MATS; i++) s->form[i] = -1;
+    s->aux = NULL;
+    for (int part = 0; part < MES_PARTS; part++) {
+        void *window = mes_window(st, (size_t)cache->bytes[part] + ST_DIRECT_ALIGN);
+        s->base[part] = window;
+        s->part[part] = window;   /* until the first read republishes it */
+    }
+}
+
+/* A layer's cache of ecap slots (mes_slot_make). */
 static void mes_cache_init(MesStore *st, int layer, int ecap, const int64_t *bytes) {
     MesCache *cache = &st->cache[layer];
     cache->cap = cache->base = cache->top = ecap; cache->n = 0; cache->routed = 0;
     memcpy(cache->bytes, bytes, sizeof cache->bytes);
     cache->slot = mes_zalloc((size_t)ecap, sizeof(MesSlot), "expert slots");
-    for (int k = 0; k < ecap; k++) {
-        MesSlot *s = &cache->slot[k];
-        s->eid = -1; s->used = 0;
-        for (int i = 0; i < MES_MATS; i++) s->form[i] = -1;
-        s->aux = NULL;
-        for (int part = 0; part < MES_PARTS; part++) {
-            void *window = mes_window(st, (size_t)bytes[part] + ST_DIRECT_ALIGN);
-            s->base[part] = window;
-            s->part[part] = window;   /* until the first read republishes it */
+    for (int k = 0; k < ecap; k++) mes_slot_make(st, cache, &cache->slot[k]);
+}
+
+/* Host RAM the engine gave back after the caches were made (a trunk whose matrices left the RAM for the device):
+ * `bytes` more of slots, the same number in every main layer, each layer at most n_experts. Before the first read
+ * and the first prefetch (the slots' array moves). Returns a main layer's slots after it, 0 when none has any. */
+static int mes_cap_add(MesStore *st, double bytes) {
+    int L = 0, cap = 0;
+    for (int i = 0; i < st->n_main; i++) L += st->cache[i].slot != NULL;
+    const double per = (double)mes_slot_bytes(st) * (L ? L : 1);
+    const int add = bytes > 0 ? (int)(bytes / per) : 0;
+    for (int i = 0; i < st->n_main; i++) {
+        MesCache *lc = &st->cache[i];
+        if (!lc->slot) continue;
+        const int want = lc->top + add < st->n_experts ? lc->top + add : st->n_experts;
+        MesSlot *s = want > lc->top ? realloc(lc->slot, (size_t)want * sizeof(MesSlot)) : NULL;
+        if (s) {
+            lc->slot = s;
+            for (int k = lc->top; k < want; k++) mes_slot_make(st, lc, &lc->slot[k]);
+            lc->cap += want - lc->top;
+            lc->base += want - lc->top;
+            lc->top = want;
         }
+        cap = lc->cap;
     }
+    return cap;
 }
 
 /* Caches for n layers: a draft head's stages may be counted only once the store is open. Before any slot of the

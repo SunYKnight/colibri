@@ -76,11 +76,13 @@ typedef struct {
     VkcBuf *gs, *us, *hs, *ds;
     VkcBuf *cs, *hlist, *dlist;
     VkcBuf *l0d, *zd, *zs, *xd, *pull; /* the host's step: logits and latent rows down, the routed sum up */
+    VkcBuf *hpd, *dsd;                 /* layer by layer: the FFN site's split and the shared expert's rows down */
     VkcBuf *rl, *zl, *rid, *rw, *hid, *ym, *ys; /* the in-frame step: logits, latent, route, experts, the sum */
     VkcBuf *hx, *lg; /* the head's rows up and its logits down */
     ColiVkTensor *head;
     unsigned long long forwards, head_runs, declined, dsteps, dframes;
     double host_ms, dsec, dwait, ddev;
+    unsigned long long lw_fwd, lw_rows; /* prompt forwards layer by layer, their rows */
     /* the routed experts in the frame (e55c_moe): the tier's residents on the device, the rest merged from the
      * host; the step's ids a layer ([L][VKC_DMOE_ROWS][K]) for the tier's books after it, the host's scratch */
     VkcDmoe dm;
@@ -89,6 +91,12 @@ typedef struct {
     float *swt, *contrib, *ysum;
     unsigned long long msteps, mdev, mhost;
     double mpoll_ms;
+    /* E55_LOOKAHEAD (e55c_look_k): the next MoE layer's routers on this layer's FFN input, down beside the route;
+     * the host reads the guess's experts the device does not hold ahead of that layer's route. look[l][k]: the
+     * guess for layer l, its hits counted at l's route */
+    VkcBuf *rlk;
+    int lk, (*look)[VKC_ROUTE_KMAX];
+    unsigned long long look_named, look_hit, look_read;
 } E55Chain;
 
 static E55Chain *g_e55c;
@@ -292,7 +300,8 @@ static int e55c_scratch(E55Chain *ch, const Model *m, int rows) {
            e55c_res(&ch->xd, r * HD, VKC_DOWN) && e55c_res(&ch->rl, dr * 2 * E, VKC_DEV) &&
            e55c_res(&ch->zl, dr * lat, VKC_DEV) && e55c_res(&ch->rid, dr * K, VKC_DOWN) &&
            e55c_res(&ch->rw, dr * K, VKC_DOWN) && e55c_res(&ch->hid, dr * K * ((size_t)c->moe_inter + lat), VKC_DEV) &&
-           e55c_res(&ch->ym, dr * lat, VKC_DEV) && e55c_res(&ch->ys, dr * lat, VKC_DEV);
+           e55c_res(&ch->ym, dr * lat, VKC_DEV) && e55c_res(&ch->ys, dr * lat, VKC_DEV) &&
+           e55c_res(&ch->rlk, 2 * E, VKC_DOWN);
 }
 static size_t e55c_scratch_bytes(E55Chain *ch, const Model *m, int rows) {
     g_e55c_count = 0;
@@ -573,6 +582,19 @@ typedef struct {
     int start, n, pb, nr, cs_mla, cs_grp, LRh;
 } E55cFwd;
 
+/* COLI_VK_MQATTN (1 unless 0): a prompt chunk's HCA attention (8 rows or more) on chain_mqattn.comp (vkc_mqa_attn),
+ * 32 heads of a row a workgroup as two tiled GEMMs over the listed rows they all share (MQA), instead of
+ * chain_dsattn.comp's multiply-add a float read from shared memory: a 1739-row prompt spent 11.3 of its 19.4 s of
+ * device time in that attention on a Radeon RX 6900 XT. Its sums run in another order (the low bits of a prompt's
+ * rows); decode steps keep chain_dsattn, their 64 heads would fill 2 workgroups. */
+static int e55c_mqattn_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("COLI_VK_MQATTN");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
 /* An HCA layer's attention for the chunk, into br. */
 static int e55c_hca(E55Chain *ch, Model *m, int i, const E55cFwd *f) {
     const Cfg *c = &m->c;
@@ -607,7 +629,8 @@ static int e55c_hca(E55Chain *ch, Model *m, int i, const E55cFwd *f) {
                    0,  0,  qrow, 0,      qrow, (int)d->o_sink, 0,      1.0f / sqrtf((float)hd)};
     VkcEw mix = {VKC_EW_HEADMIX, nr * nh * hd, hd, nh, 0, 0, 0, 0, 0, 0, (int)d->o_vha, 1.f};
     VkcHgemv g = {0, nr, G, R, R, 0, 0, qrow, qrow / G, 0, G * R, R, 0, G * R, 1};
-    return vkc_dsv4_attn(ch->q, d->win, d->ckv, ch->hlist, ch->prm, ch->heads, &a) &&
+    return ((nr >= 8 && e55c_mqattn_on() && vkc_mqa_attn(ch->q, d->win, d->ckv, ch->hlist, ch->prm, ch->heads, &a)) ||
+            vkc_dsv4_attn(ch->q, d->win, d->ckv, ch->hlist, ch->prm, ch->heads, &a)) &&
            e55c_rope(ch, ch->heads, nr * nh, nh, rd, hd - rd, qrow, hd, 0, 1) &&
            vkc_ew(ch->mixed, ch->heads, NULL, NULL, ch->prm, &mix) &&
            vkc_matmul(d->gate_o, ch->qr, 0, ch->gate, 0, nr) &&
@@ -660,7 +683,11 @@ static int e55c_dsa(E55Chain *ch, Model *m, int i, const E55cFwd *f) {
     VkcHgemv vb = {0, nr, H, vd, vd, 0, 0, H * row, row, 0, H * vd, vd, 0, 0, 0};
     VkcEw mix = {VKC_EW_HEADMIX, nr * H * vd, vd, H, 0, 0, 0, 0, 0, 0, (int)d->o_vha, 1.f};
     VkcEw gt = {VKC_EW_SIGMUL, nr * H * vd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
-    return vkc_dsv4_attn(ch->q, d->mla, d->mla, ch->dlist, ch->prm, ch->heads, &a) &&
+    /* a prompt chunk's: chain_mqattn's tiled form over the rows every head shares (COLI_VK_MQATTN), its values
+     * through the latent alone, the dims v_b reads (a 1739-row prompt's DSA attention took most of its 11 s) */
+    return ((nr >= 8 && e55c_mqattn_on() &&
+             vkc_mqa_attn_mla(ch->q, d->mla, d->mla, ch->dlist, ch->prm, ch->heads, &a, L)) ||
+            vkc_dsv4_attn(ch->q, d->mla, d->mla, ch->dlist, ch->prm, ch->heads, &a)) &&
            vkc_mla_hgemv(d->v_b, ch->heads, ch->o, NULL, &vb) && vkc_ew(ch->mixed, ch->o, NULL, NULL, ch->prm, &mix) &&
            vkc_ew(ch->mixed, ch->mixed, ch->gate, NULL, NULL, &gt) && vkc_matmul(d->wo, ch->mixed, 0, ch->br, 0, nr);
 }
@@ -682,6 +709,51 @@ static int e55c_glu(E55Chain *ch, const Cfg *c, ColiVkTensor *wg, ColiVkTensor *
  * runs layer i. The tier's books and promotions wait for the step's end (Model.note_hold), since its frames read the
  * residents by address and a promotion may evict one. */
 
+/* E55_LOOKAHEAD=k (0 unless set): a decode step reads the k likeliest experts of the next MoE layer into the RAM
+ * cache while its own layer's experts are computed. The guess is the next layer's routing on this layer's FFN
+ * input, which the device multiplies beside the route (one router matmul a layer). On a Radeon RX 6900 XT with 100
+ * cache slots a layer, k = 4 named routed experts 91% of the time, yet decode ran 6.16 tok/s against 6.41 without:
+ * the reads it moved ahead were mostly ones the step's own misses would have queued as early, and its wrong
+ * guesses took drive time. */
+static int e55c_look_k(int topk) {
+    const char *e = getenv("E55_LOOKAHEAD");
+    const int k = e && *e ? atoi(e) : 0;
+    return k < 0 ? 0 : k > topk ? topk : k > VKC_ROUTE_KMAX ? VKC_ROUTE_KMAX : k;
+}
+/* At `layer`'s route (ids, one row): the guess made for it counted, and the next MoE layer's guess made and read. */
+static void e55c_look(E55Chain *ch, Model *m, int layer, const int *ids) {
+    const Cfg *c = &m->c;
+    const int E = c->n_routed, K = c->n_activated, nx = layer + 1, k = ch->lk;
+    int *had = ch->look[layer];
+    for (int j = 0; j < k && had[0] >= 0; j++) {
+        ch->look_named++;
+        for (int r = 0; r < K; r++) ch->look_hit += ids[r] == had[j];
+    }
+    had[0] = -1; /* counted once: a step without this layer's guess (a prompt's) counts nothing stale */
+    if (nx >= ch->n || nx < c->first_dense) return;
+    const float *lg = vkc_ptr(ch->rlk), *bias = m->L[nx].e_bias.w;
+    const uint32_t *tab = ch->dm.tabh + (size_t)(nx - ch->dm.lo) * E * COLI_VK_XB_ENTRY;
+    float best[VKC_ROUTE_KMAX];
+    int *g = ch->look[nx], rd[VKC_ROUTE_KMAX], nrd = 0;
+    for (int j = 0; j < k; j++) g[j] = -1;
+    for (int e = 0; e < E; e++) { /* the k best by score + bias, as the route orders them */
+        const float v = sigmoidf(lg[e]) + sigmoidf(lg[E + e]) + bias[e];
+        int at = k;
+        while (at > 0 && (g[at - 1] < 0 || v > best[at - 1])) at--;
+        if (at >= k) continue;
+        for (int j = k - 1; j > at; j--) {
+            g[j] = g[j - 1];
+            best[j] = best[j - 1];
+        }
+        g[at] = e;
+        best[at] = v;
+    }
+    for (int j = 0; j < k; j++)
+        if (g[j] >= 0 && !tab[(size_t)g[j] * COLI_VK_XB_ENTRY + 18]) rd[nrd++] = g[j];
+    if (nrd) mes_prefetch(&m->es, nx, rd, nrd, 0, 0);
+    ch->look_read += (unsigned long long)nrd;
+}
+
 /* The step's table, read again or patched when the tier's residents changed. 0: the host's step a layer. */
 static int e55c_moe_ready(E55Chain *ch, Model *m, int rows) {
     const Cfg *c = &m->c;
@@ -700,7 +772,11 @@ static int e55c_moe_ready(E55Chain *ch, Model *m, int rows) {
         ch->swt = malloc(R * K * sizeof(float));
         ch->contrib = malloc(R * K * lat * sizeof(float));
         ch->ysum = malloc(R * lat * sizeof(float));
-        if (!ch->sids || !ch->swt || !ch->contrib || !ch->ysum ||
+        ch->look = malloc((size_t)c->n_layers * sizeof *ch->look);
+        ch->lk = e55c_look_k(c->n_activated);
+        for (int i = 0; ch->look && i < c->n_layers; i++)
+            for (int k = 0; k < VKC_ROUTE_KMAX; k++) ch->look[i][k] = -1;
+        if (!ch->sids || !ch->swt || !ch->contrib || !ch->ysum || !ch->look ||
             !(d->tab = vkc_buf((size_t)d->L * d->E * COLI_VK_XB_ENTRY * sizeof(uint32_t), VKC_DEV))) {
             d->off = 1;
             return 0;
@@ -717,6 +793,7 @@ static int e55c_moe_ready(E55Chain *ch, Model *m, int rows) {
 static int e55c_moe_record(E55Chain *ch, const Cfg *c, int i, int nr, uint64_t g) {
     E55cLayer *d = &ch->L[i];
     const int E = c->n_routed, K = c->n_activated, lat = c->moe_latent, li = i - ch->dm.lo;
+    const int look = ch->lk > 0 && nr == 1 && i + 1 < ch->n && i + 1 >= c->first_dense;
     VkcRoute rt = {nr, E, K, 3, 0, 2 * E, (int)d->o_eb, 1, 0, K, 0, K, 1, 1, 1, 1.f, 1.f, 0.f, 0};
     VkcMoe mp = {0};
     mp.S = nr;
@@ -734,7 +811,8 @@ static int e55c_moe_record(E55Chain *ch, const Cfg *c, int i, int nr, uint64_t g
     VkcEw add = {VKC_EW_ADD, nr * lat, lat, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
     return vkc_matmul(d->router, ch->nrm, 0, ch->rl, 0, nr) && vkc_route(ch->rl, ch->prm, ch->rid, ch->rw, &rt) &&
            vkc_matmul(d->fc1, ch->nrm, 0, ch->zl, 0, nr) && vkc_copy(ch->zd, 0, ch->zl, 0, (size_t)nr * lat) &&
-           vkc_barrier() && vkc_ev_signal(g) &&
+           (!look || vkc_matmul(ch->L[i + 1].router, ch->nrm, 0, ch->rlk, 0, 1)) && vkc_barrier() &&
+           vkc_ev_signal(g) &&
            e55c_glu(ch, c, d->sh_w1, d->sh_w3, d->sh_w2, c->moe_inter, nr, ch->ds) &&
            vkc_moe(ch->zl, ch->rid, ch->rw, ch->dm.tab, ch->hid, ch->ym, &mp) && vkc_barrier() && vkc_ev_wait(g) &&
            vkc_ew(ch->ym, ch->ym, ch->zs, NULL, NULL, &add) &&
@@ -774,6 +852,7 @@ static int e55c_moe_host(E55Chain *ch, Model *m, int layer, int nr, uint64_t g, 
             }
         }
         for (int r = 0; r < nr; r++) rt_count(layer, ids + (size_t)r * K, K);
+        if (nr == 1 && ch->lk > 0) e55c_look(ch, m, layer, ids);
         if (nr == 1) {
             m->dec_routes += (uint64_t)K;
             m->dec_dev += (uint64_t)dev;
@@ -965,35 +1044,39 @@ static size_t e55c_pull_plan(E55Chain *ch, Model *m, int start, int E, E55cPull 
     }
     return n;
 }
-static int e55c_pull(E55Chain *ch, Model *m, int start, int E, const E55cPull *pl) {
+/* Layer i's part of the pull (a forward layer by layer records it in the layer's last frame). */
+static int e55c_pull_layer(E55Chain *ch, Model *m, int i, int start, int E, const E55cPull *pl) {
     const Cfg *c = &m->c;
     const int hd = c->head_dim, W = ch->W, q0 = E - W > start ? E - W : start;
+    const E55cLayer *d = &ch->L[i];
     int ok = 1;
-    for (int i = 0; ok && i < ch->n; i++) {
-        const E55cLayer *d = &ch->L[i];
-        if (!m->L[i].dsa) {
-            const int r = c->compress_ratio[i], s0 = E - r > start ? E - r : start, g0 = start / r, ng = E / r - g0;
-            const int nq = E - q0, ns = E - s0;
-            VkcRegion *rg = malloc((size_t)(nq > 2 * ns ? nq : 2 * ns) * sizeof *rg);
-            if (!rg) return 0;
-            for (int q = q0; q < E; q++)
-                rg[q - q0] = (VkcRegion){pl[i].win + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
-            ok = vkc_copy_regions(ch->pull, d->win, rg, nq);
-            if (ok && ng > 0) ok = vkc_copy(ch->pull, pl[i].ckv, d->ckv, (size_t)g0 * hd, (size_t)ng * hd);
-            for (int q = s0; q < E; q++) {
-                const size_t slot = (size_t)(q % r) * hd;
-                rg[2 * (q - s0)] = (VkcRegion){pl[i].slot + (size_t)(q - s0) * 2 * hd, slot, (size_t)hd};
-                rg[2 * (q - s0) + 1] =
-                    (VkcRegion){pl[i].slot + (size_t)(q - s0) * 2 * hd + hd, (size_t)r * hd + slot, (size_t)hd};
-            }
-            ok = ok && vkc_copy_regions(ch->pull, d->ring, rg, 2 * ns);
-            free(rg);
-        } else {
-            const size_t row = (size_t)c->mla_kv_lora + c->mla_rope, ihd = c->index_head_dim;
-            ok = vkc_copy(ch->pull, pl[i].mla, d->mla, (size_t)start * row, (size_t)(E - start) * row) &&
-                 vkc_copy(ch->pull, pl[i].ikey, d->ikey, (size_t)start * ihd, (size_t)(E - start) * ihd);
+    if (!m->L[i].dsa) {
+        const int r = c->compress_ratio[i], s0 = E - r > start ? E - r : start, g0 = start / r, ng = E / r - g0;
+        const int nq = E - q0, ns = E - s0;
+        VkcRegion *rg = malloc((size_t)(nq > 2 * ns ? nq : 2 * ns) * sizeof *rg);
+        if (!rg) return 0;
+        for (int q = q0; q < E; q++)
+            rg[q - q0] = (VkcRegion){pl[i].win + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
+        ok = vkc_copy_regions(ch->pull, d->win, rg, nq);
+        if (ok && ng > 0) ok = vkc_copy(ch->pull, pl[i].ckv, d->ckv, (size_t)g0 * hd, (size_t)ng * hd);
+        for (int q = s0; q < E; q++) {
+            const size_t slot = (size_t)(q % r) * hd;
+            rg[2 * (q - s0)] = (VkcRegion){pl[i].slot + (size_t)(q - s0) * 2 * hd, slot, (size_t)hd};
+            rg[2 * (q - s0) + 1] =
+                (VkcRegion){pl[i].slot + (size_t)(q - s0) * 2 * hd + hd, (size_t)r * hd + slot, (size_t)hd};
         }
+        ok = ok && vkc_copy_regions(ch->pull, d->ring, rg, 2 * ns);
+        free(rg);
+    } else {
+        const size_t row = (size_t)c->mla_kv_lora + c->mla_rope, ihd = c->index_head_dim;
+        ok = vkc_copy(ch->pull, pl[i].mla, d->mla, (size_t)start * row, (size_t)(E - start) * row) &&
+             vkc_copy(ch->pull, pl[i].ikey, d->ikey, (size_t)start * ihd, (size_t)(E - start) * ihd);
     }
+    return ok;
+}
+static int e55c_pull(E55Chain *ch, Model *m, int start, int E, const E55cPull *pl) {
+    int ok = 1;
+    for (int i = 0; ok && i < ch->n; i++) ok = e55c_pull_layer(ch, m, i, start, E, pl);
     return ok;
 }
 static void e55c_pull_apply(E55Chain *ch, Model *m, int start, int E, const E55cPull *pl) {
@@ -1035,6 +1118,175 @@ static void e55c_off(E55Chain *ch, const char *why) {
             why);
 }
 
+/* ---- a prompt layer by layer ------------------------------------------------------------------------------------
+ * A prompt of more chunks than one ran every layer for each chunk, so each chunk fetched a layer's routed experts
+ * again (the RAM cache, the drives, the tier's streaming slots): a chunk of 256 rows routes 2560 rows over 512
+ * experts, five an expert, below the tier's streaming threshold, so the CPU read and multiplied nearly every expert
+ * of every layer once a chunk. E55_CHAIN_LAYERWISE (1 unless 0) runs such a prompt layer by layer instead, as
+ * deepseek_v41_chain.h's v41c_lw does: layer i over every chunk in order, then the routed experts once for all the
+ * forward's rows (moe_latent: one big step, each cold expert streamed to the device once a layer), then layer i + 1.
+ * A chunk's frame of layer i first finishes layer i - 1's FFN branch (fc2 of the routed sum plus the shared
+ * expert's rows, mHC post), then runs layer i up to its FFN site, the shared expert, the routers and fc1. Between
+ * frames the host keeps, a row: the streams after the attention's post, the FFN site's split, the shared expert's
+ * rows, the latent and the routed sum, and the routes (a chunk's are routed as its frame comes back). Causality
+ * holds: a chunk's attention reads its own layer's window ring, compressor groups and DSA rows of the chunks before
+ * it, which ran first. The device's ops are the chunk-by-chunk ones on the same rows; what changes is the tier's
+ * choice per expert (streamed to the device, or the CPU's) with more rows at once, and with it the last bits. */
+static int e55c_lw_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("E55_CHAIN_LAYERWISE");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+/* floats from src to dst, a big copy over the threads (a chunk's streams are 64 KiB a row) */
+static void e55c_rows_copy(float *dst, const float *src, size_t floats) {
+    const size_t piece = (size_t)1 << 18;
+    const long np = (long)((floats + piece - 1) / piece);
+    #pragma omp parallel for schedule(static) if (np > 4)
+    for (long p = 0; p < np; p++) {
+        const size_t a = (size_t)p * piece, b = a + piece < floats ? a + piece : floats;
+        memcpy(dst + a, src + a, (b - a) * sizeof(float));
+    }
+}
+
+/* E55_STREAM_AHEAD's read-ahead, layer by layer: a chunk's routes (pick) counted into cnt, the layer's so far; with
+ * chunks of the layer still to come, the experts those routes take past the tier's streaming threshold and the
+ * device does not hold, the most routed first, are the layer's plan (mes_plan): the reader pool reads them while
+ * the other chunks' frames run, and each is streamed whatever the later rows route, so no read is for nothing. */
+static void e55c_ahead(Model *m, int layer, const int *pick, int nr, int *cnt, int more) {
+    const int NR = m->c.n_routed, R = vkt_stream_rows();
+    for (size_t d = 0; d < (size_t)nr * m->c.n_activated; d++)
+        if (pick[d] >= 0 && pick[d] < NR) cnt[pick[d]]++;
+    int *ids = more && R > 0 ? malloc((size_t)NR * sizeof(int)) : NULL, n = 0;
+    if (!ids) return;
+    for (int e = 0; e < NR; e++) {
+        if (cnt[e] < R || vkt_resident(layer, e)) continue;
+        int at = n++;
+        while (at > 0 && cnt[ids[at - 1]] < cnt[e]) {
+            ids[at] = ids[at - 1];
+            at--;
+        }
+        ids[at] = e;
+    }
+    mes_plan(&m->es, layer, ids, n);
+    free(ids);
+}
+
+/* The forward's layers layer by layer in chunks of `rows`: xm gets every row's streams after the last layer. 1 done,
+ * 0 a served prompt's STOP or CANCEL, -1 a frame failed, 2 not taken (no host memory: nothing ran). */
+static int e55c_lw(Model *m, E55Chain *ch, const float *h, int n, int start, int rows, E55cFwd *f,
+                   const E55cPull *pl, float *xm) {
+    const Cfg *c = &m->c;
+    const int L = ch->n, D = c->dim, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, NR = c->n_routed;
+    const int lat = c->moe_latent, K = c->n_activated, E = start + n, nch = (n + rows - 1) / rows;
+    float *hs = malloc((size_t)n * hr * sizeof(float)), *dsv = malloc((size_t)n * D * sizeof(float));
+    float *zl = malloc((size_t)n * lat * sizeof(float)), *zsum = malloc((size_t)n * lat * sizeof(float));
+    float *weights = malloc((size_t)n * K * sizeof(float));
+    int *chosen = malloc((size_t)n * K * sizeof(int));
+    int *cnt = g_e55_sa_on && vkt_ready() ? calloc((size_t)NR, sizeof(int)) : NULL;
+    int ret = hs && dsv && zl && zsum && weights && chosen && (cnt || !g_e55_sa_on || !vkt_ready()) ? 1 : 2;
+    VkcStats s0, s1;
+    VktStepTimes q0, q1;
+    vkc_stats(&s0);
+    vkt_step_times(&q0);
+    const double t0 = now_s(), e0 = m->t_expert, k0 = m->es.t_disk;
+    double frames = 0, routed = 0;
+    for (int i = 0; i <= L && ret == 1; i++) {
+        /* the layer before left its FFN branch to this layer's frames; i == L: only that, for the last layer */
+        const int pend = i > 0 && i - 1 >= c->first_dense, moe = i < L && i >= c->first_dense;
+        if (i == L && !pend) break;
+        E55cLayer *d = i < L ? &ch->L[i] : NULL;
+        const Layer *l = i < L ? &m->L[i] : NULL;
+        if (cnt) memset(cnt, 0, (size_t)NR * sizeof(int));
+        const double tf = now_s();
+        for (int k = 0; k < nch && ret == 1; k++) {
+            if (coli_prompt_break()) {
+                ret = 0;
+                break;
+            }
+            const int c0 = k * rows, nr = n - c0 < rows ? n - c0 : rows, last = k == nch - 1;
+            f->pb = start + c0;
+            f->nr = nr;
+            int ok = vkc_begin() && vkc_write(ch->xs, 0, (i == 0 ? h : xm) + (size_t)c0 * HD, (size_t)nr * HD * 4);
+            if (ok && pend) {
+                memcpy(vkc_ptr(ch->zs), zsum + (size_t)c0 * lat, (size_t)nr * lat * sizeof(float));
+                ok = vkc_write(ch->hpf, 0, hs + (size_t)c0 * hr, (size_t)nr * hr * 4) &&
+                     vkc_write(ch->ds, 0, dsv + (size_t)c0 * D, (size_t)nr * D * 4) &&
+                     vkc_matmul(ch->L[i - 1].fc2, ch->zs, 0, ch->fo, 0, nr) && e55c_post(ch, c, ch->hpf, nr, 1);
+            }
+            if (ok && i < L) {
+                ok = e55c_tables(ch, m, f) && (i > 0 || k > 0 || e55c_sync(ch, m, start)) &&
+                     e55c_pre(ch, c, d->fna, d->o_hca, ch->hpa, d->o_an, nr) &&
+                     (l->dsa ? e55c_dsa(ch, m, i, f) : e55c_hca(ch, m, i, f)) && e55c_post(ch, c, ch->hpa, nr, 0) &&
+                     e55c_pre(ch, c, d->fnf, d->o_hcf, ch->hpf, d->o_fn, nr);
+                if (ok && !moe)
+                    ok = e55c_glu(ch, c, d->mlp_gate, d->mlp_up, d->mlp_down, c->inter, nr, ch->br) &&
+                         e55c_post(ch, c, ch->hpf, nr, 0);
+                else if (ok)
+                    ok = e55c_glu(ch, c, d->sh_w1, d->sh_w3, d->sh_w2, c->moe_inter, nr, ch->ds) &&
+                         vkc_matmul(d->router, ch->nrm, 0, ch->l0d, 0, nr) &&
+                         vkc_matmul(d->fc1, ch->nrm, 0, ch->zd, 0, nr) &&
+                         vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
+                         vkc_copy(ch->dsd, 0, ch->ds, 0, (size_t)nr * D);
+                if (ok && last) ok = e55c_pull_layer(ch, m, i, start, E, pl);
+            }
+            ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_submit(0);
+            if (ok && moe && last && cnt) { /* the tier's slots filled while the layer's last frame runs */
+                const MesPlan *pa = &m->es.plan;
+                if (pa->layer == i && pa->n > 0) vkt_stream_prefetch_ids(i, pa->want, pa->n);
+                else vkt_stream_prefetch(i, n);
+            }
+            if (!(ok && vkc_finish())) {
+                ret = -1;
+                break;
+            }
+            e55c_rows_copy(xm + (size_t)c0 * HD, vkc_ptr(ch->xd), (size_t)nr * HD);
+            if (moe) {
+                const float *lg = vkc_ptr(ch->l0d);
+                memcpy(hs + (size_t)c0 * hr, vkc_ptr(ch->hpd), (size_t)nr * hr * sizeof(float));
+                e55c_rows_copy(dsv + (size_t)c0 * D, vkc_ptr(ch->dsd), (size_t)nr * D);
+                e55c_rows_copy(zl + (size_t)c0 * lat, vkc_ptr(ch->zd), (size_t)nr * lat);
+                moe_route_rows(c, l, lg, lg + NR, 2 * NR, nr, chosen + (size_t)c0 * K, weights + (size_t)c0 * K);
+                if (cnt) e55c_ahead(m, i, chosen + (size_t)c0 * K, nr, cnt, !last);
+            }
+        }
+        frames += now_s() - tf;
+        if (ret == 1 && moe) { /* the routed experts, once for the layer's rows */
+            const double tm = now_s();
+            moe_latent(m, i, zl, n, chosen, weights, NULL, NULL, zsum);
+            routed += now_s() - tm;
+        }
+    }
+    if (m->es.plan.layer >= 0) mes_plan_end(&m->es); /* a forward stopped between two chunks leaves a plan */
+    if (ret == 1) {
+        vkc_stats(&s1);
+        vkt_step_times(&q1);
+        ch->lw_fwd++;
+        ch->lw_rows += (unsigned long long)n;
+        const double ex = m->t_expert - e0, dk = m->es.t_disk - k0;
+        fprintf(stderr,
+                "[VK] ernie55 chain: a prompt forward of %d rows layer by layer in %d chunks of %d: %.2f s | frames "
+                "%.2f s (%.2f s of them on the device) | routed experts %.2f s: the tier's loads %.2f s, "
+                "conversions %.2f, commits %.2f, sub-batches recorded %.2f, waits %.2f, device %.2f; the CPU's "
+                "experts %.2f s, disk %.2f s\n",
+                n, nch, rows, now_s() - t0, frames, (s1.frame_ms - s0.frame_ms) / 1e3, routed,
+                (q1.load_ms - q0.load_ms) / 1e3, (q1.conv_ms - q0.conv_ms) / 1e3, (q1.commit_ms - q0.commit_ms) / 1e3,
+                (q1.submit_ms - q0.submit_ms) / 1e3, (q1.wait_ms - q0.wait_ms) / 1e3,
+                (q1.dev_ms - q0.dev_ms) / 1e3, ex, dk);
+    }
+    free(hs);
+    free(dsv);
+    free(zl);
+    free(zsum);
+    free(weights);
+    free(chosen);
+    free(cnt);
+    return ret;
+}
+
 /* The chain's layers (0..n-1) for n rows of streams h at positions start..: the streams after its last layer back
  * into h (every row when `all` or when CPU layers follow, else the last). Returns the layers that ran; 0 = not
  * taken (h untouched: the CPU runs every layer), -1 = a served prompt's STOP or CANCEL between two layers (the
@@ -1060,19 +1312,25 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
         e55c_off(ch, "device memory for the KV mirrors refused");
         return 0;
     }
-    /* chunk rows: the scratch's, and as many as the indexer's scores of the whole context take */
+    /* chunk rows: the scratch's, and as many as the indexer's scores of the whole context take; the scores' scratch
+     * grows to the chunk first (a 32k context's scores of 256 rows are 32 MiB, and chunks of 64 rows ran the
+     * prompt's GEMMs at a quarter of their rows) */
     int rows = n < ch->rows ? n : ch->rows;
     if (E - ch->W > 0 && (long long)rows * (E - ch->W) > ch->iscw) {
-        const int fit = (int)(ch->iscw / (E - ch->W));
-        if (fit >= 1) rows = fit;
+        const long long want = (long long)rows * (E - ch->W);
+        if (want <= INT_MAX && vkc_reserve(&ch->isc, (size_t)want * 4, VKC_DEV)) ch->iscw = (int)want;
         else {
-            const size_t want = (size_t)(E - ch->W) * 2;
-            if (vkc_reserve(&ch->isc, want * 4, VKC_DEV)) {
-                ch->iscw = (int)want;
-                rows = 1;
-            } else {
-                e55c_off(ch, "device memory for the indexer's scores refused");
-                return 0;
+            const int fit = (int)(ch->iscw / (E - ch->W));
+            if (fit >= 1) rows = fit;
+            else {
+                const size_t one = (size_t)(E - ch->W) * 2;
+                if (vkc_reserve(&ch->isc, one * 4, VKC_DEV)) {
+                    ch->iscw = (int)one;
+                    rows = 1;
+                } else {
+                    e55c_off(ch, "device memory for the indexer's scores refused");
+                    return 0;
+                }
             }
         }
     }
@@ -1088,7 +1346,11 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
      * of the sum's read-modify-write crossed the bus (3.4 ms a layer of a decode step on a Radeon RX 6900 XT) */
     float *zsum = malloc((size_t)rows * c->moe_latent * sizeof(float));
     const size_t pn = pl ? e55c_pull_plan(ch, m, start, E, pl) : 0;
-    int ok = pl && outs && chosen && weights && zsum && vkc_reserve(&ch->pull, (pn ? pn : 1) * 4, VKC_DOWN);
+    const int hr = 2 * c->hc_mult + c->hc_mult * c->hc_mult;
+    const int lw = prompt && n > rows && e55c_lw_on();
+    int ok = pl && outs && chosen && weights && zsum && vkc_reserve(&ch->pull, (pn ? pn : 1) * 4, VKC_DOWN) &&
+             (!lw || (vkc_reserve(&ch->hpd, (size_t)rows * hr * 4, VKC_DOWN) &&
+                      vkc_reserve(&ch->dsd, (size_t)rows * c->dim * 4, VKC_DOWN)));
     if (!ok) {
         free(pl);
         free(outs);
@@ -1104,7 +1366,18 @@ static int e55c_forward(Model *m, float *h, int n, int start, int all) {
     const double fwd0 = now_s();
     int stopped = 0;
     E55cFwd f = {start, n, 0, 0, 0, 0, 0};
-    for (int c0 = 0; ok && c0 < n && !stopped; c0 += rows) {
+    int lwr = 2; /* layer by layer: 1 done, 0 stopped, -1 a frame failed, 2 not taken */
+    if (lw) {
+        float *xm = all ? outs : malloc((size_t)n * HD * sizeof(float));
+        if (xm) lwr = e55c_lw(m, ch, h, n, start, rows, &f, pl, xm);
+        if (lwr == 1 && !all) memcpy(outs, xm + (size_t)(n - 1) * HD, (size_t)HD * sizeof(float));
+        if (!all) free(xm);
+        if (lwr == 2)
+            fprintf(stderr, "[VK] ernie55 chain: no host memory for %d rows layer by layer; chunk by chunk\n", n);
+        stopped = lwr == 0;
+        ok = lwr != -1;
+    }
+    for (int c0 = 0; lwr == 2 && ok && c0 < n && !stopped; c0 += rows) {
         if (coli_prompt_break()) {
             stopped = 1;
             break;
@@ -1266,6 +1539,12 @@ static void e55c_turn(void) {
             "[VK] ernie55 chain: a decode turn of %llu steps: %.1f submissions, %.2f ms waiting for the device, "
             "%.2f ms of frames on the device, %.1f ms of routed experts on the host a step\n",
             ch->dsteps, ch->dframes / ns, ch->dwait / ns, ch->ddev / ns, ch->host_ms / ns);
+    if (ch->look_named)
+        fprintf(stderr,
+                "[VK] ernie55 chain: lookahead (E55_LOOKAHEAD=%d): %.1f%% of its guesses routed, %.1f experts read "
+                "ahead a step\n",
+                ch->lk, 100.0 * (double)ch->look_hit / (double)ch->look_named, (double)ch->look_read / ns);
+    ch->look_named = ch->look_hit = ch->look_read = 0;
     ch->dsteps = ch->dframes = 0;
     ch->dsec = ch->dwait = ch->ddev = ch->host_ms = 0;
     g_e55c_tier_steps = 0;
@@ -1281,6 +1560,9 @@ static void e55c_report(void) {
             "frame %.1f ms; the head on the device %llu times; %llu forwards declined\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, st.dev_bytes / 1048576.0, st.slices,
             st.frame_max_ms, ch->head_runs, ch->declined);
+    if (ch->lw_fwd)
+        fprintf(stderr, "[VK] ernie55 chain: %llu prompt forwards layer by layer (%llu rows)\n", ch->lw_fwd,
+                ch->lw_rows);
     if (ch->msteps)
         fprintf(stderr,
                 "[VK] ernie55 chain: %llu MoE layer steps with the routed experts in the frame: %llu routes on the "

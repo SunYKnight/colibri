@@ -30,6 +30,9 @@
 #include <math.h>
 #include <errno.h>
 #include <time.h>
+#ifdef __GLIBC__
+#include <malloc.h>      /* malloc_trim: a freed trunk's heap pages back to the kernel */
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -40,6 +43,7 @@
 #include "json.h"
 #include "st.h"
 #include "quant.h"
+#include "mxfp4_rows.h"        /* the routed experts the CPU computes in one region (E55_FP4_KERNEL) */
 #include "sparse_attn.h"
 #include "omp_tune.h"
 #include "hyper_connections.h"
@@ -238,9 +242,28 @@ static int block_side(int n, int blocks) {
     return side > 0 && (n + side - 1) / side == blocks ? side : 0;
 }
 
+/* Every matrix wm_load read, by name (E55_HOST_TRUNK, e55_trunk_drop): one the dense chain holds on the device can
+ * leave the RAM and come back from its file when the CPU needs it after all. */
+typedef struct { WM *w; char name[192]; int gone; } E55Mat;
+static E55Mat *g_mats;
+static int g_nmats, g_cmats;
+static void e55_mat_note(WM *w, const char *name) {
+    for (int i = 0; i < g_nmats; i++)
+        if (g_mats[i].w == w) return;
+    if (g_nmats == g_cmats) {
+        g_cmats = g_cmats ? 2 * g_cmats : 1024;
+        g_mats = realloc(g_mats, (size_t)g_cmats * sizeof *g_mats);
+        if (!g_mats) { fprintf(stderr, "OOM allocating the matrix list\n"); exit(1); }
+    }
+    g_mats[g_nmats].w = w;
+    snprintf(g_mats[g_nmats].name, sizeof g_mats[g_nmats].name, "%s", name);
+    g_mats[g_nmats++].gone = 0;
+}
+
 /* `name` is the full tensor name; its scale is `name` + "_scale_inv" whether or not it ends in ".weight"
  * (`linear_o_group_proj` has no suffix: its scale is `linear_o_group_proj_scale_inv`). */
 static void wm_load(shards *S, WM *w, const char *name, int O, int I) {
+    e55_mat_note(w, name);
     st_tensor *t = st_find(S, name);
     if (!t) st_die_missing(S, name);
     tensor_shape_check(t, name, O, I);
@@ -590,10 +613,13 @@ static void e55_store_open(Model *m, const char *snap) {
 }
 
 /* The host RAM a forward of n rows takes beside the weights and the cache: its own buffers a row (the streams and
- * their copy, a sublayer's input and output, the hc mixes); the sublayers' scratch is not counted. */
+ * their copy, a sublayer's input and output, the hc mixes) and a MoE step's over all of them (the latent and its
+ * sum, each draw's contribution and the tier's row of it, as moe_latent and the dense chain's layer by layer hold
+ * them); the sublayers' other scratch is not counted. */
 static double e55_forward_bytes(const Cfg *c, int n) {
     const size_t hc = (size_t)c->hc_mult, row = 2 * hc * (size_t)c->dim + 2 * (size_t)c->dim + hc + hc * hc;
-    return (double)n * (double)(row * sizeof(float));
+    const size_t moe = (2 + 2 * (size_t)c->n_activated) * (size_t)c->moe_latent + (size_t)c->dim + 2 * hc + hc * hc;
+    return (double)n * (double)((row + moe) * sizeof(float));
 }
 
 /* The expert cache's slots a layer when the command line leaves it to the engine (0): the host RAM free once the
@@ -667,6 +693,26 @@ static void hc_site_load(shards *S, const Cfg *c, const char *prefix, WF *fn, WF
         scale[k] = a.w[0];
         free(a.w);
     }
+}
+
+/* A DSA layer's kv_b_proj per head [qk_nope rows | v rows] x kv_lora, split into k_b and v_b once and kept in f32. */
+static void dsa_kvb_load(Model *m, int i) {
+    const Cfg *c = &m->c;
+    Layer *l = &m->L[i];
+    const int H = c->mla_heads, L = c->mla_kv_lora, nope = c->mla_nope, vd = c->mla_v;
+    char name[192];
+    snprintf(name, sizeof name, "model.layers.%d.self_attn.kv_b_proj.weight", i);
+    WM kvb;
+    wm_load(&m->S, &kvb, name, H * (nope + vd), L);
+    l->k_b = xmalloc((size_t)H * nope * L * sizeof(float), "k_b");
+    l->v_b = xmalloc((size_t)H * vd * L * sizeof(float), "v_b");
+    for (int h = 0; h < H; h++) {
+        for (int r = 0; r < nope; r++)
+            wm_row_f32(&kvb, (int64_t)h * (nope + vd) + r, l->k_b + ((size_t)h * nope + r) * L);
+        for (int r = 0; r < vd; r++)
+            wm_row_f32(&kvb, (int64_t)h * (nope + vd) + nope + r, l->v_b + ((size_t)h * vd + r) * L);
+    }
+    free(kvb.w); free(kvb.s);
 }
 
 /* Returns the expert cache's slots a layer: ecap, or the free RAM's (e55_cap_auto) when ecap is 0. */
@@ -753,19 +799,7 @@ static int model_load(Model *m, const char *snap, int ecap) {
             wm_load(&m->S, &l->wo, NAME0("o_proj.weight"), dim, H * vd);
             wf_load(&m->S, &l->sink, NAME0("core_attention.softmax_offset"), H);
             l->vha = vha_fold(&m->S, prefix, H);
-            {   /* per head [qk_nope rows | v rows] x kv_lora, split once and kept in f32 */
-                WM kvb;
-                wm_load(&m->S, &kvb, NAME0("kv_b_proj.weight"), H * (nope + vd), L);
-                l->k_b = xmalloc((size_t)H * nope * L * sizeof(float), "k_b");
-                l->v_b = xmalloc((size_t)H * vd * L * sizeof(float), "v_b");
-                for (int h = 0; h < H; h++) {
-                    for (int r = 0; r < nope; r++)
-                        wm_row_f32(&kvb, (int64_t)h * (nope + vd) + r, l->k_b + ((size_t)h * nope + r) * L);
-                    for (int r = 0; r < vd; r++)
-                        wm_row_f32(&kvb, (int64_t)h * (nope + vd) + nope + r, l->v_b + ((size_t)h * vd + r) * L);
-                }
-                free(kvb.w); free(kvb.s);
-            }
+            dsa_kvb_load(m, i);
             wm_load(&m->S, &l->idx_wq_b, NAME0("core_attention.indexer.wq_b.weight"), inh * ihd, c->mla_q_lora);
             wm_load(&m->S, &l->idx_wk, NAME0("core_attention.indexer.wk.weight"), ihd, dim);
             wf_load(&m->S, &l->idx_knorm_w, NAME0("core_attention.indexer.k_norm.weight"), ihd);
@@ -1341,6 +1375,91 @@ static void expert_rows(Model *m, const MesSlot *s, const float *z, int rows, fl
 #define MOE_EXPERT_BATCH 32
 #define MOE_ROW_CHUNK 1024
 
+/* E55_FP4_KERNEL (1 unless 0): the routed experts the CPU computes go through mxfp4_rows.h, as deepseek_v41's
+ * V41_FP4_KERNEL, a batch's landed experts in one parallel region (gate and up rows with their SiTU-GLU, then the
+ * down rows with the routing weight) instead of three regions an expert with the activation, the gather and the
+ * weighting serial between them; an expert with several rows decodes its weights once for all of them. The values
+ * are matmul_mxfp4's and situ_into's, bit for bit. */
+static int e55_fp4_kernel(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("E55_FP4_KERNEL");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+/* Rows a region's experts hold together at most: its gate and up scratch is 16 KB a row. */
+#define E55_FP4_ROWS 256
+/* Bytes of weights a one-row call asks for ahead of its position (deepseek_v41's V41_FP4_AHEAD default) */
+#define E55_FP4_AHEAD 2048
+
+/* The experts slot[order[j0 .. j1)] in one parallel region, each over the draws that chose it (head, next, count by
+ * the batch's rank): contrib[d] = weights[d] x expert(z row of d), read where they lie and written where they go. */
+static void experts_fp4(Model *m, MesSlot *const *slot, const int *order, int j0, int j1, const int *head,
+                        const int *next, const int *count, const float *z, const float *weights, float *contrib) {
+    const Cfg *c = &m->c;
+    const int lat = c->moe_latent, inter = c->moe_inter, K = c->n_activated, ne = j1 - j0;
+    const float beta = c->situ_beta, lbeta = c->situ_lbeta;
+    /* per expert: its first row, and its first call of the gate/up and of the down loop */
+    int at[MOE_EXPERT_BATCH + 1], gu[MOE_EXPERT_BATCH + 1], dn[MOE_EXPERT_BATCH + 1];
+    at[0] = gu[0] = dn[0] = 0;
+    for (int e = 0; e < ne; e++) {
+        const int cnt = count[order[j0 + e]], step = mx4r_chunk(cnt);
+        at[e + 1] = at[e] + cnt;
+        gu[e + 1] = gu[e] + (inter + step - 1) / step;
+        dn[e + 1] = dn[e] + (lat + step - 1) / step;
+    }
+    const int rows = at[ne];
+    float *hid = xmalloc((size_t)rows * inter * 2 * sizeof(float), "expert gate and up");
+    float **row = xmalloc((size_t)rows * 4 * sizeof(*row), "expert rows");
+    float **hr = row, **ur = row + rows, **yr = row + 2 * rows;
+    const float **xr = (const float **)(row + 3 * rows);
+    float *wd = xmalloc((size_t)rows * sizeof(float), "expert row weights");
+    for (int e = 0; e < ne; e++) {
+        int r = at[e];
+        for (int d = head[order[j0 + e]]; d >= 0; d = next[d], r++) {
+            xr[r] = z + (size_t)(d / K) * lat;
+            yr[r] = contrib + (size_t)d * lat;
+            wd[r] = weights[d];
+            hr[r] = hid + (size_t)r * inter;
+            ur[r] = hid + (size_t)(rows + r) * inter;
+        }
+    }
+    const double started = now_s();
+    #pragma omp parallel
+    {
+        float acc[MX4R_ACC_FLOATS] __attribute__((aligned(32)));
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < gu[ne]; i++) {
+            int e = 0;
+            while (gu[e + 1] <= i) e++;
+            const MesSlot *s = slot[order[j0 + e]];
+            const int cnt = at[e + 1] - at[e], step = mx4r_chunk(cnt);
+            const int o0 = (i - gu[e]) * step, o1 = o0 + step < inter ? o0 + step : inter;
+            mx4r_rows(hr + at[e], xr + at[e], s->part[EW1], s->part[ES1], cnt, lat, o0, o1, acc, E55_FP4_AHEAD);
+            mx4r_rows(ur + at[e], xr + at[e], s->part[EW3], s->part[ES3], cnt, lat, o0, o1, acc, E55_FP4_AHEAD);
+            for (int r = at[e]; r < at[e + 1]; r++)
+                for (int o = o0; o < o1; o++) hr[r][o] = situ_one(hr[r][o], ur[r][o], beta, lbeta);
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < dn[ne]; i++) {
+            int e = 0;
+            while (dn[e + 1] <= i) e++;
+            const MesSlot *s = slot[order[j0 + e]];
+            const int cnt = at[e + 1] - at[e], step = mx4r_chunk(cnt);
+            const int o0 = (i - dn[e]) * step, o1 = o0 + step < lat ? o0 + step : lat;
+            mx4r_rows(yr + at[e], (const float *const *)hr + at[e], s->part[EW2], s->part[ES2], cnt, inter, o0, o1,
+                      acc, E55_FP4_AHEAD);
+            for (int r = at[e]; r < at[e + 1]; r++) {
+                const float w = wd[r];
+                for (int o = o0; o < o1; o++) yr[r][o] = w * yr[r][o];
+            }
+        }
+    }
+    m->t_expert += now_s() - started;
+    free(wd); free(row); free(hid);
+}
+
 /* ------------------------------------------------- the device expert tier --
  * The routed experts on the Vulkan device (COLI_VULKAN=1 in a VK=1 build; vk_tier.h, the inline stubs without it):
  * the hottest experts resident in the device's memory, warm-started from the expert history (.coli_usage beside
@@ -1348,6 +1467,10 @@ static void expert_rows(Model *m, const MesSlot *s, const float *z, int rows, fl
  * read from the drives straight into them. An expert is the checkpoint's MXFP4 rows and UE8M0 scales as the cache
  * slot holds them (VKT_SRC_MXFP4_E8M0), in the 2048-wide latent space, with ERNIE's SiTU-GLU (VKT_ACT_SITU). */
 static int g_vk_ready;              /* COLI_VULKAN=1 opened a device */
+/* E55_STREAM_AHEAD (1 unless 0): a big prompt step's streamed experts are read ahead into the RAM cache in the order
+ * the tier will ask for them (VktConfig.ready and .plan, mes_plan), while the device computes the ones before and,
+ * layer by layer (ernie55_chain.h, e55c_ahead), while the layer's other chunks run; set once the tier is up */
+static int g_e55_sa_on;
 #ifdef COLI_VULKAN
 static char g_e55_usage[2100];      /* the tier's history file; empty: none kept */
 static void e55_usage_save(void) { if (g_e55_usage[0]) rt_save(g_e55_usage, 1); }
@@ -1406,36 +1529,62 @@ static void experts_cpu(Model *m, int layer, const float *z, int rows, const int
     }
     int most = 1;
     for (int u = 0; u < n_uniq; u++) if (count[u] > most) most = count[u];
-    float *gathered = xmalloc((size_t)most * lat * sizeof(float), "expert inputs");
-    float *down = xmalloc((size_t)most * lat * sizeof(float), "expert outputs");
-    /* at most the cache's slots a batch, so it never evicts itself; the resident first, then the misses as
-     * they land: only the wait moves, each draw's contribution is the same */
-    const int step = m->es.cache[layer].cap < MOE_EXPERT_BATCH ? m->es.cache[layer].cap : MOE_EXPERT_BATCH;
+    const int fp4 = e55_fp4_kernel() && mx4r_ok(lat) && mx4r_ok(m->c.moe_inter);
+    float *gathered = fp4 ? NULL : xmalloc((size_t)most * lat * sizeof(float), "expert inputs");
+    float *down = fp4 ? NULL : xmalloc((size_t)most * lat * sizeof(float), "expert outputs");
+    /* at most the cache's slots a batch beside those reads still fill (a guess's, a plan's), so it never evicts
+     * itself; the resident first, then the guesses still landing, then the misses as they land: only the wait
+     * moves, each draw's contribution is the same */
+    const MesCache *cache = &m->es.cache[layer];
+    int busy = 0;
+    for (int i = 0; i < cache->n; i++) busy += cache->slot[i].pf_pend > 0 || cache->slot[i].sa;
+    int step = cache->cap - busy < MOE_EXPERT_BATCH ? cache->cap - busy : MOE_EXPERT_BATCH;
+    if (step < 1) step = 1;
     const int async = mes_async(&m->es), tier = vkt_ready();
     for (int u0 = 0; u0 < n_uniq; u0 += step) {
         const int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
         MesSlot *slot[MOE_EXPERT_BATCH];
         int pend[MOE_EXPERT_BATCH], state[MOE_EXPERT_BATCH], order[MOE_EXPERT_BATCH], no = 0;
         mes_slots(&m->es, layer, uniq + u0, ne, slot, async ? pend : NULL, state);
-        for (int ready = 0; ready < 3; ready += 2)
+        for (int ready = 0; ready < 3; ready++)
             for (int u = 0; u < ne; u++)
                 if ((async ? state[u] : 0) == ready) order[no++] = u;
-        for (int j = 0; j < ne; j++) {
+        for (int j = 0, j1; j < ne; j = j1) {
             const int u = order[j];
+            if (async && state[u] == 1) mes_prefetch_wait(&m->es, slot[u]);
             if (async && state[u] == 2) mes_wait(&m->es, pend, u);
-            int at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
-                memcpy(gathered + (size_t)at * lat, z + (size_t)(d / K) * lat, (size_t)lat * sizeof(float));
-            expert_rows(m, slot[u], gathered, count[u0 + u], down);
-            at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
-                const float w = weights[d], *src = down + (size_t)at * lat;
-                float *dst = contrib + (size_t)d * lat;
-                for (int i = 0; i < lat; i++) dst[i] = w * src[i];
+            j1 = j + 1;
+            if (fp4) {
+                /* the experts after it whose bytes are there already join its region, in their order */
+                int rows_in = count[u0 + u], more = 1;
+                while (more && j1 < ne) {
+                    const int v = order[j1];
+                    more = rows_in + count[u0 + v] <= E55_FP4_ROWS &&
+                           mes_landed(&m->es, slot[v], &pend[v], async ? state[v] : 0);
+                    if (more) {
+                        rows_in += count[u0 + v];
+                        j1++;
+                    }
+                }
+                experts_fp4(m, slot, order, j, j1, head + u0, next, count + u0, z, weights, contrib);
+            } else {
+                int at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
+                    memcpy(gathered + (size_t)at * lat, z + (size_t)(d / K) * lat, (size_t)lat * sizeof(float));
+                expert_rows(m, slot[u], gathered, count[u0 + u], down);
+                at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
+                    const float w = weights[d], *src = down + (size_t)at * lat;
+                    float *dst = contrib + (size_t)d * lat;
+                    for (int i = 0; i < lat; i++) dst[i] = w * src[i];
+                }
             }
-            /* the draws after an expert's first found it resident */
-            m->es.hits += (uint64_t)(count[u0 + u] - 1);
-            if (tier) e55_note(m, layer, uniq[u0 + u], slot[u]);
+            for (int q = j; q < j1; q++) {
+                const int v = order[q];
+                /* the draws after an expert's first found it resident */
+                m->es.hits += (uint64_t)(count[u0 + v] - 1);
+                if (tier) e55_note(m, layer, uniq[u0 + v], slot[v]);
+            }
         }
     }
     free(down); free(gathered); free(uniq);
@@ -1476,6 +1625,9 @@ static void moe_latent(Model *m, int layer, const float *z, int rows, const int 
         ndev = vkt_issue(layer, z, rows, K, chosen, taken);
         m->t_tier += now_s() - t0;
         for (int d = 0; d < draws; d++) if (taken[d]) mes_mark(&m->es, layer, chosen[d]);
+        /* E55_STREAM_AHEAD: the plan's slots the tier did not take are the cache's again (a read still in flight
+         * lands as a guess's), so the CPU's experts below find them and take their victims as without a plan */
+        if (m->es.plan.layer == layer) mes_plan_end(&m->es);
     }
     for (int d = 0; d < draws; d++) want[d] = !taken[d];
     if (rd && vkt_rd_take(layer, z, rows, K, chosen, NULL, want, raw)) {
@@ -1597,6 +1749,82 @@ static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
 #include "ernie55_chain.h"   /* the layers on the device: e55c_forward, e55c_head */
 #endif
 
+/* ---------------------------------------------------------- the host trunk -- *
+ * E55_HOST_TRUNK (1 unless 0): with every layer of the dense chain on the device, the CPU never multiplies the
+ * trunk's matrices, yet their RAM copies held 10 GB beside the device's. They go (e55_trunk_drop), and the expert
+ * cache takes the RAM (mes_cap_add): on 62 GB the cache held 95 slots a layer with them. A forward the CPU runs
+ * after all (the chain declines it, the device is lost) reads them from their files again first, the cache giving
+ * that RAM back (e55_trunk_back). */
+static size_t g_trunk_gone;   /* bytes of matrices freed in RAM, to read again before the CPU multiplies them */
+static size_t wm_bytes(const WM *w) {
+    const size_t n = (size_t)w->O * (size_t)w->I;
+    const size_t sc = w->bo && w->bi ? (size_t)((w->O + w->bo - 1) / w->bo) * (size_t)w->si * sizeof(float) : 0;
+    return w->fmt == WM_FP8 ? n + sc : w->fmt == WM_BF16 ? 2 * n : 4 * n;
+}
+/* What was freed read again: `only` (the head for a CPU head), or NULL for every matrix (CPU layers). */
+static void e55_trunk_back(Model *m, const WM *only) {
+    if (!g_trunk_gone) return;
+    const double t0 = now_s();
+    size_t back = 0;
+    for (int i = 0; i < g_nmats; i++)
+        if (g_mats[i].gone && (!only || g_mats[i].w == only)) back += wm_bytes(g_mats[i].w);
+    const size_t kvb = (size_t)m->c.mla_heads * (size_t)(m->c.mla_nope + m->c.mla_v) * (size_t)m->c.mla_kv_lora * 4;
+    for (int i = 0; !only && i < m->c.n_layers; i++) back += m->L[i].dsa && !m->L[i].k_b ? kvb : 0;
+    if (!back) return;
+    mes_cap_give(&m->es, (double)back, 0);
+    for (int i = 0; i < g_nmats; i++)
+        if (g_mats[i].gone && (!only || g_mats[i].w == only)) {
+            WM *w = g_mats[i].w;
+            wm_load(&m->S, w, g_mats[i].name, w->O, w->I);
+            g_mats[i].gone = 0;
+        }
+    for (int i = 0; !only && i < m->c.n_layers; i++)
+        if (m->L[i].dsa && !m->L[i].k_b) dsa_kvb_load(m, i);
+    fprintf(stderr, "[ernie55] host trunk: %.2f GiB of matrices read again for the CPU in %.1f s\n",
+            back / 1073741824.0, now_s() - t0);
+    g_trunk_gone = g_trunk_gone > back ? g_trunk_gone - back : 0;
+}
+#ifdef COLI_VULKAN
+/* After the chain's start, before the tier's: the RAM copies of what the chain holds (its layers' matrices, DSA's
+ * k_b and v_b, the head when the device has it) freed, their bytes the expert cache's. Returns the cache's slots a
+ * layer, cap when nothing went. */
+static int e55_trunk_drop(Model *m, int cap) {
+    const char *e = getenv("E55_HOST_TRUNK");
+    const E55Chain *ch = g_e55c;
+    if ((e && *e == '0') || !ch || !ch->ok || ch->n < m->c.n_layers) return cap;
+    const char *lo = (const char *)m->L, *hi = (const char *)(m->L + ch->n);
+    size_t gone = 0;
+    for (int i = 0; i < g_nmats; i++) {
+        WM *w = g_mats[i].w;
+        const int dev = ((const char *)w >= lo && (const char *)w < hi) || (w == &m->head && ch->head);
+        if (!dev || !w->w) continue;
+        gone += wm_bytes(w);
+        free(w->w);
+        free(w->s);
+        w->w = NULL;
+        w->s = NULL;
+        g_mats[i].gone = 1;
+    }
+    const Cfg *c = &m->c;
+    for (int i = 0; i < ch->n; i++)
+        if (m->L[i].dsa && m->L[i].k_b) {
+            gone += (size_t)c->mla_heads * (size_t)(c->mla_nope + c->mla_v) * (size_t)c->mla_kv_lora * sizeof(float);
+            free(m->L[i].k_b);
+            free(m->L[i].v_b);
+            m->L[i].k_b = m->L[i].v_b = NULL;
+        }
+#ifdef __GLIBC__
+    malloc_trim(0);   /* the heap's freed pages back to the kernel, the matrices below the mmap threshold's too */
+#endif
+    g_trunk_gone = gone;
+    const int now = gone ? mes_cap_add(&m->es, (double)gone) : 0;
+    fprintf(stderr, "[ernie55] host trunk: %.2f GiB of matrices the device holds freed in RAM (E55_HOST_TRUNK=0 "
+                    "keeps them); the expert cache %d slots a layer, not %d\n", gone / 1073741824.0,
+            now ? now : cap, cap);
+    return now ? now : cap;
+}
+#endif
+
 /* ---------------------------------------------------------------- forward -- */
 
 /* Ernie5_5ParallelLMHead.multimax on fp32 logits, in the vendor kernel's op order and without fused
@@ -1656,6 +1884,7 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (first < 0) { stopped = 1; first = c->n_layers; }
     else if (!first) e55c_lower(m, start_pos);   /* the CPU writes the state from start_pos */
 #endif
+    if (first < c->n_layers) e55_trunk_back(m, NULL);   /* CPU layers follow: their matrices back in RAM */
     for (int layer = first; layer < c->n_layers; layer++) {
         if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
@@ -1692,7 +1921,10 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
 #ifdef COLI_VULKAN
     on_device = rows && e55c_head(m, branch_in, rows, logits);
 #endif
-    if (rows && !on_device) wm_mul(logits, &m->head, branch_in, rows);
+    if (rows && !on_device) {
+        e55_trunk_back(m, &m->head);
+        wm_mul(logits, &m->head, branch_in, rows);
+    }
     #pragma omp parallel for schedule(static) if (rows > 1)
     for (int t = 0; t < rows; t++) multimax_row(m, logits + (size_t)t * c->vocab, c->vocab);
     m->t_head += now_s() - head_started;
@@ -1708,6 +1940,7 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         m->forwards++;
 #ifdef COLI_VULKAN
         if (n == 1) e55c_tier_step();
+        else vkt_stream_lend();   /* decode streams nothing: the slots' room holds residents until the next prompt */
 #endif
     }
     free(comb); free(post); free(branch_out); free(branch_in); free(residual); free(h);
@@ -1722,11 +1955,13 @@ static int *load_ids(jval *root, const char *key, int *count) {
     return out;
 }
 
-/* E55_PREFILL_CHUNK=k: the prompt goes through in forwards of k rows (1: one token at a time, the decode path),
- * 0 or unset: one forward. */
+/* E55_PREFILL_CHUNK=k: the prompt goes through in forwards of k rows (1: one token at a time, the decode path; 0: one
+ * forward). Unset: 16384, as deepseek_v41's V41_PREFILL_CHUNK on AMD: a forward's host RAM grows with its rows
+ * (e55_forward_bytes, 0.4 MB a row), while the routed experts of a forward layer by layer are read once a layer, so
+ * past a few thousand rows a longer forward saves little. */
 static int prefill_chunk(void) {
     const char *e = getenv("E55_PREFILL_CHUNK");
-    int k = e ? atoi(e) : 0;
+    int k = e && *e ? atoi(e) : 16384;
     return k > 0 ? k : 0;
 }
 
@@ -1925,23 +2160,48 @@ static void e55_ram_given(void *ctx, size_t bytes) {
 }
 /* The tier's streaming (a big prompt step's cold experts on the device): a group of a layer's experts through its
  * cache as experts_cpu reads them (the misses fetched together), at most the cache's slots, valid until the next
- * read of the layer. */
+ * read of the layer. With a read-ahead plan (E55_STREAM_AHEAD) from the slots it read them into, as far as it holds
+ * them in order; one it does not hold is read beside it. */
 static int e55_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc *srcs, void **h) {
     Model *m = ctx;
     MesStore *st = &m->es;
     if (n > st->cache[layer].cap) n = st->cache[layer].cap;
     if (n > MES_STEP_MAX) n = MES_STEP_MAX;
     MesSlot *slot[MES_STEP_MAX];
-    if (n > 0) mes_slots(st, layer, e, n, slot, NULL, NULL);
-    for (int u = 0; u < n; u++) { srcs[u] = e55_slot_src(slot[u]); h[u] = slot[u]; }
-    return n > 0 ? n : 0;
+    int got = 0;
+    if (n > 0 && st->plan.layer == layer) {
+        for (MesSlot *s; got < n && (s = mes_plan_take(st, layer, e[got], 1)) != NULL; got++) slot[got] = s;
+        if (!got) {
+            mes_plan_make_room(st, layer);
+            n = 1;
+        }
+    }
+    if (n > 0 && !got) {
+        mes_slots(st, layer, e, n, slot, NULL, NULL);
+        got = n;
+    }
+    for (int u = 0; u < got; u++) { srcs[u] = e55_slot_src(slot[u]); h[u] = slot[u]; }
+    return got;
 }
 static int e55_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h) {
     return e55_load_batch(ctx, layer, &e, 1, src, h) == 1;
 }
 /* A slot handed to the tier stays the cache's: it holds the expert's bytes until a later read of the layer takes
- * it, after the tier has uploaded them, so there is nothing to give back. */
-static void e55_unhold(void *ctx, void *h) { (void)ctx; (void)h; }
+ * it, after the tier has uploaded them; a plan's slot goes back to the plan, which reads its next expert. */
+static void e55_unhold(void *ctx, void *h) {
+    if (h) mes_plan_release(&((Model *)ctx)->es, (MesSlot *)h);
+}
+/* The tier's read-ahead hooks (VktConfig.ready, .plan): what the plan holds, and a big step's order, the experts it
+ * streams first and then those it leaves to the CPU. */
+static int e55_ready(void *ctx, int layer, int e) { return mes_plan_ready(&((Model *)ctx)->es, layer, e); }
+static void e55_plan(void *ctx, int layer, const int *ask, int na, const int *kept, int nk) {
+    Model *m = ctx;
+    int *ids = xmalloc((size_t)(na + nk + 1) * sizeof(int), "read-ahead plan");
+    memcpy(ids, ask, (size_t)na * sizeof(int));
+    memcpy(ids + na, kept, (size_t)nk * sizeof(int));
+    mes_plan(&m->es, layer, ids, na + nk);
+    free(ids);
+}
 #ifdef MES_VRAMIO
 static int e55_raw_plan(void *ctx, int layer, int eid, VktRawPlan *p) {
     return mes_raw_plan(&((Model *)ctx)->es, layer, eid, p);
@@ -1982,6 +2242,12 @@ static void e55_tier_start(Model *m, const char *snap, int cap, size_t dense, si
                     .ram_given = e55_ram_given, .ram_later = later, .dense_bytes = dense, .chain_bytes = chain,
                     .in_ram = e55_in_ram, .ram_takes = e55_ram_takes, .ram_ctx = m,
                     .load = e55_load, .release = e55_unhold, .load_ctx = m, .load_batch = e55_load_batch};
+    const char *sa = getenv("E55_STREAM_AHEAD");
+    g_e55_sa_on = !(sa && *sa == '0') && mes_async(&m->es);   /* the reader pool reads the plan */
+    if (g_e55_sa_on) {
+        vc.ready = e55_ready;
+        vc.plan = e55_plan;
+    }
 #ifdef MES_VRAMIO
     if (mes_raw_start(&m->es)) {
         vc.raw_slot = m->es.raw.slot; vc.raw_plan = e55_raw_plan; vc.raw_stripe = e55_raw_stripe;
@@ -2174,6 +2440,7 @@ int main(int argc, char **argv) {
         }
     }
     e55c_start(&m);              /* the trunk on the device, before the tier sizes itself */
+    cap = e55_trunk_drop(&m, cap);
     e55_tier_start(&m, snap, cap, 0, 0);
     e55c_atexit();               /* after the tier's: the chain goes before the device */
 #endif

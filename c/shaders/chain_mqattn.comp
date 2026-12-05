@@ -23,6 +23,10 @@
 // they are. The order of the sums depends on the row's list alone, never on S or a slice.
 // Offsets and strides in floats, multiples of 4; hd a multiple of 128 up to 512; H a
 // multiple of 32. Subgroups of 32 or more (the clustered ops over a query's lanes).
+// -DMLA_VALUES (chain_mqattn_mla.spv, vkc_mqa_attn_mla): an absorbed MLA's rows [latent | k_pe],
+// hd a multiple of 64 (ERNIE 5.5's 576): the scores through all hd dims, the values through
+// the first hv = v[15] (a multiple of 128 up to 512, the latent) alone, and only those dims
+// of a head's output row written.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
@@ -76,7 +80,13 @@ void main() {
     int tid = int(gl_LocalInvocationID.x);
     int qi = tid >> 5, ki = tid & 31;           // scores: queries qi + 8a, keys ki + 32b
     int g = tid >> 5, c = tid & 31;             // values: queries 4g + i, dims 4 (c + 32j)
+#ifdef MLA_VALUES
+    int hd4 = hd >> 2, hv4 = p.v[15] >> 2, JV = hv4 >> 5;
+#define HV4 hv4
+#else
     int hd4 = hd >> 2, JV = hd4 >> 5;
+#define HV4 hd4
+#endif
     int lb = l_off + s * l_row;
     int qb = (q_off + s * q_row + h0 * hd) >> 2;
 
@@ -164,9 +174,9 @@ void main() {
             }
             // values through the tile's rows up to its last entry
             vec4 rv[VQ];
-            int per = VKC * hd4;
+            int per = VKC * HV4;
             [[unroll]] for (int i = 0; i < VQ; i++) {
-                int u = tid + 256 * i, r = u / hd4, cc = u - r * hd4;
+                int u = tid + 256 * i, r = u / HV4, cc = u - r * HV4;
                 rv[i] = u < per ? krow(kix[r], cc) : vec4(0.0);
             }
             for (int n0 = 0; n0 < nk; n0 += VKC) {
@@ -175,7 +185,7 @@ void main() {
                 int nn = n0 + VKC;
                 if (nn < nk) {
                     [[unroll]] for (int i = 0; i < VQ; i++) {
-                        int u = tid + 256 * i, r = u / hd4, cc = u - r * hd4;
+                        int u = tid + 256 * i, r = u / HV4, cc = u - r * HV4;
                         rv[i] = u < per ? krow(kix[nn + r], cc) : vec4(0.0);
                     }
                 }
@@ -183,7 +193,7 @@ void main() {
                     vec4 pw = ps[(n0 + n) * 8 + g];
                     [[unroll]] for (int j = 0; j < 4; j++) {
                         if (j < JV) {
-                            vec4 vv = sa[n * hd4 + c + 32 * j];
+                            vec4 vv = sa[n * HV4 + c + 32 * j];
                             o[0][j] += pw.x * vv; o[1][j] += pw.y * vv; o[2][j] += pw.z * vv; o[3][j] += pw.w * vv;
                         }
                     }

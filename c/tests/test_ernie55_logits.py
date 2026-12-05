@@ -142,9 +142,9 @@ class Ernie55Vulkan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cpu, _, _ = engine(FIXTURE, ids, tokens, tmp)
             # the last run starts the tier empty: a decode step's routed experts mostly the host's, merged into the
-            # device's frame
+            # device's frame, the next layer's guessed experts read ahead (E55_LOOKAHEAD)
             for chunk, cold in (("", False), ("1", False), ("7", False), ("1", True)):
-                warm = {"COLI_VK_TIER_WARM": "0"} if cold else {}
+                warm = {"COLI_VK_TIER_WARM": "0", "E55_LOOKAHEAD": "4"} if cold else {}
                 got, out, err = self.device(FIXTURE, ids, tokens, tmp, E55_PREFILL_CHUNK=chunk, **warm)
                 self.assertEqual(out, tokens, err[-2000:])
                 if cold:
@@ -164,9 +164,19 @@ class Ernie55Vulkan(unittest.TestCase):
             (snap / "config.json").write_text(json.dumps(config))
             ids, tokens, want = reference(snap, 600, 8)
             cpu, _, _ = engine(snap, ids, tokens, tmp)
-            for env in ({}, {"COLI_VK_CHAIN_ROWS": "7"}, {"E55_PREFILL_CHUNK": "1"}):
+            # chunks of 7 or 64 rows run the prompt layer by layer (E55_CHAIN_LAYERWISE), once in forwards of 200
+            # rows (each from the state the one before left), once with the tier empty and every cold expert
+            # streamed to the device (read ahead into RAM, E55_STREAM_AHEAD); the chunk-by-chunk path once more with
+            # the switch off
+            lw = {"COLI_VK_CHAIN_ROWS": "64", "COLI_VK_TIER_WARM": "0", "COLI_VK_TIER_STREAM_ROWS": "1"}
+            for env in ({}, {"COLI_VK_CHAIN_ROWS": "7"}, {"COLI_VK_CHAIN_ROWS": "64", "E55_PREFILL_CHUNK": "200"}, lw,
+                        {"COLI_VK_CHAIN_ROWS": "7", "E55_CHAIN_LAYERWISE": "0"}, {"E55_PREFILL_CHUNK": "1"}):
                 got, out, err = self.device(snap, ids, tokens, tmp, **env)
                 self.assertEqual(out, tokens, err[-2000:])
+                if "COLI_VK_CHAIN_ROWS" in env and "E55_CHAIN_LAYERWISE" not in env:
+                    self.assertIn("prompt forwards layer by layer", err, err[-3000:])
+                if env is lw:
+                    self.assertRegex(err, r"stream: [1-9][0-9]* steps, [1-9][0-9]* cold experts", err[-3000:])
                 compare(self, got, want, f"device {env}, 600 tokens vs reference")
                 close_to_cpu(self, got, cpu, f"device {env}, 600 tokens vs the CPU")
 

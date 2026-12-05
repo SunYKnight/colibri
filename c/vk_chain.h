@@ -675,6 +675,12 @@ int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm
  * takes vkc_dsv4_attn: flags, H % 32, hd % 128 or past 512, offsets and strides off quads,
  * subgroups below 32, shared memory below 64 KiB. */
 int vkc_mqa_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p);
+/* vkc_mqa_attn_mla: vkc_mqa_attn for an absorbed MLA's [latent | k_pe] rows (chain_mqattn_mla.spv):
+ * the scores through hd dims (a multiple of 64), the values through the first hv (a multiple
+ * of 128 up to 512, at most hd) alone, a head's output row of hd with only those dims
+ * written. The same terms otherwise; 0 outside them. */
+int vkc_mqa_attn_mla(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p,
+                 int hv);
 typedef struct { int nseg, per_row, rd, x_off, x_row, x_seg, cs_off, cs_row, inverse, flags; } VkcDsRope;
 int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p);
 typedef struct { int S, pos_base, ratio, P, D, overlap, kv_off, kv_row, sc_off, sc_row, ape_off, out_off, out_row,
