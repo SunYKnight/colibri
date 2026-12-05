@@ -41,6 +41,7 @@ FILES = [
     "tests/compat_prefetch_module.dll",
     "deepseek_v4", "deepseek_v4.exe", "deepseek_v4.cflags", "deepseek_v4.cudaflags",
     "deepseek_v41", "deepseek_v41.exe",
+    "ernie55", "ernie55.exe",
     "mimo", "mimo.exe",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",

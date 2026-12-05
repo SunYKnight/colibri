@@ -1013,6 +1013,8 @@ _V4_EXPERT = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.")
 _GLM53_EXPERT = re.compile(
     r"^model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
 )
+# ERNIE 5.5's routed experts (model.mtp.* is its DSpark head, which the engine does not load)
+_ERNIE55_EXPERT = re.compile(r"^model\.layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.")
 _INKLING_EXPERT = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.experts\."
     r"(?:gate_up_proj|down_proj)(?:\.|$)"
@@ -1704,6 +1706,47 @@ FAMILIES = (
         # else, so a one-shot has nowhere to go but the gateway -- which is what
         # coli chat, coli serve and coli web already use.
         has_cli_adapter=False,
+    ),
+    FamilyDescriptor(
+        id="ernie55",
+        model_types=("ernie5_5_moe",),
+        display_name="ERNIE 5.5 Flash",
+        display_scale="",
+        # baidu/ERNIE-5.5-Flash: 43 layers (37 HCA, 6 DSA), 512 experts, a latent MoE
+        reference_experts=512,
+        engine_artifact="ernie55",
+        split_dirs_env="COLI_MODEL_DIRS",
+        engine_aliases=(),
+        engine_group="ernie55",
+        internal_arch="ernie55",
+        build_target="ernie55",
+        process_names=("ernie55",),
+        default_model_id="ernie-5.5-flash-colibri",
+        cli_adapter="ernie55",
+        gateway_adapter="ernie55",
+        planner_id="ernie55",
+        planner_geometry=None,
+        planner_unsupported_reason=(
+            "the planner has no ERNIE 5.5 geometry yet (its DSA layers keep a latent row a position); "
+            "--cap sets the expert cache"),
+        # CPU only: the engine links no backend object (a GPU build runs it on the CPU and says so)
+        supports_accelerator=False,
+        expert_inventory=_individual_expert_inventory(_ERNIE55_EXPERT),
+        config_section="root",
+        # one conversation at a time (moe_serve.h's KV_SLOTS needs a step over several, which
+        # ernie55.c does not have); 16 slots a layer is the engine's own default
+        limits=FamilyLimits(4096, 1048576, 1024, 16384, 1, 16, "CTX"),
+        # tools (<ernie:tool_call>, parse_ernie55_tool_calls) and thinking (on unless told
+        # otherwise, as encoding_ernie.py has it); no grammars, audio or pictures
+        capabilities=FamilyCapabilities(True, False, False, True),
+        has_gateway_adapter=True,
+        # driven through the gateway (SERVE); coli run has no ernie55 branch
+        has_cli_adapter=False,
+        # the gateway's prompt with thinking on and no system message (render_chat_ernie55)
+        tune_prompt_template=("<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n"
+                              "reasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n"
+                              "<|ernie:im_start|>user\n{prompt}<|ernie:im_end|>\n"
+                              "<|ernie:im_start|>assistant\n<ernie:think>"),
     ),
     FamilyDescriptor(
         id="mimo",

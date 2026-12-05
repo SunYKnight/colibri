@@ -140,6 +140,23 @@
       "real_adapter_required": true
     },
     {
+      "family_id": "ernie55",
+      "state_schema": "fixture/ernie55-hca-mla-dsa-v1",
+      "state_components": [
+        "mhc",
+        "window_attention",
+        "compressed_attention",
+        "compressor",
+        "mla_latent",
+        "indexer"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/ernie55_ref.py"
+      },
+      "real_adapter_required": true
+    },
+    {
       "family_id": "mimo",
       "state_schema": "fixture/mimo-kv-ring-sink-v1",
       "state_components": [

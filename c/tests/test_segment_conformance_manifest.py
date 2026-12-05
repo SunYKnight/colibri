@@ -51,7 +51,8 @@ class SegmentConformanceManifestTest(unittest.TestCase):
         adapters = set(re.findall(r"FIXTURE_ADAPTER\(([a-z0-9_]+)\)", source))
         adapters.discard("name")
         self.assertEqual(adapters, {entry["family_id"] for entry in self.entries})
-        oracle_paths = set(re.findall(r'"(tools/make_[a-z0-9_-]+\.py)"', source))
+        # a generator (tools/make_*.py) or, for a published miniature, the reference it is held to
+        oracle_paths = set(re.findall(r'"(tools/[a-z0-9_-]+\.py)"', source))
         self.assertEqual(
             oracle_paths, {entry["oracle"]["path"] for entry in self.entries})
 

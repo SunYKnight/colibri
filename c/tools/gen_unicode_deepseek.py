@@ -3,6 +3,7 @@ pre-tokenizer needs on top of tok_unicode.h (\\p{L}, \\p{N}, \\s):
   - \\p{M}  marks        (category starting with 'M')
   - \\p{P}  punctuation  (category starting with 'P')
   - \\p{S}  symbols      (category starting with 'S')
+  - \\p{Nd} decimal digits (category 'Nd'), which ERNIE 5.5 groups by three from the end
 Same range format and the same uni_in() lookup as tok_unicode.h. Run once:
   python3 tools/gen_unicode_deepseek.py > tok_unicode_deepseek.h
 """
@@ -43,7 +44,9 @@ print("#ifndef TOK_UNICODE_DEEPSEEK_H\n#define TOK_UNICODE_DEEPSEEK_H\n#include 
 emit("uni_Mk", ranges(lambda c: cat(c).startswith("M")))
 emit("uni_Pu", ranges(lambda c: cat(c).startswith("P")))
 emit("uni_Sy", ranges(lambda c: cat(c).startswith("S")))
+emit("uni_Nd", ranges(lambda c: cat(c) == "Nd"))
 print("static inline int is_Mk(uint32_t c){ return uni_in(uni_Mk,uni_Mk_n,c); }")
 print("static inline int is_Pu(uint32_t c){ return uni_in(uni_Pu,uni_Pu_n,c); }")
 print("static inline int is_Sy(uint32_t c){ return uni_in(uni_Sy,uni_Sy_n,c); }")
+print("static inline int is_Nd(uint32_t c){ return uni_in(uni_Nd,uni_Nd_n,c); }")
 print("#endif")

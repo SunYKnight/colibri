@@ -1074,6 +1074,8 @@ def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_dsv4_tool_calls(reply) + (None, None)
     if ARCH == "deepseek_v41":
         return parse_dsv41_tool_calls(reply) + (None, None)
+    if ARCH == "ernie55":
+        return parse_ernie55_tool_calls(reply, tools) + (None, None)
     if ARCH == "kimi":
         if tool_reply is not None:
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
@@ -1098,6 +1100,8 @@ def _tool_stream_markers():
         # V4.1's tag names lead with a space (" calls", " invoke"): building these the
         # V4 way would suppress nothing and leak the block into delta.content.
         return (v41_dsml.TOOL_CALLS_PREFIX, v41_dsml.TOOL_CALL_PREFIX)
+    if ARCH == "ernie55":
+        return (ERNIE_CALL,)
     if ARCH == "kimi":
         return (K3_TOOLS_OPEN,)
     if chat_flavor() == "muse":
@@ -4390,12 +4394,12 @@ def render_chat_mistral_large4(messages, enable_thinking=True, reasoning_effort=
     return "".join(out)
 
 
-def ml4_think_filter(on_text):
-    """Mistral-Large-4's [THINK] / [/THINK] in the engine's text as <think> / </think>, the
-    markers the reasoning splitters read; a tail that may be the start of one waits for the
-    next piece. feed(text, final) returns nothing; on_text gets the translated text."""
+def think_marker_filter(on_text, marks):
+    """A family's own reasoning markers in the engine's text as <think> / </think>, the markers
+    the reasoning splitters read; marks: (theirs, ours) pairs. A tail that may be the start of
+    one waits for the next piece. feed(text, final) returns nothing; on_text gets the
+    translated text."""
     held = [""]
-    marks = ((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE))
 
     def feed(text, final=False):
         buf = held[0] + text
@@ -4413,6 +4417,11 @@ def ml4_think_filter(on_text):
         if out:
             on_text(out)
     return feed
+
+
+def ml4_think_filter(on_text):
+    """Mistral-Large-4's [THINK] / [/THINK] as <think> / </think> (think_marker_filter)."""
+    return think_marker_filter(on_text, ((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE)))
 
 
 def parse_mistral_tool_calls(reply, tools=None):
@@ -4527,11 +4536,13 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
 
 
 def idle_reply_on():
-    """V41_IDLE_REPLY (default off; deepseek_v41.c reads the same variable and documents it): after a
-    chat turn the engine gets the conversation as the next request will start, reply included, and
-    prefills it while nothing is asked."""
+    """<env>_IDLE_REPLY (default off; the engine reads the same variable, moe_serve.h documents it):
+    after a chat turn the engine gets the conversation as the next request will start, reply
+    included, and prefills it while nothing is asked. V41_IDLE_REPLY on DeepSeek V4.1,
+    E55_IDLE_REPLY on ERNIE 5.5."""
+    variable = {"deepseek_v41": "V41_IDLE_REPLY", "ernie55": "E55_IDLE_REPLY"}.get(ARCH)
     try:
-        return ARCH == "deepseek_v41" and int(os.environ.get("V41_IDLE_REPLY", "0")) != 0
+        return variable is not None and int(os.environ.get(variable, "0")) != 0
     except ValueError:
         return False
 
@@ -4556,6 +4567,183 @@ def render_dsv41_idle_reply(messages, reply, enable_thinking=False, reasoning_ef
     text = render_chat_dsv41(messages + [past, {"role": "user", "content": probe}], enable_thinking,
                              reasoning_effort, tools, tool_choice)
     return text[:text.rindex(DSV41_USER + probe)]
+
+
+def render_idle_reply_for_arch(messages, reply, enable_thinking=False, reasoning_effort=None, tools=None,
+                               tool_choice=None):
+    """The next request's prompt up to the end of `reply` (idle_reply_on), in the family's form."""
+    render = render_ernie55_idle_reply if ARCH == "ernie55" else render_dsv41_idle_reply
+    return render(messages, reply, enable_thinking, reasoning_effort, tools, tool_choice)
+
+
+# ---- ERNIE 5.5 (baidu/ERNIE-5.5-Flash, ernie55.c) -------------------------------------------
+# The release's encoding_ernie.py (renderer "m200k v2p1 / chatv2p3"), byte for byte
+# (tests/test_ernie55_template.py, against that file): <|ERNIE_MASK|>, then a system turn with
+# the leading system message in <ernie:system_setting>, the reasoning effort (low, medium,
+# high; none with thinking off) and parallel_tool_calls=True in <ernie:global_setting>, the
+# tools' JSON in <ernie:tool_list>; then the turns in <|ernie:im_start|>role ...
+# <|ernie:im_end|>. An assistant turn always opens <ernie:think>...</ernie:think>, its reasoning
+# kept with thinking on; its calls are <invoke name=...><parameter name=...> blocks in
+# <ernie:tool_call>; consecutive tool messages share one `tool` turn of <ernie:tool_output>
+# blocks. The cue opens <ernie:think> with thinking on, and closes it with thinking off. The
+# reference leaves tool_choice to the serving side: here a forced tool is the only one offered
+# and "none" offers none, as for DeepSeek V4.1; "required" changes nothing.
+ERNIE_MASK = "<|ERNIE_MASK|>"
+ERNIE_START, ERNIE_END = "<|ernie:im_start|>", "<|ernie:im_end|>"
+ERNIE_THINK, ERNIE_THINK_END = "<ernie:think>", "</ernie:think>"
+ERNIE_CALL, ERNIE_CALL_END = "<ernie:tool_call>", "</ernie:tool_call>"
+ERNIE_OUTPUT, ERNIE_OUTPUT_END = "<ernie:tool_output>", "</ernie:tool_output>"
+# the template knows low, medium and high (high when not given); the API's other levels map to the nearest
+ERNIE_EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "high"}
+_ERNIE_INVOKE_RE = re.compile(r'<invoke name="([^"]*)">(.*?)</invoke>', re.DOTALL)
+_ERNIE_PARAM_RE = re.compile(r'<parameter name="([^"]*)">(.*?)</parameter>', re.DOTALL)
+
+
+def _ernie55_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _ernie55_assistant(message, text, thinking, index):
+    """One past assistant turn: its reasoning (`reasoning_content`, else what the content holds
+    before its </ernie:think>), its text and its calls, closed."""
+    reasoning = message.get("reasoning_content")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise APIError(400, "`reasoning_content` must be a string.", f"messages.{index}.reasoning_content")
+    if reasoning is None and ERNIE_THINK_END in text:
+        first = text.index(ERNIE_THINK_END)
+        start = text.rfind(ERNIE_THINK, 0, first)
+        reasoning = text[start + len(ERNIE_THINK) if start >= 0 else 0:first]
+        text = text[text.rindex(ERNIE_THINK_END) + len(ERNIE_THINK_END):]
+    out = [ERNIE_START + "assistant\n", ERNIE_THINK]
+    if thinking and reasoning and reasoning.strip():
+        out.append(reasoning)
+    out += [ERNIE_THINK_END, text]
+    calls = _history_tool_calls(message.get("tool_calls"), index)
+    if calls:
+        out.append(ERNIE_CALL + "\n")
+        for position, call in enumerate(calls):
+            where = f"messages.{index}.tool_calls.{position}.function"
+            fn = call.get("function") or call
+            if not isinstance(fn.get("name"), str):
+                raise APIError(400, "`function.name` must be a string.", f"{where}.name")
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    raise APIError(400, "`function.arguments` must be a JSON object.", f"{where}.arguments")
+            if not isinstance(args, dict):
+                raise APIError(400, "`function.arguments` must be a JSON object.", f"{where}.arguments")
+            out += ['<invoke name="', fn["name"], '">']
+            for key in sorted(args):
+                value = args[key]
+                out += ['<parameter name="', key, '">', value if isinstance(value, str) else _ernie55_json(value),
+                        "</parameter>"]
+            out.append("</invoke>\n")
+        out.append(ERNIE_CALL_END)
+    out += [ERNIE_END, "\n"]
+    return "".join(out)
+
+
+def render_chat_ernie55(messages, enable_thinking=True, reasoning_effort=None, tools=None, tool_choice=None):
+    """encoding_ernie.py render_chat for one turn, with the generation cue."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if isinstance(tool_choice, dict):
+        forced = _tool_choice_name(tool_choice)
+        if forced:
+            tools = [t for t in (tools or [])
+                     if ((t.get("function", t) if isinstance(t, dict) else {}).get("name") == forced)]
+    elif tool_choice == "none":
+        tools = None                              # the client forbade tools: do not offer them
+    turns = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = "system" if message.get("role") == "developer" else message.get("role")
+        if role not in ("system", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        turns.append((role, message, None if raw is None else content_text(raw, f"messages.{index}.content")))
+    thinking = bool(enable_thinking)
+    out = [ERNIE_MASK + ERNIE_START + "system\n"]
+    if turns[0][0] == "system":
+        out.append("<ernie:system_setting>")
+        if turns[0][2] is not None:
+            out.append("\n" + turns[0][2])
+        out.append("\n</ernie:system_setting>\n")
+    out.append("<ernie:global_setting>")
+    if thinking:
+        out.append("\nreasoning_effort=" + ERNIE_EFFORT.get(reasoning_effort, "high"))
+    if tools:
+        out.append("\nparallel_tool_calls=True")
+    out.append("\n</ernie:global_setting>")
+    if tools:
+        out.append("\n<ernie:tool_list>\n[" + ", ".join(_ernie55_json(t) for t in tools) + "]\n</ernie:tool_list>")
+    out.append(ERNIE_END + "\n")
+    body = []
+    for index, (role, message, text) in enumerate(turns):
+        text = text or ""
+        if role == "user" or (role == "system" and index > 0):
+            body += [ERNIE_START + role + "\n", text, ERNIE_END + "\n"]
+        elif role == "assistant":
+            body.append(_ernie55_assistant(message, text, thinking, index))
+        elif role == "tool":
+            if index == 0 or turns[index - 1][0] != "tool":
+                body.append(ERNIE_START + "tool")
+            body += ["\n" + ERNIE_OUTPUT, text, ERNIE_OUTPUT_END]
+            if index == len(turns) - 1 or turns[index + 1][0] != "tool":
+                body.append(ERNIE_END + "\n")
+    out.append("".join(body).strip("\n"))
+    out.append("\n" + ERNIE_START + "assistant\n" + (ERNIE_THINK if thinking else ERNIE_THINK + ERNIE_THINK_END))
+    return "".join(out)
+
+
+def render_ernie55_idle_reply(messages, reply, enable_thinking=True, reasoning_effort=None, tools=None,
+                              tool_choice=None):
+    """The next request's prompt up to the end of `reply`, as render_dsv41_idle_reply has it: rendered
+    as that request with a probe for its new user turn, and cut where the turn opens. The reasoning
+    goes in only if this client has sent a past turn's back (resends_reasoning)."""
+    past = {"role": "assistant", "content": reply.get("content") or ""}
+    if reply.get("tool_calls"):
+        past["tool_calls"] = reply["tool_calls"]
+    if reply.get("reasoning_content") and resends_reasoning(messages):
+        past["reasoning_content"] = reply["reasoning_content"]
+    probe = "idle-reply-" + uuid.uuid4().hex
+    text = render_chat_ernie55(messages + [past, {"role": "user", "content": probe}], enable_thinking,
+                               reasoning_effort, tools, tool_choice)
+    return text[:text.rindex(ERNIE_START + "user\n" + probe)]
+
+
+def ernie55_think_filter(on_text):
+    """ERNIE's <ernie:think> / </ernie:think> as <think> / </think> (think_marker_filter)."""
+    return think_marker_filter(on_text, ((ERNIE_THINK, THINK_OPEN), (ERNIE_THINK_END, THINK_CLOSE)))
+
+
+def parse_ernie55_tool_calls(reply, tools=None):
+    """<ernie:tool_call> blocks back into OpenAI `tool_calls`: the text before the first block is
+    the content. The template writes a string argument as it is and any other value as JSON, so a
+    value is read back as JSON unless the declared schema says it is a string (_coerce_arg). A call
+    to a tool the request did not declare is dropped; an unfinished block never reaches the
+    content."""
+    reply = reply or ""
+    first = reply.find(ERNIE_CALL)
+    content = reply if first < 0 else reply[:first]
+    calls = []
+    if first >= 0:
+        types = _tool_param_types(tools)
+        block = reply[first + len(ERNIE_CALL):]
+        end = block.find(ERNIE_CALL_END)
+        for name, body in _ERNIE_INVOKE_RE.findall(block if end < 0 else block[:end]):
+            if tools and name not in types:
+                continue
+            declared = types.get(name, {})
+            args = {key: _coerce_arg(value, declared.get(key)) for key, value in _ERNIE_PARAM_RE.findall(body)}
+            calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+    for marker in (THINK_OPEN, THINK_CLOSE, ERNIE_THINK, ERNIE_THINK_END, ERNIE_END):
+        content = content.replace(marker, "")
+    return content.strip(), calls
 
 
 # ---- continuing an unfinished assistant turn (COLI_CONTINUE_ASSISTANT) ----------------
@@ -4785,6 +4973,8 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "deepseek_v41":
         return render_chat_dsv41(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)
+    if ARCH == "ernie55":
+        return render_chat_ernie55(messages, enable_thinking, reasoning_effort, tools, tool_choice)
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
@@ -7427,9 +7617,13 @@ class Engine:
             raise APIError(400, "Grammar and audio cannot be combined.", "response_format")
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         tool_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        if chat_flavor() == "mistral_large4":   # [THINK] as <think> before every splitter
-            ml4_feed = ml4_think_filter(on_text)
-            on_text = lambda text, _feed=ml4_feed: _feed(text)
+        think_feed = None   # a family's reasoning markers as <think> before every splitter
+        if chat_flavor() == "mistral_large4":
+            think_feed = ml4_think_filter(on_text)
+        elif ARCH == "ernie55":
+            think_feed = ernie55_think_filter(on_text)
+        if think_feed is not None:
+            on_text = lambda text, _feed=think_feed: _feed(text)
 
         def decode(data):
             text = decoder.decode(data)
@@ -7477,6 +7671,12 @@ class Engine:
             cut = min((i for i in (prompt.find(DSV41_USER), prompt.find(DSV41_ASSISTANT))
                        if i > 0), default=0)
             if cut > 0:
+                prefix_field = f" {len(xpayload)} {len(prompt[:cut].encode('utf-8'))}"
+        elif ARCH == "ernie55":
+            # the system turn (system message, settings, tools) ends at its first <|ernie:im_end|>
+            cut = prompt.find(ERNIE_END + "\n")
+            if cut > 0:
+                cut += len(ERNIE_END) + 1
                 prefix_field = f" {len(xpayload)} {len(prompt[:cut].encode('utf-8'))}"
         # Chiavi di estensione (decode_batch.h): logprobs=k accende la lettura
         # del prefill, pin=1 fotografa lo stato a fine prompt. Una richiesta
@@ -7648,8 +7848,8 @@ class Engine:
                 tail = decoder.decode(b"", final=True)
                 if tail:
                     on_text(tail)
-                if chat_flavor() == "mistral_large4":
-                    ml4_feed("", True)   # what waited as a possible marker's start
+                if think_feed is not None:
+                    think_feed("", True)   # what waited as a possible marker's start
                 tool_tail = tool_decoder.decode(b"", final=True)
                 if tool_tail and on_tool is not None:
                     on_tool(tool_tail)
@@ -9685,8 +9885,10 @@ class APIHandler(BaseHTTPRequestHandler):
             # preserve the older opt-in default for the other families.
             if chat_flavor() in ("qwen38", "muse"):   # Muse Spark's template: xhigh unless told
                 reasoning_effort = "xhigh"
-            elif ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
-                # MiMo-V2.6's and LFM3's templates think unless told not to (enable_thinking false)
+            elif (ARCH in ("mimo", "ernie55") or chat_flavor() == "lfm3"
+                  or os.environ.get("COLI_THINK", "0") == "1"):
+                # MiMo-V2.6's, ERNIE 5.5's and LFM3's templates think unless told not to
+                # (enable_thinking false)
                 reasoning_effort = "high"
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
         if not isinstance(enable_thinking, bool):
@@ -9760,7 +9962,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     reply_prefix = None
                     if (idle_reply_on() and image is None and add_generation_prompt
                             and self.server.kv_slots == 1):
-                        reply_prefix = lambda reply, history=expanded: render_dsv41_idle_reply(
+                        reply_prefix = lambda reply, history=expanded: render_idle_reply_for_arch(
                             history, reply, enable_thinking, reasoning_effort, tools, tool_choice)
                     self.generation(body, prompt, request_id, True, tools, tool_choice,
                                     enable_thinking=enable_thinking,

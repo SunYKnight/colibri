@@ -67,6 +67,9 @@ typedef struct {
     int deepseek;        /* 1 = DeepSeek V4 / V4.1: three chained Splits (digit groups, CJK
                           * runs, then a regex of its own) -- not cl100k, see
                           * pretok_chunk_deepseek */
+    int digits_right;    /* 1 = ERNIE 5.5: DeepSeek's chain, except that numbers are split apart first
+                          * (Digits) and a run of decimal digits goes in groups of three counted from
+                          * its end, see pretok_chunk_deepseek */
     int ndig1;           /* 1 = digits split one at a time: Qwen's \p{N} where cl100k has
                           * \p{N}{1,3}; the rest of the cl100k pretokenizer is the same */
     int rankbpe;         /* 1 = no merges list (tiktoken-derived vocab): merge the adjacent
@@ -258,6 +261,9 @@ static void tok_load(Tok *T, const char *path){
              * it, and marks join letter runs -- no other family writes either */
             if(rx&&rx->t==J_STR&&strstr(rx->str,"][A-Za-z]+|")&&strstr(rx->str,"[\\p{L}\\p{M}]+"))
                 T->deepseek=1;
+            /* ERNIE 5.5's digit Splits: groups of three from the start of a run its earlier Split
+             * already cut to a multiple of three after its first, short group */
+            if(rx&&rx->t==J_STR&&strstr(rx->str,"\\A\\p{Nd}{3}|\\G\\p{Nd}{3}")) T->digits_right=1;
         }
     }
     T->json_root=root;
@@ -714,11 +720,19 @@ static void pretok_chunk_deepseek(Tok *T, const unsigned char *p, int a, int b, 
     uint32_t *cp=malloc((nb+1)*sizeof(uint32_t)); int *off=malloc((nb+2)*sizeof(int)); int n=0;
     for(int i=a;i<b;){ uint32_t c; int k=u8_next(p,b,i,&c); off[n]=i; cp[n]=c; n++; i+=k; }
     off[n]=b;
-    /* the first Split: groups of up to three numbers, left to right, each its own piece */
-    int i=0;
+    /* the first Split: groups of up to three numbers, left to right, each its own piece. ERNIE 5.5
+     * (digits_right) sets the numbers apart (Digits), then cuts every run of decimal digits into
+     * groups of three counted from its end -- "12345" is 12|345 -- and keeps the numbers that
+     * are not decimal digits (², ½, Ⅻ) together between those runs. */
+    int i=0, nd_end=0;   /* digits_right: the end of the decimal-digit run i is in */
     while(i<n){
         int j=i;
-        if(is_N(cp[i])){ while(j<n && is_N(cp[j]) && j-i<3) j++; }
+        if(T->digits_right && is_Nd(cp[i])){
+            if(i>=nd_end){ nd_end=i; while(nd_end<n && is_Nd(cp[nd_end])) nd_end++; }
+            j=i+((nd_end-i)%3 ? (nd_end-i)%3 : 3);
+        }
+        else if(T->digits_right && is_N(cp[i])){ while(j<n && is_N(cp[j]) && !is_Nd(cp[j])) j++; }
+        else if(is_N(cp[i])){ while(j<n && is_N(cp[j]) && j-i<3) j++; }
         else { while(j<n && !is_N(cp[j])) j++; }
         ds_split2(T,p,cp,off,i,j,out,no,max);
         i=j;

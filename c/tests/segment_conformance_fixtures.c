@@ -128,6 +128,18 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
         6, 8, 4, 64, UINT32_C(0x44533431),
     },
     {
+        /* a published random-init miniature (ERNIE55_TINY), held to the torch reference */
+        "ernie55", "ERNIE 5.5 Flash", "fixture/ernie55-hca-mla-dsa-v1",
+        "mHC + window/compressed attention + compressor + MLA latent + indexer",
+        "tools/ernie55_ref.py",
+        COLI_SEGMENT_FIXTURE_MHC |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING |
+            COLI_SEGMENT_FIXTURE_COMPRESSOR |
+            COLI_SEGMENT_FIXTURE_MLA_LATENT |
+            COLI_SEGMENT_FIXTURE_DSA_INDEXER,
+        5, 8, 4, 64, UINT32_C(0x45353535),
+    },
+    {
         "mimo", "MiMo-V2.6", "fixture/mimo-kv-ring-sink-v1",
         "full-attention KV + sliding-window KV ring with sink logits + vision",
         "tools/make_mimo_tiny.py",
@@ -387,7 +399,8 @@ DECLARE_OPEN_WRAPPER(qwen36, 5)
 DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
-DECLARE_OPEN_WRAPPER(mimo, 9)
+DECLARE_OPEN_WRAPPER(ernie55, 9)
+DECLARE_OPEN_WRAPPER(mimo, 10)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -414,6 +427,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(qwen38),
     FIXTURE_ADAPTER(deepseek_v4),
     FIXTURE_ADAPTER(deepseek_v41),
+    FIXTURE_ADAPTER(ernie55),
     FIXTURE_ADAPTER(mimo),
 };
 

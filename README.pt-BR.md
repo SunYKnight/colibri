@@ -20,10 +20,10 @@ por isso o colibri mantém essa parte na RAM e lê o resto — os especialistas 
 disco, quando o modelo os pede. C puro, um arquivo por família de modelos, sem
 necessidade de GPU.
 
-Treze motores rodam hoje. Dez são para modelos de linguagem: **GLM-5.2/5.3** (que
+Catorze motores rodam hoje. Onze são para modelos de linguagem: **GLM-5.2/5.3** (que
 também roda o **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (e Pro),
-**Qwen3.8-Flash-Next**, **Qwen3.6** (que também roda o Qwen3-Coder, o denso
+**ERNIE 5.5 Flash** (por enquanto só CPU), **Qwen3.8-Flash-Next**, **Qwen3.6** (que também roda o Qwen3-Coder, o denso
 Qwen3.8-27B, o **Flint**, o **Muse Spark Open** e o **LFM3-VL**) e **OLMoE**. Um
 desenha figuras: **Qwen-Image-2.1**. Dois respondem decisões: **Laya** e
 **GLiNER2.5-Decide**, com um terceiro modelo de decisão, **Clef**, no motor

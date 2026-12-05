@@ -122,6 +122,7 @@ static size_t g_v41_cud;   /* the room the dense matrices take there (cud_open) 
 #define MES_VRAMIO 1   /* the tier's reads from a drive into the device's memory (mes_raw_*, vk_tier_start) */
 #endif
 #include "moe_expert_store.h"   /* the routed experts' cache, reads, replicas and RAM guard */
+#include "moe_serve.h"          /* the serve protocol, its checkpoints and the idle reply */
 
 #define V41_MAX_LAYERS 64
 #define V41_MAX_ENGRAM 4
@@ -1680,7 +1681,7 @@ typedef struct {
     kv_prefix kvp;
 } Model;
 
-/* One conversation's state for a multiplexed serve (KV_SLOTS>1, serve_mux below):
+/* One conversation's state for a multiplexed serve (KV_SLOTS>1, moe_serve.h ms_mux):
  * the per-layer arrays it owns and the cross-layer state attention_run reads from the
  * Model (v41_seq_swap trades the two sets). */
 typedef struct {
@@ -4545,8 +4546,6 @@ static void hc_post_rows(float *h, const float *branch, const float *residual, c
  * looked up. `image_mask` marks those positions for the engram. */
 /* ---------------------------------------------------------------- DSpark ---- */
 
-static int argmax(const float *values, int n);
-
 static void spec_load(Model *m, int ecap) {
     Cfg *c = &m->c;
     Spec *sp = &m->spec;
@@ -4888,7 +4887,7 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
         mvb(bias, &sp->markov_out, embed);
         float *row_logits = logits + (size_t)i * vocab;
         for (int v = 0; v < vocab; v++) row_logits[v] += bias[v];
-        draft[i + 1] = argmax(row_logits, vocab);     /* greedy: the drafts are verified */
+        draft[i + 1] = ms_argmax(row_logits, vocab);     /* greedy: the drafts are verified */
         memcpy(joined, final_x + (size_t)i * dim, (size_t)dim * sizeof(float));
         memcpy(joined + dim, embed, (size_t)rank * sizeof(float));
         float score = 0.0f;
@@ -4914,27 +4913,6 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
 static void forward_full(Model *m, const int *ids, int n, float *logits, int spec_batch,
                          const float *image_rows, int image_at, int image_h, int image_w,
                          const uint8_t *image_mask, int keep_rows);
-
-/* Fotografia dello stato e lettura del prefill, per il canale logprobs.
- *
- * Qui e piu semplice che su qwen36: questo motore e ad attenzione pura, quindi
- * non c'e stato ricorrente da salvare. Riavvolgere vuol dire solo dichiarare
- * che il prefisso tenuto e quello fotografato: le righe KV di quelle posizioni
- * non sono state toccate da nessuno. Si salvano gli id e il vettore di logit
- * finale, che e il predittore del primo token fresco. */
-static ColiPinPool g_pins;               /* piu scatti annidati, vedi pin_pool.h */
-static const float *g_pin_logit = NULL;
-static int    g_pin_use_logit = 0;
-
-static void v41_echo(const char *id, int pos, int token, const float *lo, int V, int k,
-                     Tok *tokenizer) {
-    char tail[1024]; coli_logprob_tail(tail, sizeof tail, lo, V, token, k);
-    char piece[512]; int n = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
-    if (n < 0) n = 0;
-    printf("ECHO %s %d %d%s\n", id, n, pos, tail);
-    if (n > 0) fwrite(piece, 1, (size_t)n, stdout);
-    fputc('\n', stdout); fflush(stdout);
-}
 
 static void forward(Model *m, const int *ids, int n, float *logits) {
     forward_full(m, ids, n, logits, 0, NULL, -1, 0, 0, NULL, 0);
@@ -5236,7 +5214,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     int stopped = 0;
     int ahead = 0;   /* the previous layer already collapsed this layer's attention input */
     for (int layer = chained; layer < c->n_layers; layer++) {
-        /* a served prompt's STOP or CANCEL (prompt_break.h, v41_serve_start): m->pos and the
+        /* a served prompt's STOP or CANCEL (prompt_break.h, moe_serve.h ms_start): m->pos and the
          * kv_prefix record stay as they were, and the caller resets the state the layers
          * before this one wrote into (the window rings, the compressor, the index keys) */
         if (coli_prompt_break()) { stopped = 1; break; }
@@ -5429,15 +5407,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
 }
 
-static int argmax(const float *values, int n) {
-    int best = 0;
-    for (int i = 1; i < n; i++) if (values[i] > values[best]) best = i;
-    return best;
-}
-
 /* ---------------------------------------------------------------- serve ---- */
 
-/* ---- several conversations at once (KV_SLOTS>1, serve_mux) -------------------
+/* ---- several conversations at once (KV_SLOTS>1, moe_serve.h ms_mux) ----------
  * Each conversation owns a V41Seq: every layer's window ring and its positions, its
  * compressed KV, index keys and partial compressor group, the engram history, what
  * an index source last published (its keys and the shared top-k), the candidate
@@ -5653,107 +5625,6 @@ static void model_reset_rows(Model *m, int n) {
 }
 static void model_reset(Model *m) { model_reset_rows(m, -1); }
 
-static const ColiServeWireProfile v41_wire = {
-    .max_header_bytes = 511,
-    .max_payload_bytes = 1u << 24,
-    .max_tokens = 1 << 20,
-    .require_exact_lf = 1,
-    .require_finite_sampling = 1,
-    /* The codec reads the prefix hint (field 9) only if field 8 is allowed; with no extension payload it must be 0. */
-    .allow_extension_bytes = 1,
-    .max_extension_bytes = 0,
-    .allow_prefix_hint = 1,
-    .allow_idle = 1,   /* V41_IDLE_REPLY: the gateway's reply to prefill between two requests */
-};
-
-typedef struct { float p; int id; } SampleProb;
-/* Descending probability, then ascending id: a total order, so the kept prefix does not depend on the sort. */
-static int sample_desc(const void *a, const void *b) {
-    const SampleProb *x = a, *y = b;
-    if (x->p != y->p) return (y->p > x->p) - (x->p > y->p);
-    return (x->id > y->id) - (x->id < y->id);
-}
-
-#define SAMPLE_HEAD 1024               /* candidates ranked before falling back to the whole vocabulary */
-
-/* rank[0..m) := the m best of the vocabulary under sample_desc, best first; a min-heap keeps the running m. */
-static void sample_head(const float *p, int vocab, SampleProb *rank, int m) {
-    for (int i = 0; i < vocab; i++) {
-        SampleProb v = {p[i], i};
-        int at = -1;
-        if (i < m) {
-            at = i;
-            while (at > 0 && sample_desc(&v, &rank[(at - 1) / 2]) > 0) { rank[at] = rank[(at - 1) / 2]; at = (at - 1) / 2; }
-        } else if (sample_desc(&v, &rank[0]) < 0) {
-            at = 0;
-            int kid = 1, settled = 0;
-            while (!settled && kid < m) {
-                if (kid + 1 < m && sample_desc(&rank[kid + 1], &rank[kid]) > 0) kid++;
-                if (sample_desc(&rank[kid], &v) > 0) { rank[at] = rank[kid]; at = kid; kid = 2 * at + 1; }
-                else settled = 1;
-            }
-        }
-        if (at >= 0) rank[at] = v;
-    }
-    qsort(rank, (size_t)m, sizeof(SampleProb), sample_desc);
-}
-
-static int serve_sample(const float *logits, int vocab, float temperature, float top_p) {
-    if (temperature <= 0.0f) return argmax(logits, vocab);
-    SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
-    float *prob = xmalloc((size_t)vocab * sizeof(float), "sampling probabilities");
-    float top = logits[0];
-    for (int i = 1; i < vocab; i++) if (logits[i] > top) top = logits[i];
-    double total = 0.0;
-    for (int i = 0; i < vocab; i++) {
-        prob[i] = expf((logits[i] - top) / temperature);
-        total += prob[i];
-    }
-    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
-    /* A nucleus is usually a handful of tokens: sorting all 129k per token cost ~10 ms. Rank the best
-     * SAMPLE_HEAD first; only a nucleus wider than that sorts the whole vocabulary, in the same order. */
-    int m = cut < total && vocab > SAMPLE_HEAD ? SAMPLE_HEAD : vocab, n = 0;
-    if (m < vocab) sample_head(prob, vocab, rank, m);
-    while (n < m && kept < cut) kept += rank[n++].p;
-    if (m == vocab || kept < cut) {
-        for (int i = 0; i < vocab; i++) { rank[i].p = prob[i]; rank[i].id = i; }
-        qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
-        n = 0; kept = 0.0;
-        while (n < vocab && kept < cut) kept += rank[n++].p;
-    }
-    double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
-    int pick = rank[0].id;
-    for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
-    free(prob); free(rank);
-    return pick;
-}
-
-/* The probability `serve_sample` would give this token: the same temperature, the same
- * top-p truncation, zero if the token falls outside the kept set. A greedy drafter
- * proposes with probability 1, so accepting with probability p(draft) is exactly the
- * speculative-sampling rule, and on a rejection the residual distribution is this one
- * with the rejected token removed -- which is what banning it in the row does. */
-static double spec_accept_prob(const float *logits, int vocab, float temperature,
-                               float top_p, int token) {
-    SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "spec sampling");
-    float top = logits[0];
-    for (int i = 1; i < vocab; i++) if (logits[i] > top) top = logits[i];
-    double total = 0.0;
-    for (int i = 0; i < vocab; i++) {
-        float p = expf((logits[i] - top) / temperature);
-        total += p;
-        rank[i].p = p; rank[i].id = i;
-    }
-    qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
-    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
-    int n = 0;
-    while (n < vocab && kept < cut) kept += rank[n++].p;
-    double probability = 0.0;
-    for (int i = 0; i < n; i++) if (rank[i].id == token) { probability = rank[i].p / kept; break; }
-    free(rank);
-    return probability;
-}
-
 /* Undo the part of a speculative step that was not committed.
  *
  * Most of the state needs nothing: the window ring keeps the rejected keys but they
@@ -5833,9 +5704,9 @@ static int spec_verify(Model *m, const int *ids, int n, float *logits,
         const float *row = rows + (size_t)accepted * vocab;
         int proposed = ids[accepted + 1];
         int ok;
-        if (temperature <= 0.0f) ok = argmax(row, vocab) == proposed;
+        if (temperature <= 0.0f) ok = ms_argmax(row, vocab) == proposed;
         else ok = (double)rand() / RAND_MAX
-                  < spec_accept_prob(row, vocab, temperature, top_p, proposed);
+                  < ms_accept_prob(row, vocab, temperature, top_p, proposed);
         if (!ok) { rejected = proposed; break; }
         accepted++;
     }
@@ -5874,180 +5745,35 @@ static int spec_ready(Spec *sp) {
     return 1;
 }
 
-static void serve_line(const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    vfprintf(stdout, format, args);
-    va_end(args);
-    fflush(stdout);
-}
-
-/* --- the dashboard's four lines -------------------------------------------
- * Same bytes colibri.c emits, so the gateway parses this engine like any other:
- *   EMAP rows cols hex   the grid, after READY and STAT and after every turn
- *   HITS rows cols hex   the experts a turn routed, after DONE next to PROF
- *   PROF ...             wall, tokens, disk, wait, matmul, attention, head, forwards
- * Rows are the MoE layers (every layer here), columns the routed experts. */
-static void serve_emap(Model *m) {
-    Cfg *c = &m->c;
-    int rows = c->n_layers, cols = c->n_routed;
-    char *hex = xmalloc((size_t)rows * cols * 2 + 1, "emap");
-    int w = 0;
-    for (int i = 0; i < rows; i++) {
-        const MesCache *cache = &m->es.cache[i];
-        for (int e = 0; e < cols; e++) {
-            int resident = 0;
-            for (int k = 0; k < cache->n; k++) if (cache->slot[k].eid == e) { resident = 1; break; }
-            int byte = resident << 6;    /* tier in bits 6-7; no usage counter here, heat 0 */
-#if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) byte = 2 << 6;   /* on the Vulkan device */
-#endif
-            hex[w++] = "0123456789abcdef"[byte >> 4];
-            hex[w++] = "0123456789abcdef"[byte & 15];
-        }
-    }
-    hex[w] = 0;
-    serve_line("EMAP %d %d %s\n", rows, cols, hex);
-    free(hex);
-}
-
-static void serve_hits(Model *m) {
-    Cfg *c = &m->c;
-    int rows = c->n_layers, cols = c->n_routed, nb = (rows * cols + 7) / 8;
-    uint8_t *bitmap = xmalloc((size_t)nb, "hits bitmap");
-    memset(bitmap, 0, (size_t)nb);
-    int bit = 0;
-    for (int i = 0; i < rows; i++)
-        for (int e = 0; e < cols; e++, bit++)
-            if (m->es.ehit && m->es.ehit[i][e]) { bitmap[bit >> 3] |= (uint8_t)(1 << (bit & 7)); m->es.ehit[i][e] = 0; }
-    char *hex = xmalloc((size_t)nb * 2 + 1, "hits hex");
-    int w = 0;
-    for (int b = 0; b < nb; b++) {
-        hex[w++] = "0123456789abcdef"[bitmap[b] >> 4];
-        hex[w++] = "0123456789abcdef"[bitmap[b] & 15];
-    }
-    hex[w] = 0;
-    serve_line("HITS %d %d %s\n", rows, cols, hex);
-    free(hex); free(bitmap);
-}
-
-static int serve_eos(Model *m, const char *snap, int *ids, int cap) {
-    (void)m;
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/config.json", snap);
-    FILE *f = fopen(path, "rb");
-    int n = 0;
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-    char *text = xmalloc((size_t)size + 1, "config");
-    if (fread(text, 1, (size_t)size, f) == (size_t)size) {
-        text[size] = 0;
-        char *arena = NULL;
-        jval *root = json_parse(text, &arena);
-        if (root) {
-            jval *eos = json_get(root, "eos_token_id");
-            if (eos && eos->t == J_NUM && n < cap) ids[n++] = (int)eos->num;
-            else if (eos && eos->t == J_ARR)
-                for (int i = 0; i < eos->len && n < cap; i++) ids[n++] = (int)eos->kids[i]->num;
-            json_free(root); free(arena);
-        }
-    }
-    fclose(f); free(text);
-    return n;
-}
-
-/* max_tokens is a ceiling, as on V4 and Qwen (#1641). A score-only
- * request may fill the context; generation needs at least one free position. */
-static int serve_budget(int prompt, int requested, int context, int logprobs) {
-    if (prompt < 1 || prompt > context) return -1;
-    int budget = requested > 0 ? requested : (logprobs > 0 ? 0 : 256);
-    int room = context - prompt;
-    if (budget > 0 && room == 0) return -1;
-    return budget < room ? budget : room;
-}
-
-/* System-prefix checkpoint: clients re-render their replies, so strict-prefix reuse misses the unchanged prefix.
- * Everything a position depends on is copied, because a partial restore gives wrong answers, not slow ones.
- * V41_PREFIX_CACHE=0 disables; V41_CKPT_MIN: smallest boundary kept (default 512); V41_PREFIX_LOG=1 logs hits.
- * One conversation's state per process: with KV_SLOTS > 1 the checkpoints stay off. */
+/* ---- the serve protocol (moe_serve.h) on this engine's state ----------------------
+ * A checkpoint is every layer's window ring and its positions, the compressed KV and index keys of the positions
+ * it holds, the compressor's partial group, the engram history and the layer whose index keys were published
+ * last: everything a later position reads. */
 typedef struct {
-    int valid, len, published_layer;
-    int *ids;
+    int published_layer;
     float **window, **ckv, **ikey, **cstate_kv, **cstate_score;
     int **window_pos;
     int32_t *engram_history;
     int engram_len, engram_cap;
 } V41Ckpt;
 
-static V41Ckpt g_ckpt;
-/* The state at the end of the last prompt: a client appends to its conversation, so the next prompt usually starts
- * with the whole previous one and only the reply and the new message need a prefill. */
-static V41Ckpt g_roll;
-/* The state after the last reply as the gateway rendered it (V41_IDLE_REPLY). Kept beside g_roll, not in its
- * place: a client that sends the reply back in another form still starts from the prompt's end. */
-static V41Ckpt g_idle;
-static int *g_ckpt_cold = NULL;      /* the previous cold prompt: its LCP is the boundary */
-static int g_ckpt_cold_len = 0;
-static int g_state_dirty = 0;        /* a checkpoint changed since V41_STATE_FILE was written */
-
-static int v41_prefix_cache(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("V41_PREFIX_CACHE"); on = e ? (atoi(e) != 0) : 1; }
-    return on && g_v41_mux_slots == 1;
-}
-
-static int v41_prefix_log(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("V41_PREFIX_LOG") ? 1 : 0;
-    return on;
-}
-
-/* V41_CKPT_ROLL (default 1): also keep the state at the end of the last prompt (g_roll). */
-static int v41_ckpt_roll(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("V41_CKPT_ROLL") ? atoi(getenv("V41_CKPT_ROLL")) != 0 : 1;
-    return on && v41_prefix_cache();
-}
-
-/* V41_IDLE_REPLY=1 (default 0): the reply a turn generated is prefilled before the next request asks for it. A
- * follow-up prompt is the previous prompt, the reply as the client sends it back, and the new message; restored at
- * the previous prompt's end it reads the reply again before its own text (221 of 746 rows in a measured turn). The
- * gateway knows how its template renders that reply, so it sends the text once the turn is over (SUBMIT idle=1,
- * v41_idle_prefill): a resumed prefill from a checkpoint, the computation the next request would have run, never
- * the state the decode left. The gateway reads the same variable; the checkpoint costs its rows a third time in
- * RAM (6.7 KB a token: a 36.7k-token state file is 245 MB). V41_IDLE_REPLY_MAX: the most rows one idle prefill
- * reads (default 4096). */
-static int v41_idle_reply(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("V41_IDLE_REPLY") ? atoi(getenv("V41_IDLE_REPLY")) != 0 : 0;
-    return on && v41_ckpt_roll();
-}
-
-static int v41_idle_reply_max(void) {
-    static int n = -1;
-    if (n < 0) {
-        const char *e = getenv("V41_IDLE_REPLY_MAX");
-        n = e && atoi(e) > 0 ? atoi(e) : 4096;
+static void v41_ckpt_free(const Cfg *c, V41Ckpt *k) {
+    float **rows[5] = { k->window, k->ckv, k->ikey, k->cstate_kv, k->cstate_score };
+    for (int r = 0; r < 5; r++) {
+        for (int i = 0; rows[r] && i < c->n_layers; i++) free(rows[r][i]);
+        free(rows[r]);
     }
-    return n;
+    for (int i = 0; k->window_pos && i < c->n_layers; i++) free(k->window_pos[i]);
+    free(k->window_pos); free(k->engram_history); free(k);
 }
 
-static int v41_ckpt_min(void) {
-    static int n = -1;
-    if (n < 0) {
-        const char *e = getenv("V41_CKPT_MIN");
-        n = e ? atoi(e) : 512;
-        if (n < 64) n = 64;
-    }
-    return n;
-}
-
-/* Allocates once from the config so stores are memcpys; returns 0 when unaffordable, which disables the feature. */
-static int v41_ckpt_alloc(Model *m, V41Ckpt *k) {
+/* MsEngine.ckpt_new: allocated once from the config so stores are memcpys; NULL when unaffordable. */
+static void *v41_ckpt_new(void *ctx) {
+    Model *m = ctx;
     Cfg *c = &m->c;
-    if (k->window) return 1;
     int n = c->n_layers, hd = c->head_dim;
-    k->ids = calloc((size_t)c->max_positions, sizeof(int));
+    V41Ckpt *k = calloc(1, sizeof *k);
+    if (!k) return NULL;
     k->engram_history = calloc((size_t)c->max_positions, sizeof(int32_t));
     k->engram_cap = c->max_positions;
     k->window = calloc((size_t)n, sizeof(float *));
@@ -6056,30 +5782,33 @@ static int v41_ckpt_alloc(Model *m, V41Ckpt *k) {
     k->ikey = calloc((size_t)n, sizeof(float *));
     k->cstate_kv = calloc((size_t)n, sizeof(float *));
     k->cstate_score = calloc((size_t)n, sizeof(float *));
-    if (!k->ids || !k->engram_history || !k->window || !k->window_pos ||
-        !k->ckv || !k->ikey || !k->cstate_kv || !k->cstate_score) return 0;
-    for (int i = 0; i < n; i++) {
+    int ok = k->engram_history && k->window && k->window_pos && k->ckv && k->ikey && k->cstate_kv &&
+             k->cstate_score;
+    for (int i = 0; ok && i < n; i++) {
         int ratio = c->compress_ratio[i];
         k->window[i] = calloc((size_t)c->window * hd, sizeof(float));
         k->window_pos[i] = calloc((size_t)c->window, sizeof(int));
-        if (!k->window[i] || !k->window_pos[i]) return 0;
-        if (!c->kv_source[i]) continue;
-        int slots = c->max_positions / (ratio > 0 ? ratio : 1);
-        k->ckv[i] = calloc((size_t)slots * hd, sizeof(float));
-        k->ikey[i] = calloc((size_t)slots * c->index_head_dim, sizeof(float));
-        if (!k->ckv[i] || !k->ikey[i]) return 0;
-        if (ratio <= 1) continue;
-        k->cstate_kv[i] = calloc((size_t)ratio * hd, sizeof(float));
-        k->cstate_score[i] = calloc((size_t)ratio * hd, sizeof(float));
-        if (!k->cstate_kv[i] || !k->cstate_score[i]) return 0;
+        ok = k->window[i] && k->window_pos[i];
+        if (ok && c->kv_source[i]) {
+            int slots = c->max_positions / (ratio > 0 ? ratio : 1);
+            k->ckv[i] = calloc((size_t)slots * hd, sizeof(float));
+            k->ikey[i] = calloc((size_t)slots * c->index_head_dim, sizeof(float));
+            ok = k->ckv[i] && k->ikey[i];
+            if (ok && ratio > 1) {
+                k->cstate_kv[i] = calloc((size_t)ratio * hd, sizeof(float));
+                k->cstate_score[i] = calloc((size_t)ratio * hd, sizeof(float));
+                ok = k->cstate_kv[i] && k->cstate_score[i];
+            }
+        }
     }
-    return 1;
+    if (!ok) { v41_ckpt_free(c, k); k = NULL; }
+    return k;
 }
 
-static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
+static void v41_ckpt_store(void *ctx, void *kv, int len) {
+    Model *m = ctx;
     Cfg *c = &m->c;
-    if (!v41_prefix_cache() || len <= 0 || len > c->max_positions) return;
-    if (!v41_ckpt_alloc(m, k)) return;
+    V41Ckpt *k = kv;
     int hd = c->head_dim;
     for (int i = 0; i < c->n_layers; i++) {
         Layer *l = &m->L[i];
@@ -6094,7 +5823,6 @@ static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
         memcpy(k->cstate_kv[i], l->cstate_kv, (size_t)ratio * hd * sizeof(float));
         memcpy(k->cstate_score[i], l->cstate_score, (size_t)ratio * hd * sizeof(float));
     }
-    memcpy(k->ids, ids, (size_t)len * sizeof(int));
     k->engram_len = m->engram.history_len;
     if (k->engram_len > k->engram_cap) k->engram_len = k->engram_cap;
     if (m->engram.history && k->engram_len > 0)
@@ -6102,20 +5830,12 @@ static void v41_ckpt_store(Model *m, V41Ckpt *k, const int *ids, int len) {
                (size_t)k->engram_len * sizeof(int32_t));
     /* Keep the layer index, not the pointer into its ikey; -1 means nothing published. */
     k->published_layer = m->published_index_k ? m->published_index_layer : -1;
-    k->len = len;
-    k->valid = 1;
-    g_state_dirty = 1;
-    if (v41_prefix_log())
-        fprintf(stderr, "[PREFIX] stored %d tokens%s\n", len,
-                k == &g_roll ? " (turn end)" : k == &g_idle ? " (idle reply)" : "");
 }
 
-/* Restore the snapshot if the prompt starts with it; returns the positions to skip, 0 to prefill from scratch. */
-static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
+static void v41_ckpt_restore(void *ctx, const void *kv, int len) {
+    Model *m = ctx;
     Cfg *c = &m->c;
-    if (!v41_prefix_cache() || !k->valid || k->len <= 0) return 0;
-    if (k->len >= n) return 0;                 /* nothing left to feed */
-    if (memcmp(k->ids, ids, (size_t)k->len * sizeof(int)) != 0) return 0;
+    const V41Ckpt *k = kv;
     int hd = c->head_dim;
     /* rows the live state wrote past the snapshot are zeroed, as model_reset leaves them */
     int hw = m->kv_hw;
@@ -6125,7 +5845,7 @@ static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
         memcpy(l->window_pos, k->window_pos[i], (size_t)c->window * sizeof(int));
         if (!c->kv_source[i]) continue;
         int ratio = c->compress_ratio[i];
-        size_t rows = kv_rows(c, ratio, k->len), live = kv_rows(c, ratio, hw);
+        size_t rows = kv_rows(c, ratio, len), live = kv_rows(c, ratio, hw);
         memcpy(l->ckv, k->ckv[i], rows * hd * sizeof(float));
         memcpy(l->ikey, k->ikey[i], rows * c->index_head_dim * sizeof(float));
         if (live > rows) {
@@ -6146,248 +5866,49 @@ static int v41_ckpt_restore(Model *m, V41Ckpt *k, const int *ids, int n) {
     m->published_index_layer = k->published_layer >= 0 ? k->published_layer : 0;
     /* Clear the per-step index list, or layers before the first index source read rows of other positions. */
     m->shared_topk_rows = m->shared_topk_width = 0;
-    m->pos = k->len;
-    m->kv_hw = k->len;
+    m->pos = len;
+    m->kv_hw = len;
 #ifdef COLI_VULKAN
     v41c_reset(m);   /* the device's mirrors describe the state this replaced */
 #endif
-    kv_prefix_clear(&m->kvp);
-    kv_prefix_record(&m->kvp, ids, 0, k->len);
-    return k->len;
 }
 
-/* The longest checkpoint the ids start with and leave a tail after; NULL when none does. */
-static V41Ckpt *v41_ckpt_longest(const int *ids, int n) {
-    V41Ckpt *all[3] = { &g_idle, &g_roll, &g_ckpt }, *best = NULL;
-    for (int i = 0; i < 3; i++) {
-        V41Ckpt *k = all[i];
-        if (k->valid && k->len > 0 && k->len < n && (!best || k->len > best->len) &&
-            !memcmp(k->ids, ids, (size_t)k->len * sizeof(int))) best = k;
-    }
-    return best;
-}
-
-/* Boundary = longest common prefix with the previous cold prompt, where the fixed template ends; 0 if not worth it. */
-static int v41_ckpt_plan(Model *m, const int *ids, int n) {
-    if (!v41_prefix_cache()) return 0;
-    int at = 0;
-    if (g_ckpt_cold) {
-        int limit = g_ckpt_cold_len < n ? g_ckpt_cold_len : n;
-        while (at < limit && g_ckpt_cold[at] == ids[at]) at++;
-    }
-    if (!g_ckpt_cold) g_ckpt_cold = calloc((size_t)m->c.max_positions, sizeof(int));
-    if (g_ckpt_cold) {
-        memcpy(g_ckpt_cold, ids, (size_t)n * sizeof(int));
-        g_ckpt_cold_len = n;
-    }
-    if (at < v41_ckpt_min() || at >= n - 8) return 0;
-    if (g_ckpt.valid && g_ckpt.len == at &&
-        !memcmp(g_ckpt.ids, ids, (size_t)at * sizeof(int))) return 0;   /* already held */
-    return at;
-}
-
-/* Gateway hint lets the first cold prompt capture; the byte offset counts only if it tokenizes to an id prefix. */
-static int v41_ckpt_hint(Model *m, Tok *tokenizer, const char *payload, int prefix_bytes,
-                         const int *ids, int n) {
-    if (!v41_prefix_cache() || prefix_bytes <= 0 || n <= 0) return 0;
-    int cap = n + 16;
-    int *probe = calloc((size_t)cap, sizeof(int));
-    if (!probe) return 0;
-    int pn = tok_encode(tokenizer, payload, prefix_bytes, probe, cap);
-    int at = 0;
-    if (pn >= v41_ckpt_min() && pn < n - 8 && pn <= m->c.max_positions &&
-        !memcmp(probe, ids, (size_t)pn * sizeof(int))) at = pn;
-    free(probe);
-    if (at && g_ckpt.valid && g_ckpt.len == at &&
-        !memcmp(g_ckpt.ids, ids, (size_t)at * sizeof(int))) return 0;
-    return at;
-}
-
-/* V41_STATE_FILE=<path>: the checkpoints survive a restart, so an engine stopped to free RAM for another model
- * resumes a long conversation by reading its state (~100 MB at 10k tokens) instead of prefilling it again.
- * Written after every turn that stored a checkpoint, read once at startup. The header fingerprints the build, the
- * model directory, config.json and the cache geometry (--ctx included): a mismatch discards the file, because a
- * restore into a different state gives wrong answers, not slow ones. Version 2 is version 1 with g_idle as a
- * third slot; it is written only while that slot holds a state, so a file stays version 1 without V41_IDLE_REPLY. */
-#define V41_STATE_MAGIC "COLIV41S"
-#define V41_STATE_VERSION 1u
-#define V41_STATE_VERSION_IDLE 2u
-
-static const char *v41_state_path(void) {
-    const char *p = getenv("V41_STATE_FILE");
-    return p && *p ? p : NULL;
-}
-
-static uint64_t v41_fnv(uint64_t h, const void *data, size_t n) {
-    const unsigned char *b = (const unsigned char *)data;
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
-    return h;
-}
-
-static uint64_t v41_state_fingerprint(const Model *m, const char *snap) {
-    const Cfg *c = &m->c;
-    /* Any rebuild may change the arithmetic that produced a state, so a file belongs to one binary. */
-    static const char build[] = __DATE__ " " __TIME__;
-    uint64_t h = v41_fnv(1469598103934665603ULL, build, sizeof(build));
-    h = v41_fnv(h, snap, strlen(snap));
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/config.json", snap);
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        char buf[65536];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = v41_fnv(h, buf, n);
-        fclose(f);
-    }
-    int geometry[6] = { c->n_layers, c->head_dim, c->index_head_dim, c->window, c->max_positions, c->hc_mult };
-    h = v41_fnv(h, geometry, sizeof(geometry));
-    for (int i = 0; i < c->n_layers; i++) {
-        int layer[2] = { c->compress_ratio[i], c->kv_source[i] };
-        h = v41_fnv(h, layer, sizeof(layer));
-    }
-    return h;
-}
-
-/* One routine for both directions, so the reader cannot drift from the writer. */
-typedef struct { FILE *f; int writing, ok; } V41Io;
-
-static void v41_io(V41Io *io, void *p, size_t bytes) {
-    if (io->ok && bytes)
-        io->ok = (io->writing ? fwrite(p, 1, bytes, io->f) : fread(p, 1, bytes, io->f)) == bytes;
-}
-
-static void v41_state_slot(Model *m, V41Ckpt *k, V41Io *io) {
+static void v41_ckpt_io(void *ctx, void *kv, int len, MsIo *io) {
+    Model *m = ctx;
     Cfg *c = &m->c;
-    int head[4] = { k->valid, k->len, k->published_layer, k->engram_len };
-    v41_io(io, head, sizeof(head));
+    V41Ckpt *k = kv;
+    int head[2] = { k->published_layer, k->engram_len };
+    ms_io(io, head, sizeof(head));
     if (!io->writing) {
-        k->valid = 0;   /* until every byte of the slot is in */
-        if (!io->ok || !head[0]) return;
-        if (head[1] <= 0 || head[1] > c->max_positions || head[2] < -1 || head[2] >= c->n_layers ||
-            head[3] < 0 || head[3] > c->max_positions || !v41_ckpt_alloc(m, k)) { io->ok = 0; return; }
-        k->len = head[1]; k->published_layer = head[2]; k->engram_len = head[3];
-    } else if (!k->valid) return;
+        if (!io->ok || head[0] < -1 || head[0] >= c->n_layers || head[1] < 0 || head[1] > c->max_positions) {
+            io->ok = 0; return; }
+        k->published_layer = head[0]; k->engram_len = head[1];
+    }
     int hd = c->head_dim;
-    v41_io(io, k->ids, (size_t)k->len * sizeof(int));
-    v41_io(io, k->engram_history, (size_t)k->engram_len * sizeof(int32_t));
+    ms_io(io, k->engram_history, (size_t)k->engram_len * sizeof(int32_t));
     for (int i = 0; i < c->n_layers; i++) {
-        v41_io(io, k->window[i], (size_t)c->window * hd * sizeof(float));
-        v41_io(io, k->window_pos[i], (size_t)c->window * sizeof(int));
+        ms_io(io, k->window[i], (size_t)c->window * hd * sizeof(float));
+        ms_io(io, k->window_pos[i], (size_t)c->window * sizeof(int));
         if (!c->kv_source[i]) continue;
         int ratio = c->compress_ratio[i];
-        size_t rows = kv_rows(c, ratio, k->len);
-        v41_io(io, k->ckv[i], rows * hd * sizeof(float));
-        v41_io(io, k->ikey[i], rows * c->index_head_dim * sizeof(float));
+        size_t rows = kv_rows(c, ratio, len);
+        ms_io(io, k->ckv[i], rows * hd * sizeof(float));
+        ms_io(io, k->ikey[i], rows * c->index_head_dim * sizeof(float));
         if (ratio <= 1) continue;
-        v41_io(io, k->cstate_kv[i], (size_t)ratio * hd * sizeof(float));
-        v41_io(io, k->cstate_score[i], (size_t)ratio * hd * sizeof(float));
+        ms_io(io, k->cstate_kv[i], (size_t)ratio * hd * sizeof(float));
+        ms_io(io, k->cstate_score[i], (size_t)ratio * hd * sizeof(float));
     }
-    if (!io->writing && io->ok) k->valid = 1;
 }
 
-static void v41_state_save(Model *m, const char *snap) {
-    const char *path = v41_state_path();
-    if (!path || !g_state_dirty) return;
-    g_state_dirty = 0;
-    double started = now_s();
-    char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { fprintf(stderr, "[STATE] cannot write %s: %s\n", tmp, strerror(errno)); return; }
-#ifndef _WIN32
-    chmod(tmp, 0600);   /* the state encodes the conversation */
-#endif
-    char magic[8];
-    memcpy(magic, V41_STATE_MAGIC, sizeof(magic));
-    uint32_t version = g_idle.valid ? V41_STATE_VERSION_IDLE : V41_STATE_VERSION;
-    uint64_t fingerprint = v41_state_fingerprint(m, snap);
-    V41Io io = { f, 1, 1 };
-    v41_io(&io, magic, sizeof(magic));
-    v41_io(&io, &version, sizeof(version));
-    v41_io(&io, &fingerprint, sizeof(fingerprint));
-    v41_state_slot(m, &g_roll, &io);
-    v41_state_slot(m, &g_ckpt, &io);
-    if (g_idle.valid) v41_state_slot(m, &g_idle, &io);
-    long bytes = ftell(f);
-    if (fflush(f) != 0) io.ok = 0;
-#ifndef _WIN32
-    /* rename() without it can leave a renamed but empty file after a power loss */
-    if (io.ok && fsync(fileno(f)) != 0) io.ok = 0;
-#endif
-    if (fclose(f) != 0) io.ok = 0;
-    if (!io.ok || rename(tmp, path) != 0) {
-        fprintf(stderr, "[STATE] writing %s failed: %s\n", path, strerror(errno));
-        remove(tmp);
-        return;
+static uint64_t v41_fingerprint(void *ctx, uint64_t h) {
+    const Cfg *c = &((Model *)ctx)->c;
+    int geometry[6] = { c->n_layers, c->head_dim, c->index_head_dim, c->window, c->max_positions, c->hc_mult };
+    h = ms_fnv(h, geometry, sizeof(geometry));
+    for (int i = 0; i < c->n_layers; i++) {
+        int layer[2] = { c->compress_ratio[i], c->kv_source[i] };
+        h = ms_fnv(h, layer, sizeof(layer));
     }
-    char idle[32] = "";
-    if (g_idle.valid) snprintf(idle, sizeof(idle), " + %d idle", g_idle.len);
-    fprintf(stderr, "[STATE] saved %d + %d%s tokens (%.1f MB) in %.2fs\n", g_roll.valid ? g_roll.len : 0,
-            g_ckpt.valid ? g_ckpt.len : 0, idle, bytes / 1e6, now_s() - started);
-}
-
-static void v41_state_load(Model *m, const char *snap) {
-    const char *path = v41_state_path();
-    if (!path || !v41_prefix_cache()) return;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        if (errno != ENOENT) fprintf(stderr, "[STATE] cannot read %s: %s\n", path, strerror(errno));
-        return;
-    }
-    double started = now_s();
-    char magic[8] = { 0 };
-    uint32_t version = 0;
-    uint64_t fingerprint = 0;
-    V41Io io = { f, 0, 1 };
-    v41_io(&io, magic, sizeof(magic));
-    v41_io(&io, &version, sizeof(version));
-    v41_io(&io, &fingerprint, sizeof(fingerprint));
-    const char *why = NULL;
-    if (!io.ok || memcmp(magic, V41_STATE_MAGIC, sizeof(magic)) != 0) why = "not a state file";
-    else if (version != V41_STATE_VERSION && version != V41_STATE_VERSION_IDLE) why = "another format version";
-    else if (fingerprint != v41_state_fingerprint(m, snap)) why = "another build, model or --ctx";
-    else {
-        v41_state_slot(m, &g_roll, &io);
-        v41_state_slot(m, &g_ckpt, &io);
-        /* the file's last slot: without the switch it stays unread */
-        if (version == V41_STATE_VERSION_IDLE && v41_idle_reply()) v41_state_slot(m, &g_idle, &io);
-        if (!io.ok) { g_roll.valid = g_ckpt.valid = g_idle.valid = 0; why = "truncated or damaged"; }
-    }
-    fclose(f);
-    char idle[32] = "";
-    if (g_idle.valid) snprintf(idle, sizeof(idle), " + %d idle", g_idle.len);
-    if (why) fprintf(stderr, "[STATE] ignoring %s: %s\n", path, why);
-    else fprintf(stderr, "[STATE] loaded %d + %d%s tokens in %.2fs\n", g_roll.valid ? g_roll.len : 0,
-                 g_ckpt.valid ? g_ckpt.len : 0, idle, now_s() - started);
-}
-
-/* When a request was accepted, and the counters then: DONE, PROF and the turn's
- * stderr report its share. */
-typedef struct {
-    double turn_started, disk0, expert0, attn0, engram0;
-    uint64_t forwards0, hits0, miss0, ebytes0;
-    uint64_t mir_bytes0[MES_MIR_REPS], mir_reads0[MES_MIR_REPS];
-    int n_prompt, budget;
-} V41Req;
-
-/* A request's prompt into the state the Model holds: its tokens and image, the budget,
- * the prefix reuse and the photos, ACCEPT, the prefill and its read-out. 1 with the
- * logits after the prompt; 0 when the request ended here, its ERROR written and its
- * command disposed. serve_loop and serve_mux start every request here. */
-/* A lone request's prompt reads its STOP or CANCEL between two layers, the way its decode
- * loop does between two tokens: control 1 CANCEL, 2 STOP. The multiplexed loop owns its
- * command stream and reads it between steps. */
-static int v41_prompt_poll(ColiPromptBreak *b) {
-    while (!b->control && !b->eof && coli_serve_stdin_ready()) {
-        ColiServeCommand control;
-        ColiServeReadResult inner = coli_serve_read_command(stdin, &v41_wire, &control);
-        if (inner == COLI_SERVE_READ_EOF) { b->eof = 1; break; }
-        if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, b->id)) b->control = 1;
-        else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, b->id)) b->control = 2;
-        else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
-        coli_serve_command_dispose(&control);
-    }
-    return b->control;
+    return h;
 }
 
 /* A short request between two turns of the conversation the lone serve holds (park.h): every
@@ -6401,11 +5922,6 @@ static int v41_prompt_poll(ColiPromptBreak *b) {
 static ColiPark g_v41_park;
 static struct { int history_len, published_layer, topk_rows, topk_width, cand_width, cand_rows;
                 const float *published; int *topk; uint8_t *cand; } g_v41_park_x;
-static Tok *g_v41_log_tok;   /* the request's tokenizer, for COLI_PREFIX_LOG */
-static void v41_decode_one(int id, unsigned char *out, int *n) {
-    *n = g_v41_log_tok ? tok_decode(g_v41_log_tok, &id, 1, (char *)out, 255) : 0;
-    if (*n < 0) *n = 0;
-}
 static ColiParkPart *v41_park_parts(Model *m, int *n_out) {
     Cfg *c = &m->c; int L = c->n_layers, n = 0;
     ColiParkPart *p = malloc(sizeof *p * ((size_t)L * 6 + 1));
@@ -6468,747 +5984,295 @@ static void v41_unpark(Model *m) {
     free(p);
 }
 
-static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits,
-                           float **pending_image, int *pending_h, int *pending_w, V41Req *rq, int lone) {
+static void v41_forward(void *ctx, const int *ids, int n, float *logits) { forward(ctx, ids, n, logits); }
+static void v41_prefill(void *ctx, const int *ids, int n, float *logits) { forward_chunked(ctx, ids, n, logits); }
+/* a normal prefill (spec_batch 0) keeping every row */
+static void v41_prefill_rows(void *ctx, const int *ids, int n, float *rows) {
+    forward_full(ctx, ids, n, rows, 0, NULL, -1, 0, 0, NULL, 1);
+}
+static void v41_reset(void *ctx, int rows) { model_reset_rows(ctx, rows); }
+
+/* An image's aligned rows and the span they replace, from image_begin to image_end. */
+static struct { float *aligned; uint8_t *mask; int at, h, w; } g_v41_image;
+
+static int v41_image_begin(void *ctx, const int *ids, int n_prompt, const float *patches, int grid_h, int grid_w) {
+    Model *m = ctx;
     Cfg *c = &m->c;
-    double turn_started = now_s();
+    if (!m->vision || c->image_token_id < 0) return 0;
+    /* the span is the run of placeholder ids the gateway inserted */
+    int image_at = -1;
+    for (int t = 0; t < n_prompt; t++)
+        if (ids[t] == c->image_token_id) { image_at = t; break; }
+    int ratio = c->vision_ratio;
+    int image_h = (grid_h + ratio - 1) / ratio;
+    int image_w = (grid_w + ratio - 1) / ratio;
+    int span = 1 + (image_w + 1) * image_h + 1;
+    int run = 0;
+    for (int t = image_at; t >= 0 && t < n_prompt && ids[t] == c->image_token_id; t++) run++;
+    if (image_at < 0 || run != span) {
+        fprintf(stderr, "[v41] image span is %d tokens, the %dx%d grid needs %d: "
+                        "answering without the image\n", run, image_h, image_w, span);
+        return 0;
+    }
+    int rows = vision_tokens(c, grid_h, grid_w);
+    float *aligned = xmalloc((size_t)rows * c->dim * sizeof(float), "image rows");
+    double vision_started = now_s();
+    vision_forward(m, m->vision, patches, grid_h, grid_w, aligned);
+    fprintf(stderr, "[v41] image %dx%d patches -> %d rows in %.2fs\n",
+            grid_h, grid_w, rows, now_s() - vision_started);
+    uint8_t *image_mask = xmalloc((size_t)n_prompt, "image mask");
+    memset(image_mask, 0, (size_t)n_prompt);
+    for (int t = image_at; t < image_at + span; t++) image_mask[t] = 1;
+    g_v41_image.aligned = aligned; g_v41_image.mask = image_mask;
+    g_v41_image.at = image_at; g_v41_image.h = image_h; g_v41_image.w = image_w;
+    return 1;
+}
+
+static void v41_image_prefill(void *ctx, const int *ids, int n, float *logits) {
+    forward_with_image(ctx, ids, n, logits, g_v41_image.aligned, g_v41_image.at, g_v41_image.h, g_v41_image.w,
+                       g_v41_image.mask);
+}
+
+static void v41_image_end(void *ctx) {
+    free(g_v41_image.aligned); free(g_v41_image.mask);
+    memset(&g_v41_image, 0, sizeof g_v41_image);
+}
+
+/* A lone turn's own counters and DSpark's buffers, from turn_begin to turn_end. */
+static struct {
+    double head0;
+    uint64_t proposed0, accepted0, written0, dec_routes0, dec_dev0;
+    int *batch;
+    float *confidence;
+} g_v41_turn;
+
+static void v41_turn_begin(void *ctx) {
+    Model *m = ctx;
+    Cfg *c = &m->c;
+    g_v41_turn.head0 = g_t_head;
+#ifdef COLI_VULKAN
+    g_v41_turn.dec_routes0 = g_vkt_dec_routes; g_v41_turn.dec_dev0 = g_vkt_dec_dev;
+#endif
+    int block = m->spec.active ? c->spec_block : 0;
+    g_v41_turn.batch = block ? xmalloc((size_t)(block + 1) * sizeof(int), "draft batch") : NULL;
+    g_v41_turn.confidence = block ? xmalloc((size_t)block * sizeof(float), "draft confidence") : NULL;
+    g_v41_turn.proposed0 = m->spec.proposed; g_v41_turn.accepted0 = m->spec.accepted;
+    g_v41_turn.written0 = m->spec.written;
+    /* the prompt seeds the draft head's windows; nothing is drafted from it */
+    if (m->spec.active) spec_step(m, 0, m->last_start, m->last_rows, NULL, NULL);
+}
+
+/* DSpark: draft the next few tokens, then verify them in ONE forward. What survives verification is emitted by
+ * the serve loop; what does not costs the round its remaining drafts and nothing else, because the caches are
+ * rolled back to the last token that agreed. */
+static int v41_advance(void *ctx, int token, int room, float temperature, float top_p, float *logits,
+                       const int **extra) {
+    Model *m = ctx;
+    int *batch = g_v41_turn.batch;
+    float *confidence = g_v41_turn.confidence;
+    int drafted = spec_ready(&m->spec)
+                ? spec_step(m, token, m->last_start, m->last_rows, batch, confidence) : 0;
+    if (m->spec.max_verify > 0 && drafted > m->spec.max_verify) drafted = m->spec.max_verify;
+    if (drafted > room) drafted = room;
+    float pconf[SPEC_MAX_DRAFTS];
+    /* the guard counts every draft written: the stages' experts were read for each, and
+     * one the gate leaves unverified is a draft that bought nothing */
+    int wrote = drafted > 0 ? drafted : 0;
+    if (drafted > 0 && m->spec.gated) {   /* the depth this round's drafts are worth */
+        if (drafted > SPEC_MAX_DRAFTS) drafted = SPEC_MAX_DRAFTS;
+        for (int i = 0; i < drafted; i++) pconf[i] = 1.0f / (1.0f + expf(-confidence[i]));
+        drafted = spec_gate_pick_p(&m->spec.gate, SPEC_SRC_MTP, drafted, pconf, NULL);
+    }
+    double step_t0 = now_s();
+    m->spec.written += (uint64_t)wrote;
+    m->spec.window_prop += (uint64_t)wrote;
+    if (drafted <= 0) {
+        forward(m, &token, 1, logits);
+        if (m->spec.active) spec_gate_forward(&m->spec.gate, 1, now_s() - step_t0);
+        return 0;
+    }
+    batch[0] = token;
+    int accepted = spec_verify(m, batch, drafted + 1, logits, temperature, top_p);
+    if (m->spec.gated) {
+        spec_gate_forward(&m->spec.gate, drafted + 1, now_s() - step_t0);
+        spec_gate_result_p(&m->spec.gate, SPEC_SRC_MTP, accepted < drafted ? accepted + 1 : drafted, accepted, pconf);
+    }
+    m->spec.proposed += (uint64_t)drafted;
+    m->spec.accepted += (uint64_t)accepted;
+    m->spec.window_acc += (uint64_t)accepted;
+    *extra = batch + 1;
+    return accepted;
+}
+
+static void v41_turn_end(void *ctx, const MsTurn *t) {
+    Model *m = ctx;
+    Cfg *c = &m->c;
+    const MsReq *rq = &t->rq;
+    free(g_v41_turn.batch); free(g_v41_turn.confidence);
+    g_v41_turn.batch = NULL; g_v41_turn.confidence = NULL;
+    /* Per-turn accounting goes to stderr, and stderr is what the user reads
+     * their answer next to in `coli chat`: four lines a turn between the
+     * question and the reply is noise, not instrumentation. Off unless asked
+     * for, and the benches ask for it. */
+    int stats = v41_stats();
+    if (stats && m->engram.active) {
+        /* What the n-gram memory actually cost this turn. Rows are 264
+         * bytes and the traffic is Zipfian, so the useful question is not
+         * how many rows were read but how many of them the cache already
+         * had -- and, on a turn short enough that capacity cannot bind,
+         * what is left is pure repetition within the text. */
+        for (int i = 0; i < m->engram.n_layers; i++) {
+            EngramTable *tab = &m->engram.table[i];
+            uint64_t total = tab->hits + tab->misses;
+            fprintf(stderr, "[v41] engram table %d (layer %d): %llu lookups, "
+                            "%.0f%% cache hits, %llu rows read (%.1f MB)\n",
+                    i, m->engram.layer_of[i], (unsigned long long)total,
+                    total ? 100.0 * (double)tab->hits / (double)total : 0.0,
+                    (unsigned long long)tab->misses,
+                    tab->misses * (double)(m->engram.head_dim + m->engram.head_dim / 32) / 1e6);
+        }
+    }
+    if (stats) {
+        /* Expert streaming, per turn: how many bytes the cache had to fetch, and which drive answered. */
+        uint64_t turn_bytes = m->es.expert_bytes - rq->ebytes0;
+        mes_report_io(&m->es, m->es.miss - rq->miss0, turn_bytes, m->es.t_disk - rq->disk0, t->prefill_bytes,
+                      t->prefill_disk, t->prefill_expert, t->prefill_wall, rq->mir_bytes0, rq->mir_reads0);
+        /* disk, expert, attention, head and engram are disjoint and sum with `other` to the wall */
+        double turn_wall = now_s() - rq->turn_started;
+        double t_dk = m->es.t_disk - rq->disk0, t_ex = m->t_expert - rq->expert0;
+        double t_at = m->t_attn - rq->attn0, t_en = m->t_engram - rq->engram0;
+        double t_hd = g_t_head;
+        g_t_head = 0;
+        fprintf(stderr, "[v41] time: %.2fs wall | disk %.2f | expert matmul %.2f | "
+                        "attention %.2f | head %.2f | engram %.2f | other %.2f\n",
+                turn_wall, t_dk, t_ex, t_at, t_hd, t_en, turn_wall - t_dk - t_ex - t_at - t_hd - t_en);
+        /* The steps after the prompt alone (each sum less what it held when the prompt ended): the
+         * turn's line is mostly the prompt's on a long one. Under the dense chain `attention` is
+         * the wait for a layer's device frame, its projections and mHC included. */
+        uint64_t dec_fwd = m->forwards - t->prefill_fwd;
+        double d_wall = turn_wall - t->prefill_wall, d_dk = t_dk - t->prefill_disk, d_ex = t_ex - t->prefill_expert;
+        double d_at = t_at - t->prefill_attn, d_hd = t_hd - g_v41_turn.head0, d_en = t_en - t->prefill_engram;
+        if (dec_fwd)
+            fprintf(stderr, "[v41] decode: %llu forwards in %.2fs (%.1f ms each) | disk %.2f | expert matmul %.2f | "
+                            "attention %.2f | head %.2f | engram %.2f | other %.2f | %llu misses, %.1f MB\n",
+                    (unsigned long long)dec_fwd, d_wall, 1e3 * d_wall / (double)dec_fwd, d_dk, d_ex, d_at, d_hd, d_en,
+                    d_wall - d_dk - d_ex - d_at - d_hd - d_en,
+                    (unsigned long long)(m->es.miss - rq->miss0 - t->prefill_miss),
+                    (double)(turn_bytes - t->prefill_bytes) / 1e6);
+#ifdef COLI_VULKAN
+        if (g_vkt_dec_routes > g_v41_turn.dec_routes0)
+            fprintf(stderr, "[v41] VRAM tier in decode: %llu of %llu routes (%.1f%%)\n",
+                    (unsigned long long)(g_vkt_dec_dev - g_v41_turn.dec_dev0),
+                    (unsigned long long)(g_vkt_dec_routes - g_v41_turn.dec_routes0),
+                    100.0 * (double)(g_vkt_dec_dev - g_v41_turn.dec_dev0)
+                          / (double)(g_vkt_dec_routes - g_v41_turn.dec_routes0));
+#endif
+        if (v41_prof()) {
+            fprintf(stderr, "[v41] decode profile:");
+            for (int r = 0; r < P_N; r++) { fprintf(stderr, " %s %.2f |", g_prof_name[r], g_prof[r]); g_prof[r] = 0; }
+            fprintf(stderr, "\n");
+        }
+        /* Routing concentration decides how much an expert tier of a given size can carry. */
+        if (m->es.heat) mes_concentration(&m->es);
+    }
+    if (stats && g_lookahead_routed) {
+        /* Share of routed experts the pre-attention guess named; the case for prefetching rests on it. */
+        fprintf(stderr, "[v41] lookahead: %llu of %llu routed experts named before "
+                        "attention (%.1f%%, chance %.1f%%)\n",
+                (unsigned long long)g_lookahead_named, (unsigned long long)g_lookahead_routed,
+                100.0 * (double)g_lookahead_named / (double)g_lookahead_routed,
+                100.0 * c->n_activated / c->n_routed);
+        lookahead_deep_report(m, g_lookahead_named, g_lookahead_routed);
+        g_lookahead_named = g_lookahead_routed = 0;
+        /* used: prefetches then routed to; waited: still in flight, so attention did not hide the whole read. */
+        mes_report_prefetch(&m->es, v41_rd_keep());
+    }
+    if (stats && m->spec.active && m->spec.written > g_v41_turn.written0) {
+        fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn (%llu written)\n",
+                (unsigned long long)(m->spec.accepted - g_v41_turn.accepted0),
+                (unsigned long long)(m->spec.proposed - g_v41_turn.proposed0),
+                (unsigned long long)(m->spec.written - g_v41_turn.written0));
+        if (m->spec.gated) {
+            char gd[512];
+            spec_gate_describe(&m->spec.gate, SPEC_SRC_MTP, gd, sizeof gd);
+            fprintf(stderr, "[v41] DSpark gate: %s; %llu rounds took a plain step\n", gd,
+                    (unsigned long long)m->spec.gate.declined[SPEC_SRC_MTP]);
+        }
+    }
+}
+
+static void v41_turn_done(void *ctx, uint64_t turn_hits, uint64_t turn_miss) {
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (XT(ready)()) { XT(report)("turn", turn_hits, turn_miss); vk_tier_save(); }
+#endif
+#ifdef COLI_VULKAN
+    v41c_turn();     /* the dense chain's decode steps this turn: their longest submission */
+    v41c_report();   /* the dense chain's line, when it ran */
+#endif
+}
+
+static void v41_prompt_begin(void *ctx) {
     pp_start();
-    double disk0 = m->es.t_disk, expert0 = m->t_expert, attn0 = m->t_attn, engram0 = m->t_engram;
-    uint64_t forwards0 = m->forwards, hits0 = m->es.hits, miss0 = m->es.miss;
-    uint64_t ebytes0 = m->es.expert_bytes;
-    uint64_t mir_bytes0[MES_MIR_REPS], mir_reads0[MES_MIR_REPS];
-    mes_mirror_mark(&m->es, mir_bytes0, mir_reads0);
 #ifdef COLI_VULKAN
     /* COLI_VK_TIER_DECODE_GB: decode's room back as the turn starts, so the driver counts the memory free
      * again by the time the prompt's forward plans its chunks */
     v41c_tier_prompt();
 #endif
-    int pw = pp_in(PP_TOK);
-    int n_prompt = tok_encode(tokenizer, (const char *)cmd->payload,
-                              (int)cmd->payload_bytes, ids, c->max_positions + 1);
-    pp_out(pw);
-    pw = pp_in(PP_PREFIX);
-    int budget = serve_budget(n_prompt, cmd->max_tokens, c->max_positions,
-                              cmd->logprobs);
-    if (budget < 0) {
-        char message[128];
-        snprintf(message, sizeof(message),
-                 "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
-                 n_prompt, cmd->max_tokens, c->max_positions);
-        coli_serve_write_error(stdout, cmd->id,
-                               n_prompt < 1 ? "EMPTY_PROMPT" : message);
-        coli_serve_command_dispose(cmd); return 0;
-    }
-    if (cmd->max_tokens > budget)
-        fprintf(stderr, "[serve] max_tokens %d clamped to %d (context %d - prompt %d); "
-                        "raise CTX for longer answers\n",
-                cmd->max_tokens, budget, c->max_positions, n_prompt);
-    /* Decided BEFORE the reset, because the reset is what it decides about.
-     * A chat client resends the whole transcript every turn; if this prompt
-     * begins with the ids the state was built from, that state already IS
-     * the state at those positions, so only the tail is fed. Reuse is all or
-     * nothing -- nothing here can rewind four caches and a ring. An image
-     * refuses it outright: the placeholder ids describe the span but not the
-     * picture, and the span's offsets are computed against the whole prompt.
-     * COLI_KV_PREFIX=0 disables it, COLI_PREFIX_LOG=1 reports the decision. */
-    int reuse = 0;
-    if (n_prompt >= 1 && kv_prefix_on() && !(*pending_image))
-        reuse = kv_prefix_reuse(&m->kvp, ids, n_prompt);
-    /* La fotografia si prova sempre: copre anche il caso in cui lo stato
-     * vivo e gia il prompt, dove senza di essa il primo token fresco
-     * resterebbe senza predittore e quindi senza logprob. */
-    g_pin_use_logit = 0; g_pin_logit = NULL;
-    if (n_prompt >= 1 && !(*pending_image)) {
-        /* Il piu profondo degli scatti valido: con due livelli annidati
-         * (istruzioni, istruzioni+domanda) vince il secondo, e se le sue
-         * righe non ci sono piu si ripiega sul primo. */
-        int ps = coli_pin_best(&g_pins, ids, n_prompt);
-        while (ps >= 0) {
-            ColiPin *k = &g_pins.slot[ps];
-            /* Exact-length pins only: the window ring has overwritten the keys a rewind would read. */
-            if (k->len == m->kvp.len && kv_prefix_holds(&m->kvp, k->ids, k->len)) {
-                kv_prefix_clear(&m->kvp);
-                kv_prefix_record(&m->kvp, k->ids, 0, k->len);
-                reuse = k->len;
-                g_pin_logit = k->logit; g_pin_use_logit = k->logit != NULL;
-                coli_pin_touch(&g_pins, ps);
-                break;
-            }
-            k->len = 0;
-            ps = coli_pin_best(&g_pins, ids, n_prompt);
-        }
-    }
-    if (getenv("COLI_PREFIX_LOG")) {
-        if (reuse)
-            fprintf(stderr, "[PREFIX] reusing %d of %d prompt tokens (%.0f%%)\n",
-                    reuse, n_prompt, 100.0 * reuse / n_prompt);
-        else
-            fprintf(stderr, "[PREFIX] no reuse: held=%d cap=%d prompt=%d%s%s%s\n",
-                    m->kvp.len, m->kvp.cap, n_prompt,
-                    m->kvp.tainted ? " tainted" : "",
-                    (*pending_image) ? " (image)" : "",
-                    kv_prefix_on() ? "" : " (off: set COLI_KV_PREFIX=1)");
-        fflush(stderr);
-    }
-    /* Pins restore nothing; when a client re-renders its reply only the checkpoints can skip a prefix: the
-     * previous prompt's end when this prompt extends it, else the system prefix. The reply prefilled in idle time
-     * (g_idle) goes first when it is the longest this prompt starts with. */
-    if (!reuse && n_prompt >= 1 && !(*pending_image)) {
-        int idled = v41_idle_reply() && v41_ckpt_longest(ids, n_prompt) == &g_idle
-                  ? v41_ckpt_restore(m, &g_idle, ids, n_prompt) : 0;
-        int rolled = !idled && v41_ckpt_roll() ? v41_ckpt_restore(m, &g_roll, ids, n_prompt) : 0;
-        reuse = idled ? idled : rolled ? rolled : v41_ckpt_restore(m, &g_ckpt, ids, n_prompt);
-        if (reuse && v41_prefix_log())
-            fprintf(stderr, "[PREFIX] restored %d of %d prompt tokens%s\n", reuse, n_prompt,
-                    idled ? " (idle reply)" : rolled ? " (turn end)" : "");
-    }
-    int ckpt_at = 0;
-    if (!reuse && getenv("COLI_PREFIX_LOG")) { g_v41_log_tok = tokenizer; kv_prefix_miss_log(&m->kvp, ids, n_prompt, v41_decode_one); }
-    if (!reuse) {
-        /* a short request keeps the conversation (v41_unpark): only the rows it reaches start over */
-        int parked = lone && !(*pending_image) ? v41_park(m, n_prompt, cmd->max_tokens) : 0;
-        model_reset_rows(m, parked ? parked : -1);
-        if (n_prompt >= 1 && !(*pending_image)) {
-            /* plan() also records this prompt, so it always runs; the hint covers a first turn. */
-            ckpt_at = v41_ckpt_plan(m, ids, n_prompt);
-            if (!ckpt_at)
-                ckpt_at = v41_ckpt_hint(m, tokenizer, (const char *)cmd->payload, cmd->prefix_bytes,
-                                        ids, n_prompt);
-        }
-    }
-    pp_out(pw);
-    const int rows_read = n_prompt - reuse;
-    coli_serve_write_accept(stdout, cmd->id, n_prompt);
-    float *aligned = NULL;
-    uint8_t *image_mask = NULL;
-    int image_at = -1, image_h = 0, image_w = 0;
-    if ((*pending_image) && m->vision && c->image_token_id >= 0) {
-        /* the span is the run of placeholder ids the gateway inserted */
-        for (int t = 0; t < n_prompt; t++)
-            if (ids[t] == c->image_token_id) { image_at = t; break; }
-        int ratio = c->vision_ratio;
-        image_h = ((*pending_h) + ratio - 1) / ratio;
-        image_w = ((*pending_w) + ratio - 1) / ratio;
-        int span = 1 + (image_w + 1) * image_h + 1;
-        int run = 0;
-        for (int t = image_at; t >= 0 && t < n_prompt && ids[t] == c->image_token_id; t++) run++;
-        if (image_at < 0 || run != span) {
-            fprintf(stderr, "[v41] image span is %d tokens, the %dx%d grid needs %d: "
-                            "answering without the image\n", run, image_h, image_w, span);
-            image_at = -1;
-        } else {
-            int rows = vision_tokens(c, (*pending_h), (*pending_w));
-            aligned = xmalloc((size_t)rows * c->dim * sizeof(float), "image rows");
-            double vision_started = now_s();
-            vision_forward(m, m->vision, (*pending_image), (*pending_h), (*pending_w), aligned);
-            fprintf(stderr, "[v41] image %dx%d patches -> %d rows in %.2fs\n",
-                    (*pending_h), (*pending_w), rows, now_s() - vision_started);
-            image_mask = xmalloc((size_t)n_prompt, "image mask");
-            memset(image_mask, 0, (size_t)n_prompt);
-            for (int t = image_at; t < image_at + span; t++) image_mask[t] = 1;
-        }
-    }
-    free((*pending_image)); (*pending_image) = NULL;
-    /* a served prompt's STOP or CANCEL between two layers (prompt_break.h), for a lone conversation */
-    ColiPromptBreak brk = { .poll = v41_prompt_poll, .id = cmd->id };
-    /* A capture prefills up to the boundary, copies the state there, then feeds the tail. */
-    if (ckpt_at > reuse && image_at < 0) {
-        if (lone) g_coli_prompt_break = &brk;
-        forward_chunked(m, ids + reuse, ckpt_at - reuse, logits);
-        g_coli_prompt_break = NULL;
-        if (!brk.control) {
-            pw = pp_in(PP_CKPT);
-            v41_ckpt_store(m, &g_ckpt, ids, ckpt_at);
-            pp_out(pw);
-            reuse = ckpt_at;
-        }
-    }
-    /* `reuse` is the ABSOLUTE position of the first fresh token: every cache
-     * here is position-indexed, so this has to be the real offset. */
-    int nfresh = n_prompt - reuse;
-    float *all = NULL;
-    int echoed = 0;   /* il prefill l'ha gia fatto il ramo della lettura */
-    if (!brk.control && cmd->logprobs > 0 && nfresh > 0 && !(*pending_image)) {
-        all = (float *)malloc((size_t)nfresh * (size_t)c->vocab * sizeof(float));
-        if (all) {
-            /* un prefill normale (spec_batch=0) che tiene tutte le righe */
-            forward_full(m, ids + reuse, nfresh, all, 0, NULL, -1, 0, 0, NULL, 1);
-            /* La posizione p predice il token p+1; il primo token fresco e
-             * predetto dalla fotografia. Cosi ogni token dell'opzione ha il
-             * suo logprob, anche se non e fra i primi k di nessuna classifica. */
-            if (g_pin_use_logit && g_pin_logit)
-                v41_echo(cmd->id, reuse, ids[reuse], g_pin_logit, c->vocab,
-                         cmd->logprobs, tokenizer);
-            for (int p = 0; p + 1 < nfresh; p++)
-                v41_echo(cmd->id, reuse + p + 1, ids[reuse + p + 1],
-                         all + (size_t)p * c->vocab, c->vocab, cmd->logprobs, tokenizer);
-            memcpy(logits, all + (size_t)(nfresh - 1) * c->vocab,
-                   (size_t)c->vocab * sizeof(float));
-            free(all);
-            echoed = 1;
-        }
-    }
-    if (!echoed && !brk.control) {
-        if (lone) g_coli_prompt_break = &brk;
-        if (!aligned && image_at < 0) {
-            forward_chunked(m, ids + reuse, n_prompt - reuse, logits);
-            if (!brk.control && v41_ckpt_roll() && n_prompt >= v41_ckpt_min()) {
-                pw = pp_in(PP_CKPT);
-                v41_ckpt_store(m, &g_roll, ids, n_prompt);
-                pp_out(pw);
-            }
-        } else
-            forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
-                               image_at, image_h, image_w, image_mask);
-        g_coli_prompt_break = NULL;
-    }
-    free(aligned); free(image_mask);
-    if (brk.control) {
-        /* The layers before the stop wrote this prompt's rows into the window rings, the
-         * compressor's groups and the index keys, which a later position would read as its
-         * past: the state starts over, and the next request reads its prompt whole. */
-        model_reset(m);
-        coli_prompt_break_log(brk.control == 1, 0, n_prompt);
-        if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
-        else {
-            ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
-        }
-        fflush(stdout);
-        coli_serve_command_dispose(cmd);
-        return 0;
-    }
-    if (cmd->pin) {
-        coli_pin_pool_init(&g_pins, c->vocab);
-        if (coli_pin_store(&g_pins, ids, n_prompt, logits)) {
-            fprintf(stderr, "[PIN] scatto a %d token\n", n_prompt);
-            fflush(stderr);
-        }
-    }
-    pp_report(n_prompt, rows_read, c->n_layers);
-    rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
-    rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
-    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
-    memcpy(rq->mir_bytes0, mir_bytes0, sizeof mir_bytes0); memcpy(rq->mir_reads0, mir_reads0, sizeof mir_reads0);
-    return 1;
+}
+static int v41_prof_in(void *ctx, int part) {
+    return pp_in(part == MS_PROF_TOK ? PP_TOK : part == MS_PROF_PREFIX ? PP_PREFIX : PP_CKPT);
+}
+static void v41_prof_out(void *ctx, int was) { pp_out(was); }
+static void v41_prof_report(void *ctx, int n_prompt, int rows) {
+    pp_report(n_prompt, rows, ((Model *)ctx)->c.n_layers);
 }
 
-/* The idle prefill's poll: whatever waits on stdin is the next request or the end of the input. It stays unread
- * for the serve loop, which is why this is not v41_prompt_poll. */
-static int v41_idle_poll(ColiPromptBreak *b) {
-    if (coli_serve_stdin_ready()) b->control = 1;
-    return b->control;
-}
-
-/* SUBMIT idle=1 (V41_IDLE_REPLY): the payload is the conversation up to the end of the reply just generated, as
- * the next prompt will start. Restored at the longest checkpoint it starts with, its tail is prefilled and the
- * state kept in g_idle. Only a text some checkpoint starts is read: a cold prompt in idle time would hold the
- * RAM and the device of a long prefill for a request that may never come. Stopped between two layers by anything
- * on stdin; the layers before the stop wrote into the live state, so it starts over as after a cancelled prompt
- * and the next request restores what it would have restored without this. DONE when the text was read or needed
- * no reading, ERROR CANCELLED when it was stopped; the gateway waits for neither. */
-static void v41_idle_prefill(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits,
-                             const char *snap) {
-    Cfg *c = &m->c;
-    double started = now_s();
-    int n = tok_encode(tokenizer, (const char *)cmd->payload, (int)cmd->payload_bytes, ids, c->max_positions + 1);
-    V41Ckpt *base = n <= c->max_positions ? v41_ckpt_longest(ids, n) : NULL;
-    const char *skip = NULL;
-    if (g_v41_park.on) skip = "a short request holds the state";
-    else if (n < v41_ckpt_min() || n > c->max_positions) skip = "outside what a checkpoint holds";
-    else if (g_idle.valid && g_idle.len == n && !memcmp(g_idle.ids, ids, (size_t)n * sizeof(int)))
-        skip = "already held";
-    else if (!base) skip = "no checkpoint starts this text";
-    else if (n - base->len > v41_idle_reply_max()) skip = "more rows than V41_IDLE_REPLY_MAX";
-    ColiPromptBreak brk = { .poll = v41_idle_poll, .id = cmd->id };
-    /* the first check is before the restore: a request that already waits finds the state as the turn left it */
-    if (!skip && !coli_prompt_poll(&brk)) {
-        /* what the turn's stat lines add up between two prints: the next turn's are its own */
-        double head0 = g_t_head, prof0[P_N];
-        uint64_t count0[5] = { g_lookahead_named, g_lookahead_routed, m->es.pf_issued, m->es.pf_used,
-                               m->es.pf_waited };
+/* An idle prefill's share of the turn's stat lines, kept aside and put back. */
+static void v41_quiet(void *ctx, int begin) {
+    static double head0, prof0[P_N];
+    static uint64_t named0, routed0;
+    if (begin) {
+        head0 = g_t_head; named0 = g_lookahead_named; routed0 = g_lookahead_routed;
         memcpy(prof0, g_prof, sizeof prof0);
-        /* a tail fed without its prefix restored would be kept as a state of the whole text */
-        int reuse = v41_ckpt_restore(m, base, ids, n);
-        if (!reuse) skip = "its checkpoint did not restore";
-        else {
-            g_coli_prompt_break = &brk;
-            forward_chunked(m, ids + reuse, n - reuse, logits);
-            g_coli_prompt_break = NULL;
-            if (brk.control) model_reset(m);
-            else {
-                v41_ckpt_store(m, &g_idle, ids, n);
-                v41_state_save(m, snap);
-            }
-        }
-        g_t_head = head0;
+    } else {
+        g_t_head = head0; g_lookahead_named = named0; g_lookahead_routed = routed0;
         memcpy(g_prof, prof0, sizeof prof0);
-        g_lookahead_named = count0[0]; g_lookahead_routed = count0[1];
-        m->es.pf_issued = count0[2]; m->es.pf_used = count0[3]; m->es.pf_waited = count0[4];
     }
-    if (skip) fprintf(stderr, "[v41] idle reply: not prefilled, %s (%d tokens)\n", skip, n);
-    else if (brk.control)
-        fprintf(stderr, "[v41] idle reply: cancelled by the next request after %.2fs (%d rows on %d restored)\n",
-                now_s() - started, n - base->len, base->len);
-    else
-        fprintf(stderr, "[v41] idle reply: prefilled %d rows on %d restored in %.2fs; the next prompt starts from %d "
-                        "tokens\n", n - base->len, base->len, now_s() - started, n);
-    fflush(stderr);
-    if (brk.control) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
-    else {
-        ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n, 0 };
-        coli_serve_write_done(stdout, cmd->id, &done);
-    }
-    fflush(stdout);
 }
 
-/* ---- several conversations at once (KV_SLOTS>1) ---------------------------------
- * The gateway's cache slots, each a conversation with a state of its own (V41Seq). A
- * SUBMIT on a free slot starts its request at once through v41_serve_start, on that
- * slot's state: its prefix reuse and photos work as a lone serve's. Then every step
- * picks the next token of each active request and runs one forward over a row of each
- * (forward_rows). A request's frames are a lone request's; they interleave by id. As
- * alone, STOP ends a request with DONE and CANCEL with ERROR CANCELLED. */
-typedef struct {
-    char id[COLI_SERVE_ID_CAP];
-    float temperature, top_p;
-    int logprobs, active, stop, cancel, limited, emitted;
-    float *logits;                /* the logits the next pick reads */
-    V41Req rq;
-} V41MuxReq;
-
-static void v41_mux_finish(Model *m, V41MuxReq *r) {
-    r->active = 0;
-    if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
-    if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.turn_started;
-    uint64_t turn_hits = m->es.hits - r->rq.hits0, turn_miss = m->es.miss - r->rq.miss0;
-    ColiServeDone done = {
-        r->emitted, wall > 0 ? r->emitted / wall : 0.0,
-        (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
-        rss_gb(), r->rq.n_prompt, r->limited,
-    };
-    coli_serve_write_done(stdout, r->id, &done);
-    serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
-               m->es.t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0,
-               m->t_engram - r->rq.engram0, (unsigned long long)(m->forwards - r->rq.forwards0));
-    serve_hits(m);
-}
-
-/* The next token of an active request, as serve_loop picks and sends it: 1 with the
- * token when the request goes on, 0 when it ended. */
-static int v41_mux_pick(Model *m, Tok *tokenizer, V41MuxReq *r, const int *eos_ids, int n_eos, int *tk_out) {
-    Cfg *c = &m->c;
-    if (r->cancel || r->stop || r->emitted >= r->rq.budget) { v41_mux_finish(m, r); return 0; }
-    int token = serve_sample(r->logits, c->vocab, r->temperature, r->top_p);
-    for (int i = 0; i < n_eos; i++) if (token == eos_ids[i]) { r->limited = 0; v41_mux_finish(m, r); return 0; }
-    char piece[512];
-    int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
-    if (written > 0) {
-        if (r->logprobs > 0) {
-            char lp[1024];
-            coli_logprob_tail(lp, sizeof lp, r->logits, c->vocab, token, r->logprobs);
-            coli_serve_write_data_lp(stdout, r->id, piece, (size_t)written, lp);
-        } else coli_serve_write_data(stdout, r->id, piece, (size_t)written);
-    }
-    r->emitted++;
-    if (r->emitted >= r->rq.budget) { v41_mux_finish(m, r); return 0; }
-    *tk_out = token; return 1;
-}
-
-static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
-    Cfg *c = &m->c;
-    int n = g_v41_mux_slots, V = c->vocab, input_eof = 0;
-    int eos_ids[8];
-    int n_eos = serve_eos(m, snap, eos_ids, 8);
-    coli_serve_write_ready_caps(stdout, rss_gb(), m->vision ? "vision=1" : "vision=0");
-    serve_emap(m);
-    V41MuxReq *rq = xcalloc((size_t)n, sizeof *rq, "requests");
-    int *slots = xmalloc((size_t)n * sizeof(int), "rows"), *tok = xmalloc((size_t)n * sizeof(int), "tokens");
-    float *lo = xmalloc((size_t)n * V * sizeof(float), "step logits");
-    int *ids = xmalloc(((size_t)c->max_positions + 1) * sizeof(int), "prompt ids");
-    for (int i = 0; i < n; i++) rq[i].logits = xmalloc((size_t)V * sizeof(float), "logits");
-    float *pending_image = NULL;
-    int pending_h = 0, pending_w = 0;
-    unsigned long long steps = 0, nrows = 0;
-    fprintf(stderr, "[v41] serving %d conversations at once (KV_SLOTS)\n", n);
-    for (;;) {
-        int active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
-        /* idle: wait for a command; decoding: take one only when one is there */
-        if (!input_eof && (!active || coli_serve_stdin_ready())) {
-            ColiServeCommand command;
-            if (!active) mes_ram_wait(&m->es);
-            ColiServeReadResult result = coli_serve_read_command(stdin, &v41_wire, &command);
-            if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
-            else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
-            else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
-                coli_serve_command_dispose(&command);
-            } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
-                int patch_in = 3 * c->vision_patch * c->vision_patch;
-                uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
-                if (!m->vision) coli_serve_write_error(stdout, command.id, "this container has no vision tower");
-                else if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected)
-                    coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
-                else {
-                    if (pending_image) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
-                    free(pending_image);
-                    pending_image = (float *)coli_serve_command_take_payload(&command);
-                    pending_h = command.grid_h; pending_w = command.grid_w;
-                }
-                coli_serve_command_dispose(&command);
-            } else if (command.kind == COLI_SERVE_COMMAND_CANCEL || command.kind == COLI_SERVE_COMMAND_STOP) {
-                int found = 0;
-                for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].id, command.id)) {
-                    found = 1;
-                    if (command.kind == COLI_SERVE_COMMAND_STOP) rq[i].stop = 1; else rq[i].cancel = 1;
-                }
-                if (!found && command.kind == COLI_SERVE_COMMAND_CANCEL) coli_serve_write_error(stdout, command.id, "NOT_FOUND");
-                coli_serve_command_dispose(&command);
-            } else if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
-                coli_serve_command_dispose(&command);
-            } else if (command.idle) {   /* the checkpoints it needs are a lone conversation's (v41_prefix_cache) */
-                coli_serve_write_error(stdout, command.id, "IDLE_REPLY_OFF");
-                coli_serve_command_dispose(&command);
-            } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
-                coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
-                coli_serve_command_dispose(&command);
-            } else {
-                V41MuxReq *t = &rq[command.slot];
-                float *keep = t->logits;
-                memset(t, 0, sizeof *t); t->logits = keep;
-                snprintf(t->id, sizeof t->id, "%s", command.id);
-                t->temperature = command.temperature; t->top_p = command.top_p; t->logprobs = command.logprobs;
-                v41_mux_bind(m, command.slot);
-                if (v41_serve_start(m, tokenizer, &command, ids, t->logits, &pending_image, &pending_h, &pending_w, &t->rq, 0)) {
-                    t->active = 1; t->limited = 1;
-                    coli_serve_command_dispose(&command);
-                }
-            }
-        }
-        active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
-        if (!active) { if (input_eof) break; continue; }
-        int S = 0, ended = 0;
-        for (int i = 0; i < n; i++) if (rq[i].active) {
-            int tk;
-            if (!v41_mux_pick(m, tokenizer, &rq[i], eos_ids, n_eos, &tk)) { ended = 1; continue; }
-            slots[S] = i; tok[S] = tk; S++;
-        }
-        if (S) {
-            forward_rows(m, slots, tok, S, lo);
-            steps++; nrows += (unsigned long long)S;
-            for (int s = 0; s < S; s++) memcpy(rq[slots[s]].logits, lo + (size_t)s * V, (size_t)V * sizeof(float));
-        }
-        if (ended) serve_emap(m);
-    }
-    fprintf(stderr, "[v41] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n", n, steps, nrows,
-            steps ? (double)nrows / (double)steps : 0.0);
-    v41_mux_bind(m, 0);
-    for (int i = 0; i < n; i++) free(rq[i].logits);
-    free(rq); free(slots); free(tok); free(lo); free(ids); free(pending_image);
-}
-
-static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
-    if (g_v41_mux_slots > 1) { serve_mux(m, tokenizer, snap); return; }
-    Cfg *c = &m->c;
-    coli_serve_stdio_init();
-    int eos_ids[8];
-    int n_eos = serve_eos(m, snap, eos_ids, 8);
-    v41_state_load(m, snap);
-    /* CAPS between READY and STAT: the gateway reads it in the handshake, so it
-     * knows the served modalities before the first request. m->vision is NULL
-     * for a text-only container and for a VL config whose tower is missing. */
-    coli_serve_write_ready_caps(stdout, rss_gb(), m->vision ? "vision=1" : "vision=0");
-    serve_emap(m);
-    float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
-    /* tok_encode stops at its output capacity: one extra id distinguishes
-     * a full, valid read-only prompt from a silently truncated one. */
-    int *ids = xmalloc(((size_t)c->max_positions + 1) * sizeof(int), "prompt ids");
-    float *pending_image = NULL;
-    int pending_h = 0, pending_w = 0;
-
-    for (;;) {
-        ColiServeCommand command;
-        mes_ram_wait(&m->es);
-        ColiServeReadResult result = coli_serve_read_command(stdin, &v41_wire, &command);
-        if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
-        if (result == COLI_SERVE_READ_NOMEM) {
-            coli_serve_write_error(stdout, command.id, "out of memory"); break; }
-        if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT)
-                coli_serve_write_error(stdout, command.id, "bad submit header");
-            coli_serve_command_dispose(&command);
-            continue;
-        }
-        if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
-            /* One image waits for the SUBMIT that names it. A second one before that
-             * SUBMIT replaces the first and says so: answering about the wrong photo
-             * is worse than refusing. */
-            if (!m->vision) {
-                coli_serve_write_error(stdout, command.id, "this container has no vision tower");
-                coli_serve_command_dispose(&command);
-                continue;
-            }
-            int patch_in = 3 * c->vision_patch * c->vision_patch;
-            uint64_t expected = (uint64_t)command.grid_h * command.grid_w * patch_in * sizeof(float);
-            if (command.grid_h < 1 || command.grid_w < 1 || command.payload_bytes != expected) {
-                coli_serve_write_error(stdout, command.id, "IMAGE payload does not match its grid");
-                coli_serve_command_dispose(&command);
-                continue;
-            }
-            if (pending_image) fprintf(stderr, "[v41] a second IMAGE replaced the first\n");
-            free(pending_image);
-            pending_image = (float *)coli_serve_command_take_payload(&command);
-            pending_h = command.grid_h; pending_w = command.grid_w;
-            coli_serve_command_dispose(&command);
-            continue;
-        }
-        if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
-            /* CANCEL and STOP for a turn that is not running: the protocol's NOT_FOUND */
-            if (command.kind == COLI_SERVE_COMMAND_CANCEL)
-                coli_serve_write_error(stdout, command.id, "NOT_FOUND");
-            coli_serve_command_dispose(&command);
-            continue;
-        }
-        if (command.idle) {
-            /* never a turn: without the switch the text is refused, not answered */
-            if (v41_idle_reply()) v41_idle_prefill(m, tokenizer, &command, ids, logits, snap);
-            else coli_serve_write_error(stdout, command.id, "IDLE_REPLY_OFF");
-            coli_serve_command_dispose(&command);
-            continue;
-        }
-        V41Req rq;
-        v41_unpark(m);   /* a conversation the last request parked: back first */
-        if (!v41_serve_start(m, tokenizer, &command, ids, logits, &pending_image, &pending_h, &pending_w, &rq, 1)) continue;
-        double turn_started = rq.turn_started;
-        double disk0 = rq.disk0, expert0 = rq.expert0, attn0 = rq.attn0, engram0 = rq.engram0;
-        uint64_t forwards0 = rq.forwards0, hits0 = rq.hits0, miss0 = rq.miss0;
-        uint64_t ebytes0 = rq.ebytes0;
-        uint64_t mir_bytes0[MES_MIR_REPS], mir_reads0[MES_MIR_REPS];
-        memcpy(mir_bytes0, rq.mir_bytes0, sizeof mir_bytes0); memcpy(mir_reads0, rq.mir_reads0, sizeof mir_reads0);
-        int n_prompt = rq.n_prompt, budget = rq.budget;
-        uint64_t prefill_bytes = m->es.expert_bytes - ebytes0;
-        double prefill_disk = m->es.t_disk - disk0;
-        double prefill_expert = m->t_expert - expert0, prefill_wall = now_s() - turn_started;
-        double prefill_attn = m->t_attn - attn0, prefill_engram = m->t_engram - engram0, prefill_head = g_t_head;
-        uint64_t prefill_miss = m->es.miss - miss0, prefill_fwd = m->forwards;
-#ifdef COLI_VULKAN
-        uint64_t dec_routes0 = g_vkt_dec_routes, dec_dev0 = g_vkt_dec_dev;
-#endif
-
-        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
-        char piece[512];
-        int block = m->spec.active ? c->spec_block : 0;
-        int *batch = block ? xmalloc((size_t)(block + 1) * sizeof(int), "draft batch") : NULL;
-        float *confidence = block ? xmalloc((size_t)block * sizeof(float), "draft confidence") : NULL;
-        uint64_t proposed0 = m->spec.proposed, accepted0 = m->spec.accepted, written0 = m->spec.written;
-        /* the prompt seeds the draft head's windows; nothing is drafted from it */
-        if (m->spec.active) spec_step(m, 0, m->last_start, m->last_rows, NULL, NULL);
-        while (emitted < budget && !cancelled && !done_early) {
-            int token = serve_sample(logits, c->vocab, command.temperature, command.top_p);
-            int stop = 0;
-            for (int i = 0; i < n_eos; i++) if (token == eos_ids[i]) stop = 1;
-            if (stop) { limited = 0; break; }
-            int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
-            if (written > 0) {
-                if (command.logprobs > 0) {
-                    /* La distribuzione da cui il token e stato estratto e ancora
-                     * quella in `logits`: serve_sample non la modifica. */
-                    char lp[1024];
-                    coli_logprob_tail(lp, sizeof lp, logits, c->vocab, token, command.logprobs);
-                    coli_serve_write_data_lp(stdout, command.id, piece, (size_t)written, lp);
-                } else coli_serve_write_data(stdout, command.id, piece, (size_t)written);
-            }
-            emitted++;
-            /* #1332: look at stdin once per token so a client that walked away stops
-             * paying for a turn nobody wants. A CANCEL aborts, a STOP ends it through
-             * the normal DONE path -- the two are not the same frame and must not
-             * share an outcome. */
-            while (coli_serve_stdin_ready()) {
-                ColiServeCommand control;
-                ColiServeReadResult inner = coli_serve_read_command(stdin, &v41_wire, &control);
-                if (inner == COLI_SERVE_READ_EOF) { done_early = 1; break; }
-                if (control.kind == COLI_SERVE_COMMAND_CANCEL &&
-                    !strcmp(control.id, command.id)) cancelled = 1;
-                else if (control.kind == COLI_SERVE_COMMAND_STOP &&
-                         !strcmp(control.id, command.id)) { limited = 0; done_early = 1; }
-                else if (control.kind == COLI_SERVE_COMMAND_SUBMIT)
-                    coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
-                coli_serve_command_dispose(&control);
-            }
-            if (cancelled || done_early || emitted >= budget) break;
-
-            /* DSpark: draft the next few tokens, then verify them in ONE forward. What
-             * survives verification is emitted here; what does not costs the round its
-             * remaining drafts and nothing else, because the caches are rolled back to
-             * the last token that agreed. */
-            int drafted = spec_ready(&m->spec)
-                        ? spec_step(m, token, m->last_start, m->last_rows, batch, confidence) : 0;
-            if (m->spec.max_verify > 0 && drafted > m->spec.max_verify) drafted = m->spec.max_verify;
-            if (drafted > budget - emitted) drafted = budget - emitted;
-            float pconf[SPEC_MAX_DRAFTS];
-            /* the guard counts every draft written: the stages' experts were read for each, and
-             * one the gate leaves unverified is a draft that bought nothing */
-            int wrote = drafted > 0 ? drafted : 0;
-            if (drafted > 0 && m->spec.gated) {   /* the depth this round's drafts are worth */
-                if (drafted > SPEC_MAX_DRAFTS) drafted = SPEC_MAX_DRAFTS;
-                for (int i = 0; i < drafted; i++) pconf[i] = 1.0f / (1.0f + expf(-confidence[i]));
-                drafted = spec_gate_pick_p(&m->spec.gate, SPEC_SRC_MTP, drafted, pconf, NULL);
-            }
-            double step_t0 = now_s();
-            m->spec.written += (uint64_t)wrote;
-            m->spec.window_prop += (uint64_t)wrote;
-            if (drafted <= 0) {
-                forward(m, &token, 1, logits);
-                if (m->spec.active) spec_gate_forward(&m->spec.gate, 1, now_s() - step_t0);
-                continue;
-            }
-            batch[0] = token;
-            int accepted = spec_verify(m, batch, drafted + 1, logits,
-                                       command.temperature, command.top_p);
-            if (m->spec.gated) {
-                spec_gate_forward(&m->spec.gate, drafted + 1, now_s() - step_t0);
-                spec_gate_result_p(&m->spec.gate, SPEC_SRC_MTP, accepted < drafted ? accepted + 1 : drafted, accepted, pconf);
-            }
-            m->spec.proposed += (uint64_t)drafted;
-            m->spec.accepted += (uint64_t)accepted;
-            m->spec.window_acc += (uint64_t)accepted;
-            for (int i = 0; i < accepted; i++) {
-                int drafted_token = batch[1 + i];
-                int drafted_stop = 0;
-                for (int k = 0; k < n_eos; k++) if (drafted_token == eos_ids[k]) drafted_stop = 1;
-                if (drafted_stop) { limited = 0; done_early = 1; break; }
-                written = tok_decode(tokenizer, &drafted_token, 1, piece, (int)sizeof(piece));
-                if (written > 0) {
-                    if (command.logprobs > 0) {
-                        char lp[1024];
-                        coli_logprob_tail(lp, sizeof lp, logits, c->vocab, token, command.logprobs);
-                        coli_serve_write_data_lp(stdout, command.id, piece, (size_t)written, lp);
-                    } else coli_serve_write_data(stdout, command.id, piece, (size_t)written);
-                }
-                emitted++;
-            }
-        }
-        free(batch); free(confidence);
-        /* Per-turn accounting goes to stderr, and stderr is what the user reads
-         * their answer next to in `coli chat`: four lines a turn between the
-         * question and the reply is noise, not instrumentation. Off unless asked
-         * for, and the benches ask for it. */
-        int stats = v41_stats();
-        if (stats && m->engram.active) {
-            /* What the n-gram memory actually cost this turn. Rows are 264
-             * bytes and the traffic is Zipfian, so the useful question is not
-             * how many rows were read but how many of them the cache already
-             * had -- and, on a turn short enough that capacity cannot bind,
-             * what is left is pure repetition within the text. */
-            for (int t = 0; t < m->engram.n_layers; t++) {
-                EngramTable *tab = &m->engram.table[t];
-                uint64_t total = tab->hits + tab->misses;
-                fprintf(stderr, "[v41] engram table %d (layer %d): %llu lookups, "
-                                "%.0f%% cache hits, %llu rows read (%.1f MB)\n",
-                        t, m->engram.layer_of[t], (unsigned long long)total,
-                        total ? 100.0 * (double)tab->hits / (double)total : 0.0,
-                        (unsigned long long)tab->misses,
-                        tab->misses * (double)(m->engram.head_dim + m->engram.head_dim / 32) / 1e6);
-            }
-        }
-        if (stats) {
-            /* Expert streaming, per turn: how many bytes the cache had to fetch, and which drive answered. */
-            uint64_t turn_bytes = m->es.expert_bytes - ebytes0;
-            mes_report_io(&m->es, m->es.miss - miss0, turn_bytes, m->es.t_disk - disk0, prefill_bytes, prefill_disk,
-                          prefill_expert, prefill_wall, mir_bytes0, mir_reads0);
-            /* disk, expert, attention, head and engram are disjoint and sum with `other` to the wall */
-            double turn_wall = now_s() - turn_started;
-            double t_dk = m->es.t_disk - disk0, t_ex = m->t_expert - expert0;
-            double t_at = m->t_attn - attn0, t_en = m->t_engram - engram0;
-            double t_hd = g_t_head;
-            g_t_head = 0;
-            fprintf(stderr, "[v41] time: %.2fs wall | disk %.2f | expert matmul %.2f | "
-                            "attention %.2f | head %.2f | engram %.2f | other %.2f\n",
-                    turn_wall, t_dk, t_ex, t_at, t_hd, t_en, turn_wall - t_dk - t_ex - t_at - t_hd - t_en);
-            /* The steps after the prompt alone (each sum less what it held when the prompt ended): the
-             * turn's line is mostly the prompt's on a long one. Under the dense chain `attention` is
-             * the wait for a layer's device frame, its projections and mHC included. */
-            uint64_t dec_fwd = m->forwards - prefill_fwd;
-            double d_wall = turn_wall - prefill_wall, d_dk = t_dk - prefill_disk, d_ex = t_ex - prefill_expert;
-            double d_at = t_at - prefill_attn, d_hd = t_hd - prefill_head, d_en = t_en - prefill_engram;
-            if (dec_fwd)
-                fprintf(stderr, "[v41] decode: %llu forwards in %.2fs (%.1f ms each) | disk %.2f | expert matmul %.2f | "
-                                "attention %.2f | head %.2f | engram %.2f | other %.2f | %llu misses, %.1f MB\n",
-                        (unsigned long long)dec_fwd, d_wall, 1e3 * d_wall / (double)dec_fwd, d_dk, d_ex, d_at, d_hd, d_en,
-                        d_wall - d_dk - d_ex - d_at - d_hd - d_en,
-                        (unsigned long long)(m->es.miss - miss0 - prefill_miss),
-                        (double)(turn_bytes - prefill_bytes) / 1e6);
-#ifdef COLI_VULKAN
-            if (g_vkt_dec_routes > dec_routes0)
-                fprintf(stderr, "[v41] VRAM tier in decode: %llu of %llu routes (%.1f%%)\n",
-                        (unsigned long long)(g_vkt_dec_dev - dec_dev0), (unsigned long long)(g_vkt_dec_routes - dec_routes0),
-                        100.0 * (double)(g_vkt_dec_dev - dec_dev0) / (double)(g_vkt_dec_routes - dec_routes0));
-#endif
-            if (v41_prof()) {
-                fprintf(stderr, "[v41] decode profile:");
-                for (int r = 0; r < P_N; r++) { fprintf(stderr, " %s %.2f |", g_prof_name[r], g_prof[r]); g_prof[r] = 0; }
-                fprintf(stderr, "\n");
-            }
-            /* Routing concentration decides how much an expert tier of a given size can carry. */
-            if (m->es.heat) mes_concentration(&m->es);
-        }
-        if (stats && g_lookahead_routed) {
-            /* Share of routed experts the pre-attention guess named; the case for prefetching rests on it. */
-            fprintf(stderr, "[v41] lookahead: %llu of %llu routed experts named before "
-                            "attention (%.1f%%, chance %.1f%%)\n",
-                    (unsigned long long)g_lookahead_named, (unsigned long long)g_lookahead_routed,
-                    100.0 * (double)g_lookahead_named / (double)g_lookahead_routed,
-                    100.0 * c->n_activated / c->n_routed);
-            lookahead_deep_report(m, g_lookahead_named, g_lookahead_routed);
-            g_lookahead_named = g_lookahead_routed = 0;
-            /* used: prefetches then routed to; waited: still in flight, so attention did not hide the whole read. */
-            mes_report_prefetch(&m->es, v41_rd_keep());
-        }
-        if (stats && m->spec.active && m->spec.written > written0) {
-            fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn (%llu written)\n",
-                    (unsigned long long)(m->spec.accepted - accepted0),
-                    (unsigned long long)(m->spec.proposed - proposed0),
-                    (unsigned long long)(m->spec.written - written0));
-            if (m->spec.gated) {
-                char gd[512];
-                spec_gate_describe(&m->spec.gate, SPEC_SRC_MTP, gd, sizeof gd);
-                fprintf(stderr, "[v41] DSpark gate: %s; %llu rounds took a plain step\n", gd,
-                        (unsigned long long)m->spec.gate.declined[SPEC_SRC_MTP]);
-            }
-        }
-        if (cancelled) {
-            coli_serve_write_error(stdout, command.id, "CANCELLED");
-            coli_serve_command_dispose(&command);
-            continue;
-        }
-        /* Before DONE: the gateway's process group can get SIGINT the moment the client has its answer (a hub
-         * switching models), and a save still running then would be lost. The reply text is already out. */
-        v41_state_save(m, snap);
-        double wall = now_s() - turn_started;
-        uint64_t turn_hits = m->es.hits - hits0, turn_miss = m->es.miss - miss0;
-        ColiServeDone done = {
-            emitted, wall > 0 ? emitted / wall : 0.0,
-            (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
-            rss_gb(), n_prompt, limited,
-        };
-        coli_serve_write_done(stdout, command.id, &done);
-        serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
-                   m->es.t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0,
-                   m->t_engram - engram0, (unsigned long long)(m->forwards - forwards0));
+static int v41_park_hook(void *ctx, int n_prompt, int max_tokens) { return v41_park(ctx, n_prompt, max_tokens); }
+static void v41_unpark_hook(void *ctx) { v41_unpark(ctx); }
+static int v41_parked(void *ctx) { return g_v41_park.on; }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-        if (XT(ready)()) { XT(report)("turn", turn_hits, turn_miss); vk_tier_save(); }
+static int v41_on_device(void *ctx, int layer, int expert) { return XT(resident)(layer, expert); }
 #endif
-#ifdef COLI_VULKAN
-        v41c_turn();     /* the dense chain's decode steps this turn: their longest submission */
-        v41c_report();   /* the dense chain's line, when it ran */
+static void v41_bind(void *ctx, int slot) { v41_mux_bind(ctx, slot); }
+static void v41_forward_rows(void *ctx, const int *slots, const int *ids, int n, float *logits) {
+    forward_rows(ctx, slots, ids, n, logits);
+}
+
+static void v41_serve(Model *m, Tok *tokenizer, const char *snap) {
+    Cfg *c = &m->c;
+    MsEngine e = {
+        .ctx = m, .es = &m->es, .kvp = &m->kvp, .tag = "[v41]", .state_magic = "COLIV41S",
+        .vocab = c->vocab, .max_positions = c->max_positions, .emap_rows = c->n_layers, .emap_cols = c->n_routed,
+        .slots = g_v41_mux_slots, .image_floats = m->vision ? 3 * c->vision_patch * c->vision_patch : 0,
+        .t_expert = &m->t_expert, .t_attn = &m->t_attn, .t_engram = &m->t_engram, .forwards = &m->forwards,
+        .forward = v41_forward, .prefill = v41_prefill, .prefill_rows = v41_prefill_rows, .reset = v41_reset,
+        .ckpt_new = v41_ckpt_new, .ckpt_store = v41_ckpt_store, .ckpt_restore = v41_ckpt_restore,
+        .ckpt_io = v41_ckpt_io, .fingerprint = v41_fingerprint,
+        .live_reuse = kv_prefix_on,
+        .image_begin = v41_image_begin, .image_prefill = v41_image_prefill, .image_end = v41_image_end,
+        .turn_begin = v41_turn_begin, .advance = v41_advance, .turn_end = v41_turn_end, .turn_done = v41_turn_done,
+        .prompt_begin = v41_prompt_begin, .prof_in = v41_prof_in, .prof_out = v41_prof_out,
+        .prof_report = v41_prof_report, .quiet = v41_quiet,
+        .park = v41_park_hook, .unpark = v41_unpark_hook, .parked = v41_parked,
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        .on_device = v41_on_device,
 #endif
-        serve_hits(m);
-        serve_emap(m);
-        coli_serve_command_dispose(&command);
-    }
-    v41_state_save(m, snap);
-    free(ids); free(logits);
+        .bind = v41_bind, .forward_rows = v41_forward_rows,
+    };
+    ms_serve(&e, tokenizer, snap);
 }
 
 /* ----------------------------------------------------------------- main ---- */
@@ -7697,7 +6761,7 @@ int main(int argc, char **argv) {
         }
         const char *seed = getenv("SEED");
         srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
-        serve_loop(&m, &tokenizer, snap);
+        v41_serve(&m, &tokenizer, snap);
         vk_report();
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         XT(report)("run", m.es.hits, m.es.miss);
@@ -7784,7 +6848,7 @@ int main(int argc, char **argv) {
     int matched = 0;
     double decode_started = now_s();
     for (int step = 0; step < n_expected; ) {
-        int token = argmax(logits, c->vocab);
+        int token = ms_argmax(logits, c->vocab);
         printf("%s%d", step ? " " : "", token);
         if (token == expected[step]) matched++;
         else fprintf(stderr, "\n[mismatch] step %d: got %d, reference %d\n", step, token, expected[step]);

@@ -1159,6 +1159,11 @@ class FamilyRegistryTest(unittest.TestCase):
             # not a jinja template, so the replay prompt stays the bare text like V4.
             "deepseek_v41": "hello {world}",
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
+            # ERNIE 5.5: render_chat_ernie55's prompt with thinking on (encoding_ernie.py's default)
+            "ernie55": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n"
+                       "reasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n"
+                       "<|ernie:im_start|>user\nhello {world}<|ernie:im_end|>\n"
+                       "<|ernie:im_start|>assistant\n<ernie:think>",
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
             # An image model has no chat template and nothing to tune; the
             # template is the identity and `coli tune` refuses the modality.

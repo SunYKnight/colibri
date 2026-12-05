@@ -31,10 +31,10 @@ parameters uses only a small part of itself for each token, so colibri keeps
 that part in RAM and reads the rest, the experts, from the disk when the model
 asks for them. Pure C, one file per model family, no GPU required.
 
-Thirteen engines run today. Ten are for language models: **GLM-5.2/5.3** (which
+Fourteen engines run today. Eleven are for language models: **GLM-5.2/5.3** (which
 also runs **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (and Pro),
-**Qwen3.8-Flash-Next**, **Qwen3.6** (which also runs Qwen3-Coder, the dense
+**ERNIE 5.5 Flash** (CPU only for now), **Qwen3.8-Flash-Next**, **Qwen3.6** (which also runs Qwen3-Coder, the dense
 Qwen3.8-27B, **Flint**, **Muse Spark Open** and **LFM3-VL**) and **OLMoE**. One
 draws pictures: **Qwen-Image-2.1**. Two answer decisions: **Laya** and
 **GLiNER2.5-Decide**, with a third decision model, **Clef**, on the Qwen3.6

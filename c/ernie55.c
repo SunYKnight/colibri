@@ -18,8 +18,9 @@
  * The reference this engine is held to is tools/ernie55_ref.py (torch, CPU), itself checked against llama.cpp.
  *
  * Not here yet: the DSpark draft head (model.mtp.*: skipped at load), the Vulkan and CUDA paths (a VK=1 or
- * CUDA build runs this on the CPU and says so), the tokenizer and chat template, and the serve protocol. The
- * engine takes token ids, as the reference does.
+ * CUDA build runs this on the CPU and says so) and several conversations at once (KV_SLOTS). The reference mode
+ * takes token ids, as the reference does; SERVE=1 speaks the serve protocol through moe_serve.h, with ERNIE's
+ * tokenizer.json (tok.h) and the checkpoints and state file of E55_* (moe_serve.h).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -43,6 +44,7 @@
 #include "omp_tune.h"
 #include "hyper_connections.h"
 #include "moe_expert_store.h"   /* the routed experts' cache, reads, replicas and RAM guard */
+#include "moe_serve.h"         /* the serve protocol, its checkpoints and the idle reply */
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -501,8 +503,11 @@ typedef struct {
     WF norm, hc_head_fn, hc_head_base, hc_head_scale, mm_ranges, mm_ts;
     MesStore es;                /* the routed experts: caches and reads */
     double t_expert, t_attn;
+    uint64_t forwards;
     float *rope_hca, *rope_mla;
     int pos;
+    int kv_hw;                  /* the highest position the caches were written for since a reset */
+    kv_prefix kvp;              /* the ids the state was built from (moe_serve.h's prefix reuse) */
 } Model;
 
 /* -------------------------------------------------------- expert reads ---- */
@@ -751,6 +756,7 @@ static void model_load(Model *m, const char *snap, int ecap) {
                              c->original_seq_len, c->beta_fast, c->beta_slow);
     m->rope_mla = rope_table(c->mla_rope, c->max_positions, c->rope_theta, 0, 1.0f, 0, 0, 0);
     m->pos = 0;
+    kv_prefix_alloc(&m->kvp, c->max_positions);
 }
 
 /* ---------------------------------------------------------------- mHC ------ */
@@ -1403,12 +1409,15 @@ static void multimax_row(const Model *m, float *logits, int vocab) {
     }
 }
 
-/* Continue the sequence by n tokens. logits: [n][vocab] with all_rows, else the last row only. */
+/* Continue the sequence by n tokens. logits: [n][vocab] with all_rows, else the last row only. A served prompt's
+ * STOP or CANCEL (prompt_break.h, moe_serve.h ms_start) stops it between two layers: the position and the
+ * kv_prefix record stay as they were, and the caller resets what the layers before the stop wrote. */
 static void forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
     const Cfg *c = &m->c;
     const int dim = c->dim, hc = c->hc_mult, start_pos = m->pos;
     if (start_pos + n > c->max_positions) {
         fprintf(stderr, "CONTEXT_EXCEEDED %d %d\n", start_pos + n, c->max_positions); exit(1); }
+    if (start_pos + n > m->kv_hw) m->kv_hw = start_pos + n;
     /* E55_CAP_DECODE, E55_RAM_FREE_GB: a prompt's forward takes its host RAM from the expert cache's slots, a decode
      * step gives them back when other programs need the RAM, and the first step after either grows them again */
     if (n > 1) mes_cap_give(&m->es, e55_forward_bytes(c, n), n);
@@ -1426,7 +1435,9 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         wm_row_f32(&m->embed, ids[t], row);
         for (int j = 1; j < hc; j++) memcpy(row + (size_t)j * dim, row, (size_t)dim * sizeof(float));
     }
+    int stopped = 0;
     for (int layer = 0; layer < c->n_layers; layer++) {
+        if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
         float *swap = residual; residual = h; h = swap;
         hc_pre_rows(c, &l->hc_attn_fn, &l->hc_attn_base, l->hc_attn_scale, &l->attn_norm, residual, post, comb,
@@ -1443,31 +1454,28 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         else moe_run(m, layer, branch_in, n, branch_out);
         hc_post_rows(c, h, branch_out, residual, post, comb, n);
     }
-    const int t0 = all_rows ? 0 : n - 1, rows = n - t0;
+    const int t0 = all_rows ? 0 : n - 1, rows = stopped ? 0 : n - t0;
     #pragma omp parallel for schedule(static) if (rows > 1)
-    for (int t = t0; t < n; t++) {
+    for (int t = t0; t < t0 + rows; t++) {
         float *dst = branch_in + (size_t)(t - t0) * dim;
         hc_head_row(m, h + (size_t)t * hc * dim, dst);
         rms_into(dst, dst, m->norm.w, dim, c->norm_eps);
     }
-    wm_mul(logits, &m->head, branch_in, rows);
+    if (rows) wm_mul(logits, &m->head, branch_in, rows);
     #pragma omp parallel for schedule(static) if (rows > 1)
     for (int t = 0; t < rows; t++) multimax_row(m, logits + (size_t)t * c->vocab, c->vocab);
     {   /* DUMP=<path>: every logits row this forward computed */
         static FILE *dump;
         static int dump_init;
         if (!dump_init) { const char *d = getenv("DUMP"); dump_init = 1; if (d && *d) dump = fopen(d, "wb"); }
-        if (dump) { fwrite(logits, sizeof(float), (size_t)rows * c->vocab, dump); fflush(dump); }
+        if (dump && rows) { fwrite(logits, sizeof(float), (size_t)rows * c->vocab, dump); fflush(dump); }
     }
-    m->pos += n;
+    if (!stopped) {
+        kv_prefix_record(&m->kvp, ids, start_pos, n);
+        m->pos += n;
+        m->forwards++;
+    }
     free(comb); free(post); free(branch_out); free(branch_in); free(residual); free(h);
-}
-
-/* the first of the highest logits: ties go to the lowest id */
-static int argmax(const float *values, int n) {
-    int best = 0;
-    for (int i = 1; i < n; i++) if (values[i] > values[best]) best = i;
-    return best;
 }
 
 static int *load_ids(jval *root, const char *key, int *count) {
@@ -1487,6 +1495,185 @@ static int prefill_chunk(void) {
     return k > 0 ? k : 0;
 }
 
+/* ---------------------------------------------------------------- serve ---- */
+
+static void e55_forward(void *ctx, const int *ids, int n, float *logits) { forward(ctx, ids, n, logits, 0); }
+static void e55_prefill_rows(void *ctx, const int *ids, int n, float *rows) { forward(ctx, ids, n, rows, 1); }
+
+/* A served prompt, in E55_PREFILL_CHUNK's forwards; a STOP or CANCEL ends it at the forward it stopped in. */
+static void e55_prefill(void *ctx, const int *ids, int n, float *logits) {
+    const int step = prefill_chunk() ? prefill_chunk() : n;
+    for (int at = 0; at < n && !coli_prompt_broken(); at += step)
+        forward(ctx, ids + at, n - at < step ? n - at : step, logits, 0);
+}
+
+/* The state from nothing, as model_load leaves it: the rings empty, the compressor's groups zero, and every cache
+ * row a sequence wrote zeroed (rows past the high-water mark never were). */
+static void e55_reset(void *ctx, int rows) {
+    Model *m = ctx;
+    const Cfg *c = &m->c;
+    const int hd = c->head_dim;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *l = &m->L[i];
+        const int ratio = c->compress_ratio[i];
+        if (l->dsa) {
+            memset(l->mla_cache, 0, (size_t)m->kv_hw * (c->mla_kv_lora + c->mla_rope) * sizeof(float));
+            memset(l->idx_key, 0, (size_t)m->kv_hw * c->index_head_dim * sizeof(float));
+        } else {
+            memset(l->window, 0, (size_t)c->window * hd * sizeof(float));
+            for (int k = 0; k < c->window; k++) l->window_pos[k] = -1;
+            memset(l->ckv, 0, (size_t)(m->kv_hw / ratio) * hd * sizeof(float));
+            memset(l->cstate_kv, 0, (size_t)ratio * hd * sizeof(float));
+            memset(l->cstate_score, 0, (size_t)ratio * hd * sizeof(float));
+        }
+    }
+    m->kv_hw = 0;
+    m->pos = 0;
+    /* paired with the reset: whoever drops the state also forgets what it was built from */
+    kv_prefix_clear(&m->kvp);
+}
+
+/* A checkpoint after `len` positions. An HCA layer: its window ring and the positions it holds, the latents of
+ * the groups closed by then, and the compressor's group still filling, whose slots for the positions past the last
+ * closed group the next positions complete (the group is pooled only when its last slot lands). A DSA layer: the
+ * latent rows and the indexer keys of the first `len` positions. */
+typedef struct {
+    float **window, **ckv, **cstate_kv, **cstate_score, **mla, **ikey;
+    int **window_pos;
+} E55Ckpt;
+
+static void e55_ckpt_free(const Cfg *c, E55Ckpt *k) {
+    float **rows[6] = { k->window, k->ckv, k->cstate_kv, k->cstate_score, k->mla, k->ikey };
+    for (int r = 0; r < 6; r++) {
+        for (int i = 0; rows[r] && i < c->n_layers; i++) free(rows[r][i]);
+        free(rows[r]);
+    }
+    for (int i = 0; k->window_pos && i < c->n_layers; i++) free(k->window_pos[i]);
+    free(k->window_pos); free(k);
+}
+
+/* MsEngine.ckpt_new: sized from the config once, so a store is a copy; NULL when unaffordable. The pages a store
+ * never reaches are never touched, so a checkpoint costs the rows it holds. */
+static void *e55_ckpt_new(void *ctx) {
+    const Model *m = ctx;
+    const Cfg *c = &m->c;
+    const int n = c->n_layers, hd = c->head_dim, P = c->max_positions;
+    E55Ckpt *k = calloc(1, sizeof *k);
+    if (!k) return NULL;
+    k->window = calloc((size_t)n, sizeof(float *));
+    k->window_pos = calloc((size_t)n, sizeof(int *));
+    k->ckv = calloc((size_t)n, sizeof(float *));
+    k->cstate_kv = calloc((size_t)n, sizeof(float *));
+    k->cstate_score = calloc((size_t)n, sizeof(float *));
+    k->mla = calloc((size_t)n, sizeof(float *));
+    k->ikey = calloc((size_t)n, sizeof(float *));
+    int ok = k->window && k->window_pos && k->ckv && k->cstate_kv && k->cstate_score && k->mla && k->ikey;
+    for (int i = 0; ok && i < n; i++) {
+        const int ratio = c->compress_ratio[i];
+        if (m->L[i].dsa) {
+            k->mla[i] = calloc((size_t)P * (c->mla_kv_lora + c->mla_rope), sizeof(float));
+            k->ikey[i] = calloc((size_t)P * c->index_head_dim, sizeof(float));
+            ok = k->mla[i] && k->ikey[i];
+        } else {
+            k->window[i] = calloc((size_t)c->window * hd, sizeof(float));
+            k->window_pos[i] = calloc((size_t)c->window, sizeof(int));
+            k->ckv[i] = calloc((size_t)(P / ratio + 1) * hd, sizeof(float));
+            k->cstate_kv[i] = calloc((size_t)ratio * hd, sizeof(float));
+            k->cstate_score[i] = calloc((size_t)ratio * hd, sizeof(float));
+            ok = k->window[i] && k->window_pos[i] && k->ckv[i] && k->cstate_kv[i] && k->cstate_score[i];
+        }
+    }
+    if (!ok) { e55_ckpt_free(c, k); k = NULL; }
+    return k;
+}
+
+/* One routine for the three directions a checkpoint's bytes go: into it (0), out of it (1), through a state file
+ * (2, io), so they cannot disagree on what a checkpoint holds. */
+static void e55_ckpt_each(Model *m, E55Ckpt *k, int len, int dir, MsIo *io) {
+    const Cfg *c = &m->c;
+    const int hd = c->head_dim;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *l = &m->L[i];
+        const int ratio = c->compress_ratio[i];
+        void *live[5], *kept[5];
+        size_t bytes[5];
+        int parts = 0;
+        if (l->dsa) {
+            live[0] = l->mla_cache; kept[0] = k->mla[i];
+            bytes[0] = (size_t)len * (c->mla_kv_lora + c->mla_rope) * sizeof(float);
+            live[1] = l->idx_key; kept[1] = k->ikey[i]; bytes[1] = (size_t)len * c->index_head_dim * sizeof(float);
+            parts = 2;
+        } else {
+            live[0] = l->window; kept[0] = k->window[i]; bytes[0] = (size_t)c->window * hd * sizeof(float);
+            live[1] = l->window_pos; kept[1] = k->window_pos[i]; bytes[1] = (size_t)c->window * sizeof(int);
+            live[2] = l->ckv; kept[2] = k->ckv[i]; bytes[2] = (size_t)(len / ratio) * hd * sizeof(float);
+            live[3] = l->cstate_kv; kept[3] = k->cstate_kv[i]; bytes[3] = (size_t)ratio * hd * sizeof(float);
+            live[4] = l->cstate_score; kept[4] = k->cstate_score[i]; bytes[4] = bytes[3];
+            parts = 5;
+        }
+        for (int p = 0; p < parts; p++) {
+            if (dir == 0) memcpy(kept[p], live[p], bytes[p]);
+            else if (dir == 1) memcpy(live[p], kept[p], bytes[p]);
+            else ms_io(io, kept[p], bytes[p]);
+        }
+    }
+}
+
+static void e55_ckpt_store(void *ctx, void *k, int len) { e55_ckpt_each(ctx, k, len, 0, NULL); }
+
+static void e55_ckpt_io(void *ctx, void *k, int len, MsIo *io) { e55_ckpt_each(ctx, k, len, 2, io); }
+
+static void e55_ckpt_restore(void *ctx, const void *k, int len) {
+    Model *m = ctx;
+    const Cfg *c = &m->c;
+    e55_ckpt_each(m, (E55Ckpt *)k, len, 1, NULL);
+    /* rows the live state wrote past the checkpoint are zeroed, as e55_reset leaves them */
+    for (int i = 0; i < c->n_layers && m->kv_hw > len; i++) {
+        Layer *l = &m->L[i];
+        const int ratio = c->compress_ratio[i], row = c->mla_kv_lora + c->mla_rope;
+        if (l->dsa) {
+            memset(l->mla_cache + (size_t)len * row, 0, (size_t)(m->kv_hw - len) * row * sizeof(float));
+            memset(l->idx_key + (size_t)len * c->index_head_dim, 0,
+                   (size_t)(m->kv_hw - len) * c->index_head_dim * sizeof(float));
+        } else {
+            memset(l->ckv + (size_t)(len / ratio) * c->head_dim, 0,
+                   (size_t)(m->kv_hw / ratio - len / ratio) * c->head_dim * sizeof(float));
+        }
+    }
+    m->pos = len;
+    m->kv_hw = len;
+}
+
+static uint64_t e55_fingerprint(void *ctx, uint64_t h) {
+    const Cfg *c = &((Model *)ctx)->c;
+    int geometry[8] = { c->n_layers, c->head_dim, c->window, c->max_positions, c->hc_mult, c->mla_kv_lora,
+                        c->mla_rope, c->index_head_dim };
+    h = ms_fnv(h, geometry, sizeof(geometry));
+    return ms_fnv(h, c->compress_ratio, (size_t)c->n_layers * sizeof(int));
+}
+
+/* COLI_KV_PREFIX (default on, 0 turns it off): a prompt that extends the state held answers from it. Every layer
+ * here reads only its own caches, and a position decoded writes the rows the same position prefilled writes, so
+ * the reuse changes the time and not the answer (tests/test_ernie55_serve.py). */
+static int e55_live_reuse(void) {
+    const char *v = getenv("COLI_KV_PREFIX");
+    return !v || *v != '0';
+}
+
+static void e55_serve(Model *m, Tok *tokenizer, const char *snap) {
+    const Cfg *c = &m->c;
+    MsEngine e = {
+        .ctx = m, .es = &m->es, .kvp = &m->kvp, .tag = "[ernie55]", .state_magic = "COLIE55S",
+        .eos_extra = "generation_config.json",   /* <|ernie:im_end|> ends a reply; config.json names only id 2 */
+        .vocab = c->vocab, .max_positions = c->max_positions, .emap_rows = c->n_layers, .emap_cols = c->n_routed,
+        .slots = 1, .t_expert = &m->t_expert, .t_attn = &m->t_attn, .forwards = &m->forwards,
+        .forward = e55_forward, .prefill = e55_prefill, .prefill_rows = e55_prefill_rows, .reset = e55_reset,
+        .ckpt_new = e55_ckpt_new, .ckpt_store = e55_ckpt_store, .ckpt_restore = e55_ckpt_restore,
+        .ckpt_io = e55_ckpt_io, .fingerprint = e55_fingerprint, .live_reuse = e55_live_reuse,
+    };
+    ms_serve(&e, tokenizer, snap);
+}
+
 int main(int argc, char **argv) {
     coli_omp_tune_threads("ernie55");
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -1495,15 +1682,12 @@ int main(int argc, char **argv) {
 #endif
     const char *snap = getenv("SNAP");
     if (!snap) { fprintf(stderr, "SNAP=<checkpoint dir> is required\n"); return 2; }
-    if (getenv("SERVE") && atoi(getenv("SERVE"))) {
-        fprintf(stderr, "[ernie55] SERVE=1: the serve protocol (and the tokenizer it needs) is not ported yet; "
-                        "the engine takes token ids from a reference file\n");
-        return 2;
-    }
+    const int serve = getenv("SERVE") && atoi(getenv("SERVE"));
     int cap = argc > 1 ? coli_arg_int(argv[1], "cache/layer") : 16;
     const char *ref_path = argc > 2 ? argv[2] : NULL;
-    if (!ref_path) {
-        fprintf(stderr, "usage: SNAP=<dir> %s <cache slots per layer> <ref.json>\n"
+    if (!ref_path && !serve) {
+        fprintf(stderr, "usage: SNAP=<dir> %s <cache slots per layer> <ref.json>   (or SERVE=1 for the serve "
+                        "protocol)\n"
                         "  ref.json: {\"prompt_ids\": [...], \"output_ids\": [...]}; the output ids are the greedy\n"
                         "  tokens to match. DUMP=<file> writes every logits row computed (f32), E55_PREFILL_CHUNK=k\n"
                         "  feeds the prompt k tokens a forward.\n", argv[0]);
@@ -1521,6 +1705,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ernie55] %d layers (%d HCA, %d DSA), %d experts/layer (%d routed), dim %d, hc %d, window %d, "
                     "%d expert slots/layer — loaded in %.2fs\n", c->n_layers, c->n_layers - dsa, dsa, c->n_routed,
             c->n_activated, c->dim, c->hc_mult, c->window, cap, now_s() - started);
+    if (serve) {
+        const char *slots = getenv("KV_SLOTS");
+        if (slots && atoi(slots) > 1)
+            fprintf(stderr, "[ernie55] KV_SLOTS=%s: this engine decodes one conversation at a time\n", slots);
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/tokenizer.json", snap);
+        Tok tokenizer;
+        tok_load(&tokenizer, path);
+        const char *seed = getenv("SEED");
+        srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
+        e55_serve(&m, &tokenizer, snap);
+        return 0;
+    }
 
     FILE *f = fopen(ref_path, "rb");
     if (!f) { fprintf(stderr, "%s: %s\n", ref_path, strerror(errno)); return 1; }
@@ -1554,7 +1751,7 @@ int main(int argc, char **argv) {
     int matched = 0;
     double decode_started = now_s();
     for (int step = 0; step < n_expected; step++) {
-        int token = argmax(last, c->vocab);
+        int token = ms_argmax(last, c->vocab);
         printf("%s%d", step ? " " : "", token);
         if (token == expected[step]) matched++;
         else fprintf(stderr, "\n[mismatch] step %d: got %d, reference %d\n", step, token, expected[step]);
