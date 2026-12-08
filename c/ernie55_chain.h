@@ -36,8 +36,10 @@
  * a reset, a checkpoint or a CPU forward never has to rebuild anything. The device mirrors it: the window rings
  * (window + chunk rows, so no row of a chunk overwrites one an earlier row still reads) and the compressor's groups
  * behind the watermark `valid`, each layer's latents (HCA) or latent rows and keys (DSA) behind its own `cvalid`.
- * Every host write lowers them (e55c_lower: a CPU forward, a reset, a restored checkpoint); a forward first copies
- * up what its rows read below its start that the device lacks.
+ * Every host write lowers them (e55c_lower: a CPU forward, a reset, a restored checkpoint, which replaces the state
+ * from position 0); a forward first copies up what its rows read below its start that the device lacks. The rings
+ * hold only the newest positions, so `valid` above the lowered position drops to 0: the device's rings may hold
+ * positions past it, in rows and slots the positions below it still need.
  *
  * The chain declines (the CPU runs the forward, the watermarks follow) for a forward whose window and closed groups
  * pass the attention's 3072 entries (about 376k positions), and stays off for a model its ops do not take (a head
@@ -224,7 +226,7 @@ static void e55c_lower(Model *m, int pos) {
     E55Chain *ch = g_e55c;
     if (!ch || !ch->ok) return;
     if (pos < 0) pos = 0;
-    if (ch->valid > pos) ch->valid = pos;
+    if (ch->valid > pos) ch->valid = 0;
     for (int i = 0; i < ch->n; i++) {
         const int lim = m->L[i].dsa ? pos : pos / m->c.compress_ratio[i];
         if (ch->L[i].cvalid > lim) ch->L[i].cvalid = lim;
@@ -966,7 +968,7 @@ static int e55c_sync(E55Chain *ch, Model *m, int start) {
         if (q < 0 || m->L[first].window_pos[q % W] != q) continue;
         for (int i = 0; i < ch->n && ok; i++)
             if (!m->L[i].dsa)
-                ok = vkc_write(ch->L[i].win, (size_t)(q % ch->Wd) * hd * 4, m->L[i].window + (size_t)(q % W) * hd,
+                ok = vkc_write(ch->L[i].win, (size_t)(q % ch->Wd) * hd, m->L[i].window + (size_t)(q % W) * hd,
                                (size_t)hd * 4);
     }
     for (int i = 0; i < ch->n && ok; i++) {
@@ -976,15 +978,15 @@ static int e55c_sync(E55Chain *ch, Model *m, int start) {
             const int r = c->compress_ratio[i], g1 = start / r;
             if (ch->valid < start)
                 ok = vkc_write(d->ring, 0, l->cstate_kv, (size_t)r * hd * 4) &&
-                     vkc_write(d->ring, (size_t)r * hd * 4, l->cstate_score, (size_t)r * hd * 4);
+                     vkc_write(d->ring, (size_t)r * hd, l->cstate_score, (size_t)r * hd * 4);
             if (ok && d->cvalid < g1)
-                ok = vkc_write(d->ckv, (size_t)d->cvalid * hd * 4, l->ckv + (size_t)d->cvalid * hd,
+                ok = vkc_write(d->ckv, (size_t)d->cvalid * hd, l->ckv + (size_t)d->cvalid * hd,
                                (size_t)(g1 - d->cvalid) * hd * 4);
             if (ok) d->cvalid = g1;
         } else if (d->cvalid < start) {
             const size_t row = (size_t)c->mla_kv_lora + c->mla_rope, ihd = c->index_head_dim, t0 = (size_t)d->cvalid;
-            ok = vkc_write(d->mla, t0 * row * 4, l->mla_cache + t0 * row, (size_t)(start - d->cvalid) * row * 4) &&
-                 vkc_write(d->ikey, t0 * ihd * 4, l->idx_key + t0 * ihd, (size_t)(start - d->cvalid) * ihd * 4);
+            ok = vkc_write(d->mla, t0 * row, l->mla_cache + t0 * row, (size_t)(start - d->cvalid) * row * 4) &&
+                 vkc_write(d->ikey, t0 * ihd, l->idx_key + t0 * ihd, (size_t)(start - d->cvalid) * ihd * 4);
             if (ok) d->cvalid = start;
         }
     }

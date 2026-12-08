@@ -49,6 +49,7 @@
 #include "kv_prefix.h"
 #include "pin_pool.h"
 #include "prompt_break.h"
+#include "route_trace.h"   /* coli_rt_term_arm: SIGTERM ends the serve loop through its save */
 
 /* A request's prompt in parts, for an engine that profiles where its wall time goes (MsEngine.prof_in). */
 enum { MS_PROF_TOK, MS_PROF_PREFIX, MS_PROF_CKPT };
@@ -541,10 +542,11 @@ static int ms_ckpt_hint(Tok *tokenizer, const char *payload, int prefix_bytes, c
 
 /* <env>_STATE_FILE=<path>: the checkpoints survive a restart, so an engine stopped to free RAM for another model
  * resumes a long conversation by reading its state instead of prefilling it again. Written after every turn that
- * stored a checkpoint, read once at startup. The header fingerprints the build, the model directory, config.json
- * and the engine's cache geometry (--ctx included): a mismatch discards the file, because a restore into a
- * different state gives wrong answers, not slow ones. Version 2 is version 1 with the idle reply as a third slot;
- * it is written only while that slot holds a state, so a file stays version 1 without <env>_IDLE_REPLY. */
+ * stored a checkpoint (a cancelled one too) and on the way out (stdin's end, SIGTERM), read once at startup. The
+ * header fingerprints the build, the model directory, config.json and the engine's cache geometry (--ctx
+ * included): a mismatch discards the file, because a restore into a different state gives wrong answers, not slow
+ * ones. Version 2 is version 1 with the idle reply as a third slot; it is written only while that slot holds a
+ * state, so a file stays version 1 without <env>_IDLE_REPLY. */
 #define MS_STATE_VERSION 1u
 #define MS_STATE_VERSION_IDLE 2u
 
@@ -670,6 +672,7 @@ static void ms_prof_out(const MsEngine *e, int was) { if (e->prof_out) e->prof_o
 /* A lone request's prompt reads its STOP or CANCEL between two layers, the way its decode loop does between two
  * tokens: control 1 CANCEL, 2 STOP. The multiplexed loop owns its command stream and reads it between steps. */
 static int ms_prompt_poll(ColiPromptBreak *b) {
+    if (coli_rt_term_flag && !b->control) b->control = 2;   /* SIGTERM: the prompt stops, the held state is saved */
     while (!b->control && !b->eof && coli_serve_stdin_ready()) {
         ColiServeCommand control;
         ColiServeReadResult inner = coli_serve_read_command(stdin, &ms_wire, &control);
@@ -874,7 +877,7 @@ static int ms_start(const MsEngine *e, Tok *tokenizer, ColiServeCommand *cmd, in
 /* The idle prefill's poll: whatever waits on stdin is the next request or the end of the input. It stays unread
  * for the serve loop, which is why this is not ms_prompt_poll. */
 static int ms_idle_poll(ColiPromptBreak *b) {
-    if (coli_serve_stdin_ready()) b->control = 1;
+    if (coli_serve_stdin_ready() || coli_rt_term_flag) b->control = 1;
     return b->control;
 }
 
@@ -1147,6 +1150,7 @@ static void ms_turn(const MsEngine *e, Tok *tokenizer, ColiServeCommand *command
                 coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
             coli_serve_command_dispose(&control);
         }
+        if (coli_rt_term_flag) { limited = 0; done_early = 1; }   /* SIGTERM: the turn ends as after a STOP */
         if (cancelled || done_early || emitted >= budget) break;
         const int *extra = NULL;
         int accepted = 0;
@@ -1162,14 +1166,15 @@ static void ms_turn(const MsEngine *e, Tok *tokenizer, ColiServeCommand *command
         }
     }
     if (e->turn_end) e->turn_end(e->ctx, &t);
+    /* Before DONE or CANCELLED: the gateway's process group can get SIGINT or SIGTERM the moment the client has its
+     * answer or has left (a hub switching models), and a save still running then would be lost. A cancelled turn's
+     * prompt is in the roll all the same. The reply text is already out. */
+    ms_state_save(snap);
     if (cancelled) {
         coli_serve_write_error(stdout, command->id, "CANCELLED");
         coli_serve_command_dispose(command);
         return;
     }
-    /* Before DONE: the gateway's process group can get SIGINT the moment the client has its answer (a hub
-     * switching models), and a save still running then would be lost. The reply text is already out. */
-    ms_state_save(snap);
     double wall = mes_now() - rq->turn_started;
     uint64_t turn_hits = e->es->hits - rq->hits0, turn_miss = e->es->miss - rq->miss0;
     ColiServeDone done = {
@@ -1193,6 +1198,10 @@ static void ms_serve(const MsEngine *e, Tok *tokenizer, const char *snap) {
     int eos_ids[8];
     int n_eos = ms_eos(e, snap, eos_ids, 8);
     ms_state_load(snap);
+    /* SIGTERM (the hub's stop, to the process group): the blocking read below returns with EINTR, a turn or a
+     * prompt ends at its next poll, and the loop leaves through the save; the default action would lose a held
+     * state that no turn saved yet */
+    coli_rt_term_arm();
     /* CAPS between READY and STAT: the gateway reads it in the handshake, so it knows the served modalities
      * before the first request. */
     coli_serve_write_ready_caps(stdout, ms_rss_gb(), e->image_floats ? "vision=1" : "vision=0");
@@ -1205,6 +1214,7 @@ static void ms_serve(const MsEngine *e, Tok *tokenizer, const char *snap) {
     for (;;) {
         ColiServeCommand command;
         mes_ram_wait(e->es);
+        if (coli_rt_term_flag) break;
         ColiServeReadResult result = coli_serve_read_command(stdin, &ms_wire, &command);
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) {

@@ -2116,7 +2116,7 @@ static void e55_ckpt_restore(void *ctx, const void *k, int len) {
     m->pos = len;
     m->kv_hw = len;
 #ifdef COLI_VULKAN
-    e55c_lower(m, len);
+    e55c_lower(m, 0);   /* the restored rows may differ from the replaced state's at any position */
 #endif
 }
 
